@@ -36,7 +36,7 @@ from errores import ErrorDocumentAI, SinClasificador
 from servicios import clasificadores
 from servicios.bloques import Parcial, combinar_datos, es_campo, planear_bloques, remapear_bloques, unir_capas_ocr
 from servicios.filas_partidas import unir_filas_partidas
-from servicios.ocr import bloque_de, extraer_capa_ocr
+from servicios.ocr import bloque_de, extraer_capa_ocr, lectura_por_pagina
 
 logger = logging.getLogger(__name__)
 
@@ -698,6 +698,8 @@ def _cerrar_resultado(
     if estructura:
         # Solo cuando se pudo leer el esquema: sin él no se sabe qué era obligatorio, y una lista vacía diría «no faltó nada».
         metadata["campos_ausentes"] = _campos_ausentes(estructura, datos)
+    # NEX-594: qué tan bien se leyó cada página, para que el aviso de lo que faltó diga si alguna se leyó mal o casi no tiene texto.
+    metadata["lectura"] = lectura_por_pagina(capa_ocr)
     if transformar is not None:
         datos = transformar(datos)
     # El PROMEDIO va primero porque es el que la interfaz muestra; el mínimo
