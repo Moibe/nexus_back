@@ -23,6 +23,7 @@ Lo que se prueba (Moibe, 2026-10-29: «una cosa es el file y otra los datos que 
 - las reglas de la base: valor o motivo (nunca los dos, nunca ninguno), y borrar el documento se lleva todo lo suyo.
 """
 
+import json
 import os
 import shutil
 import sys
@@ -408,6 +409,122 @@ try:
     k.execute("SELECT metadataJson FROM nexus.extractionRuns r JOIN nexus.documents d ON d.documentId = r.documentId WHERE d.publicId = ?", d4)
     rev("la corrida lo anota", '"reglasDeNormalizacion": true' in (k.fetchone()[0] or ""))
     rev("un tipo sin reglas no cambia nada (el acta de siempre)", campos(adm, org, d2)["denominacion"]["valorCrudo"] in (None, "ACME SA DE CV") and campos(adm, org, d2)["denominacion"]["valor"] != "acme sa de cv")
+
+    titulo("9d · Un campo de tipo FECHA se guarda como fecha: la vigencia de la INE (2026-11-30)")
+    from servicios import datos_extraidos as _de  # noqa: E402
+
+    ESTRUCTURA_INE = {
+        "vigencia": {"obligatorio": True, "multiple": False},
+        "fecha_de_nacimiento": {"obligatorio": True, "multiple": False},
+        "emision": {"obligatorio": False, "multiple": False},
+        "ano_de_registro": {"obligatorio": False, "multiple": False},
+    }
+
+    async def _estructura_por_procesador(procesador_id):
+        return ESTRUCTURA_INE if procesador_id in ("proc-fechas", "proc-fechas-beta", "proc-vig-texto") else ESTRUCTURA
+
+    ia._estructura_de = _estructura_por_procesador  # type: ignore[assignment]
+
+    def tipo_con_campos(bearer, tenant, nombre, procesador, tipo_de_vigencia):
+        tid = "tipo-" + uuid.uuid4().hex
+        rr = c.put(f"/tipos-documentales/{tid}", json={"tenant": tenant, "revision": 0, "datos": {
+            "nombre": nombre, "descripcion": "", "estado": "activo", "procesadorId": procesador,
+            "campos": [
+                {"nombre": "Vigencia", "tipoDato": tipo_de_vigencia, "reglaTransformacion": ""},
+                {"nombre": "Fecha de nacimiento", "tipoDato": "fecha", "reglaTransformacion": ""},
+                {"nombre": "Emisión", "tipoDato": "fecha", "reglaTransformacion": ""},
+                {"nombre": "Año de registro", "tipoDato": "texto", "reglaTransformacion": ""},
+            ],
+        }}, headers=cab(bearer))
+        assert rr.status_code == 200, rr.text
+        return tid
+
+    def ine_con(vigencia):
+        return {"document": {"text": "", "pages": [{}], "entities": [
+            entidad("vigencia", vigencia, 0.97), entidad("fecha_de_nacimiento", "13/10/2006", 0.97, fecha={"year": 2006, "month": 10, "day": 13}),
+            entidad("emision", "2024", 0.9), entidad("ano_de_registro", "2024", 0.9),
+        ]}}
+
+    fechas = tipo_con_campos(adm, org, "INE con fechas", "proc-fechas", "fecha")
+    respuestas["proc-fechas"] = ine_con("2024-2034")
+    dA = subir(adm, org, 11)
+    r = extraer(adm, org, dA, fechas, "proc-fechas")
+    rev("al extraer: la vigencia «2024-2034» vuelve como 2034-12-31, con lo leído en value_raw",
+        r.status_code == 200 and r.json()["vigencia"]["value_normalized"] == "2034-12-31" and r.json()["vigencia"]["value_raw"] == "2024-2034", r.text[:300])
+    f = campos(adm, org, dA)
+    rev("en la base: la fecha y lo leído", f["vigencia"]["valor"] == "2034-12-31" and f["vigencia"]["valorCrudo"] == "2024-2034", f["vigencia"])
+    rev("la fecha de nacimiento, que ya venía como fecha, igual", f["fecha_de_nacimiento"]["valor"] == "2006-10-13", f["fecha_de_nacimiento"])
+    rev("un año suelto en una fecha que NO es de vigencia (Emisión) se queda como vino", f["emision"]["valor"] == "2024", f["emision"])
+    rev("un año en un campo de texto se queda como vino", f["ano_de_registro"]["valor"] == "2024", f["ano_de_registro"])
+    k.execute("SELECT valorFecha, valorNumero FROM nexus.vDatoExtraido WHERE documento = ? AND campo = 'vigencia'", dA)
+    vf = k.fetchone()
+    rev("para la búsqueda y las reglas ya ES una fecha (valorFecha de la vista)", str(vf[0]) == "2034-12-31" and vf[1] is None, tuple(vf))
+    respuestas["proc-fechas"] = ine_con("2025")
+    dB = subir(adm, org, 12)
+    extraer(adm, org, dB, fechas, "proc-fechas")
+    rev("«2025» → 2025-12-31", campos(adm, org, dB)["vigencia"]["valor"] == "2025-12-31" and campos(adm, org, dB)["vigencia"]["valorCrudo"] == "2025")
+
+    # Lo extraído ANTES de la regla: se simula devolviendo el valor normalizado a lo leído, como se guardaba.
+    respuestas["proc-fechas"] = ine_con("2024-2034")
+    dC = subir(adm, org, 13)
+    extraer(adm, org, dC, fechas, "proc-fechas")
+    extraer(adm, org, dC, fechas, "proc-fechas")  # dos corridas: solo la vigente se corrige
+    dD = subir(adm, org, 14)
+    extraer(adm, org, dD, fechas, "proc-fechas")
+    rr = c.post(f"/expedientes/documentos/{dD}/datos/correcciones", json={"tenant": org, "ruta": "vigencia", "valor": "2031-05-05", "motivo": "la leí yo"}, headers=cab(adm))
+    assert rr.status_code == 201, rr.text
+    de_texto = tipo_con_campos(adm, org, "Licencia", "proc-vig-texto", "texto")
+    respuestas["proc-vig-texto"] = ine_con("2025")
+    dE = subir(adm, org, 15)
+    extraer(adm, org, dE, de_texto, "proc-vig-texto")
+    rev("una «Vigencia» declarada como TEXTO no se convierte", campos(adm, org, dE)["vigencia"]["valor"] == "2025")
+    # En la otra organización, un tipo que se llama IGUAL pero declara la vigencia como texto.
+    fechas_beta = tipo_con_campos(adm_b, otra, "INE con fechas", "proc-fechas-beta", "texto")
+    respuestas["proc-fechas-beta"] = ine_con("2025")
+    dF = subir(adm_b, otra, 16)
+    extraer(adm_b, otra, dF, fechas_beta, "proc-fechas-beta")
+
+    def interno(doc):
+        k.execute("SELECT documentId FROM nexus.documents WHERE publicId = ?", doc)
+        return k.fetchone()[0]
+
+    def vigencias(doc):
+        k.execute("SELECT r.runId, f.valueRaw, f.valueNormalized FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId "
+                  "WHERE r.documentId = ? AND f.fieldPath = 'vigencia' ORDER BY r.runId", interno(doc))
+        return [tuple(x) for x in k.fetchall()]
+
+    for doc in (dA, dB, dC, dD):
+        k.execute("UPDATE f SET f.valueNormalized = f.valueRaw FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId WHERE r.documentId = ? AND f.fieldPath = 'vigencia'", interno(doc))
+    # El tipo con que se extrajo dB «se borró» (la corrida conserva su nombre); y la de la otra organización, igual.
+    k.execute("UPDATE nexus.extractionRuns SET documentTypeId = NULL WHERE documentId IN (?, ?)", interno(dB), interno(dF))
+    k.execute("DELETE FROM nexus.documentIndexes WHERE documentId = ?", interno(dA))
+    rev("montaje de «antes de la regla»: las vigencias guardadas como se leyeron", [v[2] for v in vigencias(dA)] == ["2024-2034"] and [v[2] for v in vigencias(dB)] == ["2025"] and [v[2] for v in vigencias(dC)] == ["2024-2034", "2024-2034"], (vigencias(dA), vigencias(dB), vigencias(dC)))
+    k.execute("SELECT count(*) FROM nexus.auditEvents WHERE action = 'EXTRACTION_RENORMALIZED'")
+    antes_de_auditar = k.fetchone()[0]
+
+    hecho = _de.normalizar_fechas_guardadas()
+    rev("la pasada corrige 4 documentos, un valor cada uno", hecho == {"documentos": 4, "valores": 4}, hecho)
+    rev("la vigente de un documento: 2034-12-31, y lo leído intacto", vigencias(dA) == [(vigencias(dA)[0][0], "2024-2034", "2034-12-31")], vigencias(dA))
+    rev("la de una corrida cuyo tipo se borró: con el tipo de la organización que hoy se llama igual", [v[1:] for v in vigencias(dB)] == [("2025", "2025-12-31")], vigencias(dB))
+    rev("de dos corridas, solo la vigente; la anterior es historia y se queda", [v[2] for v in vigencias(dC)] == ["2024-2034", "2034-12-31"], vigencias(dC))
+    fD = campos(adm, org, dD)["vigencia"]
+    rev("un campo corregido a mano: lo vigente sigue siendo la corrección, y debajo queda la fecha", fD["valor"] == "2031-05-05" and fD["corregido"] and fD["valorExtraido"] == "2034-12-31", fD)
+    rev("la «Vigencia» de texto sigue igual", [v[2] for v in vigencias(dE)] == ["2025"], vigencias(dE))
+    rev("la de la OTRA organización (mismo nombre de tipo, vigencia de texto) no se toca", [v[2] for v in vigencias(dF)] == ["2025"], vigencias(dF))
+    k.execute("SELECT valorFecha FROM nexus.vDatoExtraido WHERE documento = ? AND campo = 'vigencia'", dB)
+    rev("…y la vista ya la da como fecha", str(k.fetchone()[0]) == "2025-12-31")
+    k.execute("SELECT dataJson FROM nexus.auditEvents WHERE action = 'EXTRACTION_RENORMALIZED' ORDER BY eventId")
+    rastros = [json.loads(x[0]) for x in k.fetchall()][antes_de_auditar:]
+    de_dB = next((x for x in rastros if x.get("documento") == dB), {})
+    rev("cada documento deja su rastro con el antes y el después", len(rastros) == 4 and de_dB.get("tenant") == org and de_dB.get("campos") == [{"ruta": "vigencia", "antes": "2025", "despues": "2025-12-31"}]
+        and str(de_dB.get("corrida", "")).startswith("extraccion-"), rastros[:2])
+    k.execute("SELECT status FROM nexus.documentIndexes WHERE documentId = ?", interno(dA))
+    fila = k.fetchone()
+    rev("el índice de la búsqueda queda programado para rehacer su fragmento de datos", fila is not None and fila[0] == "INDEX_PENDING", fila)
+    rev("es idempotente: otra pasada no cambia nada", _de.normalizar_fechas_guardadas() == {"documentos": 0, "valores": 0})
+    k.execute("SELECT count(*) FROM nexus.auditEvents WHERE action = 'EXTRACTION_RENORMALIZED'")
+    rev("…ni deja más rastros", k.fetchone()[0] == antes_de_auditar + 4)
+    ia._estructura_de = _estructura_falsa  # type: ignore[assignment]
 
     titulo("10 · Las reglas de la base")
     k.execute("SELECT TOP (1) runId FROM nexus.extractionRuns WHERE status = 'ok'")

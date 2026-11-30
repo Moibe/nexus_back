@@ -759,6 +759,28 @@ def detener_indice_semantico() -> None:
     indice_semantico.detener()
 
 
+@app.on_event("startup")
+def normalizar_fechas_ya_extraidas() -> None:
+    """Una pasada, en un hilo aparte para no retrasar el arranque: los campos de FECHA ya extraídos que no quedaron guardados como fecha (la vigencia de
+    una INE, «2025» o «2024-2034») se vuelven a derivar con la regla de hoy (`datos_extraidos.normalizar_fechas_guardadas`, 2026-11-30). Es idempotente:
+    lo que ya es fecha no se revisa. Si falla (la base no responde), no tumba la app: lo intenta el siguiente arranque."""
+    if not SQLSERVER_HOST:
+        return
+    import threading
+
+    def pasada() -> None:
+        try:
+            from servicios import datos_extraidos
+
+            hecho = datos_extraidos.normalizar_fechas_guardadas()
+            if hecho["valores"]:
+                logger.info("Fechas ya extraídas: %s valores de %s documentos quedaron como fecha.", hecho["valores"], hecho["documentos"])
+        except Exception:  # noqa: BLE001 — una pasada que falla no debe tumbar nada
+            logger.exception("No se pudo normalizar las fechas ya extraídas; se intentará en el siguiente arranque.")
+
+    threading.Thread(target=pasada, name="normalizar-fechas", daemon=True).start()
+
+
 if __name__ == "__main__":
     import uvicorn
 

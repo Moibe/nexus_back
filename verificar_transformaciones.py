@@ -137,5 +137,64 @@ dos = {"ano": {"value_raw": "a", "value_normalized": "a", "metodo_confianza": "e
 n2 = T.aplicar_a_resultado(dos, [{"nombre": "Año", "tipoDato": "texto", "reglaTransformacion": ""}, {"nombre": "ano", "tipoDato": "texto", "reglaTransformacion": "mayusculas"}])
 rev("dos campos con el mismo nombre normalizado («Año» y «ano») van con su sufijo, como en el esquema", n2 == 1 and dos["ano"]["value_normalized"] == "a" and dos["ano_2"]["value_normalized"] == "B", dos)
 
+print("un campo de tipo FECHA se guarda como fecha, y la vigencia que solo trae años es el 31 de diciembre (2026-11-30)")
+for entrada, esperado in {
+    "2025": "2025-12-31",
+    "2024-2034": "2034-12-31",
+    "2024 - 2034": "2034-12-31",
+    "2024 – 2034": "2034-12-31",
+    "2024/2034": "2034-12-31",
+    "2024 a 2034": "2034-12-31",
+    "2024 al 2034": "2034-12-31",
+    "2024 hasta 2034": "2034-12-31",
+    " 2030 ": "2030-12-31",
+    "2034-2024": None,
+    "1850": None,
+    "25": None,
+    "2025-06": None,
+    "PERMANENTE": None,
+    "20242034": None,
+}.items():
+    rev(f"fin_de_vigencia: «{entrada}» → «{esperado}»", T.fin_de_vigencia(entrada) == esperado, T.fin_de_vigencia(entrada))
+for nombre, esperado in {
+    "Vigencia": True, "VIGENCIA": True, "Vigencia de la credencial": True, "Fecha de vencimiento": True, "Vence": True, "Expiración": True,
+    "Fecha expiracion": True, "Fecha caducidad": True, "Válido hasta": True, "Validez": True,
+    "Fecha expedición": False, "Emisión": False, "Año de registro": False, "Fecha de nacimiento": False, "Fecha de validación": False, "Convenio": False,
+}.items():
+    rev(f"es_de_vigencia: «{nombre}» → {esperado}", T.es_de_vigencia({"nombre": nombre}) is esperado)
+rev("es_de_vigencia: sin nombre o sin campo, no", T.es_de_vigencia({}) is False and T.es_de_vigencia(None) is False)
+
+VIG = {"nombre": "Vigencia", "tipoDato": "fecha", "reglaTransformacion": ""}
+NAC = {"nombre": "Fecha de nacimiento", "tipoDato": "fecha", "reglaTransformacion": ""}
+rev("sin regla, a un campo de tipo fecha le toca fecha_iso", T.regla_efectiva(VIG) == "fecha_iso" and T.regla_efectiva(NAC) == "fecha_iso")
+rev("…y a uno de texto, número o grupo, ninguna", all(T.regla_efectiva({"nombre": "Vigencia", "tipoDato": t, "reglaTransformacion": ""}) is None for t in ("texto", "numero", "lista", "grupo")))
+rev("…y la regla que se le puso manda", T.regla_efectiva({"nombre": "X", "tipoDato": "fecha", "reglaTransformacion": "mayusculas"}) == "mayusculas")
+for entrada, esperado in {"2025": "2025-12-31", "2024-2034": "2034-12-31", "15/03/2030": "2030-03-15", "26-jul-2028": "2028-07-26", "2030-03-15": "2030-03-15",
+                          "2030-03-15T10:00:00Z": "2030-03-15T10:00:00Z", "PERMANENTE": "PERMANENTE"}.items():
+    salida = T.aplicar(T.regla_efectiva(VIG), entrada, VIG)
+    rev(f"Vigencia (fecha, sin regla): «{entrada}» → «{esperado}»", salida == esperado, salida)
+for entrada, esperado in {"1963": "1963", "2024-2034": "2024-2034", "28/07/1963": "1963-07-28", "1963-07-28": "1963-07-28"}.items():
+    salida = T.aplicar(T.regla_efectiva(NAC), entrada, NAC)
+    rev(f"Fecha de nacimiento (fecha, sin regla): «{entrada}» → «{esperado}» (un año suelto no se inventa)", salida == esperado, salida)
+VIG_ISO = {"nombre": "Vigencia", "tipoDato": "fecha", "reglaTransformacion": "fecha_iso"}
+rev("con la regla fecha_iso puesta, la vigencia también: «2025» → «2025-12-31»", T.aplicar("fecha_iso", "2025", VIG_ISO) == "2025-12-31")
+rev("…y la regla puesta sigue quitando la hora, como antes", T.aplicar("fecha_iso", "2030-03-15T10:00:00Z", VIG_ISO) == "2030-03-15")
+rev("fecha_iso en un campo de TEXTO no convierte un año (como antes)", T.aplicar("fecha_iso", "2025", {"nombre": "Vigencia", "tipoDato": "texto", "reglaTransformacion": "fecha_iso"}) == "2025")
+rev("fecha_iso sin campo (como se usaba): un año se queda", T.aplicar("fecha_iso", "2025") == "2025")
+ine = {
+    "vigencia": {"value_raw": "2024-2034", "value_normalized": "2024-2034", "confianza": 97.0, "metodo_confianza": "extractor_confidence", "page_number": 1},
+    "fecha_de_nacimiento": {"value_raw": "13/10/2006", "value_normalized": "2006-10-13", "confianza": 97.0, "metodo_confianza": "extractor_confidence", "page_number": 1},
+    "ano_de_registro": {"value_raw": "2024", "value_normalized": "2024", "confianza": 97.0, "metodo_confianza": "extractor_confidence", "page_number": 1},
+    "emision": {"value_raw": "2024", "value_normalized": "2024", "confianza": 97.0, "metodo_confianza": "extractor_confidence", "page_number": 1},
+}
+campos_ine = [VIG, NAC, {"nombre": "Año de registro", "tipoDato": "texto", "reglaTransformacion": ""}, {"nombre": "Emisión", "tipoDato": "fecha", "reglaTransformacion": ""}]
+n3 = T.aplicar_a_resultado(ine, campos_ine)
+rev("una INE: solo cambia la vigencia (la fecha ya ISO, el año de registro de texto y la emisión de un año se quedan)",
+    n3 == 1 and ine["vigencia"]["value_normalized"] == "2034-12-31" and ine["vigencia"]["value_raw"] == "2024-2034"
+    and ine["fecha_de_nacimiento"]["value_normalized"] == "2006-10-13" and ine["ano_de_registro"]["value_normalized"] == "2024" and ine["emision"]["value_normalized"] == "2024", ine)
+rev("campos_de_fecha: los sueltos de tipo fecha, por su llave", sorted(T.campos_de_fecha(campos_ine)) == ["emision", "fecha_de_nacimiento", "vigencia"], sorted(T.campos_de_fecha(campos_ine)))
+rev("…sin los de un grupo ni los que traen otra regla",
+    T.campos_de_fecha([{"nombre": "Socios", "tipoDato": "grupo", "subcampos": [{"nombre": "Vigencia", "tipoDato": "fecha"}]}, {"nombre": "Vence", "tipoDato": "fecha", "reglaTransformacion": "mayusculas"}]) == {})
+
 print("\nTODO BIEN" if not fallas else f"\n{fallas} FALLA(S)")
 sys.exit(1 if fallas else 0)

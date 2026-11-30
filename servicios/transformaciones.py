@@ -19,6 +19,13 @@ Reglas (las llaves son las que guarda el front en `reglaTransformacion`):
   · valor_canonico  lleva una variante a uno de los «valores de la lista» del campo: «masc», «M.» → «Masculino». Compara sin acentos, mayúsculas ni
                     puntuación; acepta el valor exacto o una abreviatura que solo empiece UNO de los valores. Sin lista, o si no hay a cuál, se queda igual.
 
+UN CAMPO DE TIPO FECHA SE GUARDA COMO FECHA (2026-11-30, Moibe: «arregla lo de la vigencia de las INE para que sea fecha»). Declarar un campo como
+«fecha» ya es pedir una fecha, así que no hace falta ponerle regla: se comporta como si tuviera `fecha_iso`. Y si el campo es de VIGENCIA (su nombre
+habla de vigencia, vencimiento, expiración o caducidad) y lo impreso es solo un año o un rango de años —la INE dice «2025» o «2024-2034»—, se guarda el
+31 de diciembre del último año: una credencial vale hasta el último día del año de su vigencia. Sin eso «2025» quedaba como número y «2024-2034» como
+texto, la búsqueda y las reglas de fecha no los veían, y «¿qué INE ya vencieron?» respondía cero. Un año suelto en una fecha que NO es de vigencia
+(una emisión, un registro) se queda como vino: ahí no se sabe qué día sería, y no se inventa.
+
 Este módulo es PURO (no toca red ni base): se prueba con `verificar_transformaciones.py`.
 """
 
@@ -85,6 +92,45 @@ def fecha_iso(valor: str) -> str | None:
     return None
 
 
+TIPO_FECHA = "fecha"
+_ISO = re.compile(r"[12]\d{3}-[01]\d-[0-3]\d")
+_ANIO_4 = r"(?:19|20|21)\d{2}"
+# De qué habla el NOMBRE de un campo de vigencia, sin acentos y en minúsculas: «Vigencia», «Fecha de vencimiento», «Vence», «Expiración»,
+# «Fecha expiracion», «Caducidad», «Válido hasta», «Validez». «Expedición» y «Emisión» no entran: son cuándo se dio, no hasta cuándo vale.
+_DE_VIGENCIA = re.compile(r"vigen|venc|expir|caduc|valid[oa]s?\s+hasta|validez")
+
+
+def fin_de_vigencia(valor: str) -> str | None:
+    """El último día de una vigencia que solo trae años: «2025» → «2025-12-31»; «2024-2034», «2024 – 2034», «2024/2034», «2024 a 2034» →
+    «2034-12-31» (el del ÚLTIMO año). `None` si no es eso (o si el rango va al revés)."""
+    t = valor.strip()
+    if m := re.fullmatch(rf"({_ANIO_4})", t):
+        return f"{m[1]}-12-31"
+    if m := re.fullmatch(rf"({_ANIO_4})\s*(?:[-–—/]|al?|hasta)\s*({_ANIO_4})", t, re.IGNORECASE):
+        return f"{m[2]}-12-31" if int(m[2]) >= int(m[1]) else None
+    return None
+
+
+def es_de_vigencia(campo: dict[str, Any] | None) -> bool:
+    """Si el campo habla de hasta cuándo vale el documento, por su nombre."""
+    nombre = (campo or {}).get("nombre")
+    return isinstance(nombre, str) and bool(_DE_VIGENCIA.search(_sin_acentos(nombre).lower()))
+
+
+def fecha_de_campo(valor: str, campo: dict[str, Any] | None) -> str:
+    """Lo que se guarda en un campo declarado como FECHA: la fecha en AAAA-MM-DD si se entiende; en un campo de vigencia, el fin del año cuando
+    solo trae años; si no, el valor como vino."""
+    return fecha_iso(valor) or (fin_de_vigencia(valor) if es_de_vigencia(campo) else None) or valor
+
+
+def regla_efectiva(campo: dict[str, Any]) -> str | None:
+    """La regla que le toca a un campo: la que se le puso; y sin regla, `fecha_iso` si el campo es de tipo fecha. `None` si no le toca ninguna."""
+    regla = campo.get("reglaTransformacion")
+    if regla in REGLAS:
+        return regla
+    return "fecha_iso" if campo.get("tipoDato") == TIPO_FECHA else None
+
+
 _SIMBOLOS = re.compile(r"(?i)us\$|mx\$|\$|€|£|¥|\b(?:mxn|mxp|usd|eur|m\.?\s?n\.?|pesos?|d[oó]lares?|euros?)(?=\W|$)\.?")
 
 
@@ -132,7 +178,13 @@ def aplicar(regla: str | None, valor: str | None, campo: dict[str, Any] | None =
     if not regla or not isinstance(valor, str) or not valor:
         return valor
     if regla == "fecha_iso":
-        return fecha_iso(valor) or valor
+        if (campo or {}).get("tipoDato") != TIPO_FECHA:
+            return fecha_iso(valor) or valor
+        # Un campo declarado como fecha (ver el encabezado). Sin regla propia, lo que ya empieza con una fecha ISO (aunque traiga hora) no se toca:
+        # así lo mandó el extractor y así se ha guardado siempre.
+        if (campo or {}).get("reglaTransformacion") != "fecha_iso" and _ISO.match(valor.strip()):
+            return valor
+        return fecha_de_campo(valor, campo)
     if regla == "quitar_moneda":
         return quitar_moneda(valor)
     if regla in ("mayusculas", "cambiar_caja"):
@@ -147,20 +199,25 @@ def aplicar(regla: str | None, valor: str | None, campo: dict[str, Any] | None =
 
 
 def _reglas_por_llave(campos: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Los campos SUELTOS con regla, por el nombre con que el extractor los devuelve (`esquema.nombres_en_google`, la misma regla con que se armó su
-    esquema). Los grupos y sus subcampos no tienen regla."""
+    """Los campos SUELTOS a los que les toca una regla (`regla_efectiva`: la suya o, sin regla, la de las fechas), por el nombre con que el
+    extractor los devuelve (`esquema.nombres_en_google`, la misma regla con que se armó su esquema). Los grupos y sus subcampos no tienen regla."""
     from servicios.esquema import TIPO_GRUPO, nombres_en_google
 
     nombres = nombres_en_google(campos)
     por_llave: dict[str, dict[str, Any]] = {}
     for campo in campos:
-        regla = campo.get("reglaTransformacion")
-        if campo.get("tipoDato") == TIPO_GRUPO or regla not in REGLAS:
+        if campo.get("tipoDato") == TIPO_GRUPO or regla_efectiva(campo) is None:
             continue
         grupo, llave = nombres.get(campo.get("nombre", ""), (None, None))
         if llave and grupo is None:
             por_llave[llave] = campo
     return por_llave
+
+
+def campos_de_fecha(campos: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Los campos sueltos de tipo FECHA a los que les toca la regla de las fechas, por su llave en lo extraído. Es lo que revisa
+    `datos_extraidos.normalizar_fechas_guardadas` en lo que se extrajo antes de que existiera esta regla."""
+    return {llave: campo for llave, campo in _reglas_por_llave(campos).items() if campo.get("tipoDato") == TIPO_FECHA and regla_efectiva(campo) == "fecha_iso"}
 
 
 def aplicar_a_resultado(resultado: dict[str, Any] | None, campos: list[dict[str, Any]]) -> int:
@@ -183,7 +240,7 @@ def aplicar_a_resultado(resultado: dict[str, Any] | None, campos: list[dict[str,
             valor = nodo.get("value_raw")
         if not isinstance(valor, str):
             return
-        nuevo = aplicar(campo["reglaTransformacion"], valor, campo)
+        nuevo = aplicar(regla_efectiva(campo), valor, campo)
         if nuevo != valor:
             if nodo.get("value_raw") is None:
                 nodo["value_raw"] = valor

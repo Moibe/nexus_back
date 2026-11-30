@@ -11,7 +11,9 @@ dónde vinieron; aquí vive lo que Document AI dijo de él:
 - **correcciones** (`field_correction`): una persona corrige un valor y queda como fila nueva; el dato original nunca se toca.
 
 Todo es de solo agregar. Lo vigente de un documento lo da la vista `nexus.vEntityFactCurrent` (su última corrida que terminó, con la última
-corrección de cada campo): es lo que leerá el motor de reglas.
+corrección de cada campo): es lo que leerá el motor de reglas. La única excepción es `normalizar_fechas_guardadas` (2026-11-30): el valor
+NORMALIZADO de un campo es derivado de lo leído con las reglas y se puede volver a derivar cuando la regla cambia; lo leído (`valueRaw`) nunca se
+toca, y cada cambio queda en la auditoría.
 
 Quien escribe es el SERVIDOR, no el navegador: `/ia/clasificar` y `/ia/extraer` guardan lo que Google les contestó cuando la petición dice
 de qué documento se trata. Así nadie puede guardar datos que Document AI no produjo.
@@ -20,6 +22,7 @@ Solo SQL (decisión del 2026-10-28): sin base, escribir levanta `SinBase` y leer
 """
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +32,8 @@ from config import SQLSERVER_HOST
 from servicios import indice_semantico, transformaciones
 from servicios.bloques import es_campo
 from servicios.tipos_documentales_comun import momento
+
+logger = logging.getLogger(__name__)
 
 #: Las llaves de la respuesta de una extracción que NO son campos.
 _NO_SON_CAMPOS = frozenset({"confianza_promedio", "confianza_minima", "ocr", "_metadata"})
@@ -382,6 +387,88 @@ def corregir(tenant: str, documento_id: object, ruta: object, valor: object, mot
     indice_semantico.programar_seguro(documento, tenant)
     campo = next((c for c in de_documento(tenant, documento_id)["campos"] if c["ruta"] == ruta), None)
     return campo or {}
+
+
+#: Lo que YA es una fecha para las vistas (`valorFecha` de la 0015): eso no se revisa.
+_YA_ES_FECHA = "[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]%"
+
+
+def normalizar_fechas_guardadas() -> dict[str, int]:
+    """Vuelve a derivar el valor normalizado de los campos de FECHA ya extraídos que no quedaron como fecha (2026-11-30, Moibe: «arregla lo de la
+    vigencia de las INE para que sea fecha»). La regla de las fechas (`transformaciones.fecha_de_campo`) se aplica al extraer; esto la aplica a lo
+    que se extrajo ANTES de que existiera: la vigencia de una INE guardada como «2025» o «2024-2034» pasa a «2025-12-31» / «2034-12-31».
+
+    Es la ÚNICA escritura de este módulo que no agrega una fila: `valueNormalized` es un valor DERIVADO de lo leído con las reglas, y aquí se vuelve
+    a derivar. Lo que se leyó (`valueRaw`) no cambia nunca (si venía vacío, recibe el valor de antes, para no perderlo), y cada documento tocado
+    deja `EXTRACTION_RENORMALIZED` en la auditoría con el antes y el después de cada campo. Las correcciones a mano no se tocan.
+
+    Qué revisa: la extracción VIGENTE de cada documento, los campos sueltos que su tipo documental declara como fecha y cuyo valor no es ya una fecha.
+    Una extracción cuyo tipo se borró se revisa con el tipo de la misma organización que hoy se llama igual (la INE de antes con la INE de hoy); si
+    no hay, se queda como está. Solo cambia lo que la regla entiende: lo demás se queda como vino. Es idempotente: lo convertido ya no se vuelve a
+    revisar. Después, el índice de la búsqueda en documentos rehace el fragmento de datos de cada documento tocado.
+
+    Devuelve `{"documentos", "valores"}`: cuántos documentos y cuántos valores cambió."""
+    from servicios import auditoria
+
+    tablas = _tablas()
+    with tablas.lectura() as cur:
+        cur.execute("SELECT documentTypeId, tenant, name, dataJson FROM nexus.documentTypes")
+        tipos = cur.fetchall()
+    por_documento: dict[int, dict[str, Any]] = {}
+    for tipo_id, tenant, nombre, data_json in tipos:
+        try:
+            campos = [c for c in ((json.loads(data_json or "{}") or {}).get("campos") or []) if isinstance(c, dict)]
+        except ValueError:
+            continue
+        de_fecha = transformaciones.campos_de_fecha(campos)
+        if not de_fecha:
+            continue
+        llaves = sorted(de_fecha)
+        with tablas.lectura() as cur:
+            cur.execute(
+                "SELECT f.factId, f.fieldPath, f.fieldName, f.valueNormalized, r.publicId, d.documentId, d.publicId "
+                "FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId JOIN nexus.documents d ON d.documentId = r.documentId "
+                "WHERE d.tenant = ? AND (r.documentTypeId = ? OR (r.documentTypeId IS NULL AND r.documentTypeName = ?)) "
+                "AND r.runId = (SELECT MAX(r2.runId) FROM nexus.extractionRuns r2 WHERE r2.documentId = r.documentId AND r2.status <> 'error') "
+                f"AND f.fieldName IN ({', '.join('?' * len(llaves))}) AND f.fieldPath NOT LIKE '%.%' "
+                "AND f.valueNormalized IS NOT NULL AND f.valueNormalized NOT LIKE ?",
+                tenant, tipo_id, nombre, *llaves, _YA_ES_FECHA,
+            )
+            candidatos = cur.fetchall()
+        for hecho, ruta, llave, valor, corrida, documento, documento_publico in candidatos:
+            campo = de_fecha.get(llave)
+            if campo is None or not isinstance(valor, str):
+                continue
+            nuevo = transformaciones.aplicar(transformaciones.regla_efectiva(campo), valor, campo)
+            if not isinstance(nuevo, str) or nuevo == valor or len(nuevo) > _MAX_VALOR:
+                continue
+            d = por_documento.setdefault(documento, {"tenant": tenant, "documento": documento_publico, "corrida": corrida, "cambios": []})
+            d["cambios"].append({"hecho": hecho, "ruta": ruta, "antes": valor, "despues": nuevo})
+
+    valores = 0
+    documentos = 0
+    for documento, d in por_documento.items():
+        hechos: list[dict[str, str]] = []
+        with tablas.transaccion() as cur:
+            for c in d["cambios"]:
+                # Solo si sigue como se leyó (nadie lo cambió entre tanto); `valueRaw` conserva lo leído y, si venía vacío, recibe el valor de antes.
+                cur.execute(
+                    "UPDATE nexus.entityFacts SET valueNormalized = ?, valueRaw = COALESCE(valueRaw, valueNormalized) WHERE factId = ? AND valueNormalized = ?",
+                    c["despues"], c["hecho"], c["antes"],
+                )
+                if cur.rowcount == 1:
+                    hechos.append({"ruta": c["ruta"], "antes": c["antes"], "despues": c["despues"]})
+        if not hechos:
+            continue
+        documentos += 1
+        valores += len(hechos)
+        try:
+            auditoria.registrar(auditoria.EXTRACTION_RENORMALIZED, tenant=d["tenant"], documento=d["documento"], corrida=d["corrida"], campos=hechos)
+        except Exception as exc:  # noqa: BLE001 — el rastro no deshace lo ya corregido
+            logger.warning("No se pudo anotar EXTRACTION_RENORMALIZED de %s: %s", d["documento"], exc)
+        # El fragmento de datos del documento cambió («Vigencia: 2034-12-31»): el índice de la búsqueda lo rehace.
+        indice_semantico.programar_seguro(documento, d["tenant"])
+    return {"documentos": documentos, "valores": valores}
 
 
 # ── Leer ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
