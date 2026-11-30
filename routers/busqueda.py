@@ -306,6 +306,9 @@ class BusquedaEnDocumentos(BaseModel):
 
 
 MENSAJE_SIN_VECTORES = "La búsqueda en documentos no está disponible por el momento. Intenta en unos minutos."
+# 2026-11-30: hasta hoy las dos fallas daban el mismo texto y, sin el log del servidor, no se sabía cuál había pasado. Ahora cada una dice lo suyo
+# (el `codigo` del detalle también lo dice): sin vector de la consulta, el de arriba; sin la conexión de solo lectura, este.
+MENSAJE_SIN_INDICE = "No se pudo leer el índice de los documentos por el momento. Intenta en unos minutos."
 
 
 @router.post(
@@ -339,7 +342,7 @@ async def buscar_en_documentos(entrada: BusquedaEnDocumentos, authorization: str
         raise HTTPException(status_code=422, detail={"codigo": "tardo", "mensaje": MENSAJE_TARDO}) from exc
     except (consulta.ConsultaNoDisponible, consulta.ConsultaRechazada, pyodbc.Error) as exc:
         logger.warning("Búsqueda en documentos: la conexión de solo lectura falló para %s: %s", entrada.tenant, exc)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail={"codigo": "sin_configurar", "mensaje": MENSAJE_SIN_VECTORES}) from exc
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail={"codigo": "sin_configurar", "mensaje": MENSAJE_SIN_INDICE}) from exc
 
 
 @router.get(

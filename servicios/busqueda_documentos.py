@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 
 from db import consulta
-from servicios import auditoria, embeddings, fragmentos, indice_semantico
+from servicios import auditoria, embeddings, fragmentos, gemini, indice_semantico
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,8 @@ MAX_LIMITE = 20
 MAX_RESULTADOS = 200
 MAX_TIPOS = 50
 VIGENCIA_VECTOR_S = 1800
+# Cuánto se espera antes de repetir el vector de la consulta cuando Google falló (se repite una sola vez, ver `_vector`).
+PAUSA_REINTENTO_S = 0.5
 MAX_VECTORES_RECORDADOS = 256
 ORDENES = ("relevancia", "fecha")
 SIN_RESULTADOS = "Sin resultados relevantes para tu consulta"
@@ -96,7 +98,15 @@ async def _vector(texto: str) -> tuple[np.ndarray, bool]:
         if guardado and ahora - guardado[1] < VIGENCIA_VECTOR_S:
             _vectores.move_to_end(llave)
             return guardado[0], True
-    vectores, _ = await embeddings.vectores([texto], embeddings.TAREA_CONSULTA)
+    try:
+        vectores, _ = await embeddings.vectores([texto], embeddings.TAREA_CONSULTA)
+    except embeddings.SinEmbeddings as exc:
+        # 2026-11-30: en dev una búsqueda salió bien y la siguiente, minutos después, dio «no está disponible». Un tropiezo con Google no
+        # debe tumbar la búsqueda: se repite UNA vez con una conexión nueva (aun con el tiempo máximo dos veces, cabe en los 30 s del BFF).
+        logger.warning("Búsqueda en documentos: falló el vector de la consulta (%s); se repite una vez con una conexión nueva.", exc)
+        await gemini.olvidar_cliente()
+        await asyncio.sleep(PAUSA_REINTENTO_S)
+        vectores, _ = await embeddings.vectores([texto], embeddings.TAREA_CONSULTA)
     v = np.asarray(vectores[0], dtype=np.float32)
     norma = float(np.linalg.norm(v))
     v = v / norma if norma else v

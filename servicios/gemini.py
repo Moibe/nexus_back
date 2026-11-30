@@ -156,6 +156,18 @@ def _cliente() -> httpx.AsyncClient:
     return par[1]
 
 
+async def olvidar_cliente() -> None:
+    """Cierra y suelta el cliente de este hilo y este loop: la siguiente llamada abre una conexión nueva. Lo usa quien reintenta tras un
+    tropiezo de red, por si la conexión que se reusaba quedó mal (2026-11-30, una búsqueda en documentos que falló en dev). Nunca levanta."""
+    par = getattr(_local, "par", None)
+    _local.par = None
+    if par is not None and par[0] is asyncio.get_running_loop() and not par[1].is_closed:
+        try:
+            await par[1].aclose()
+        except Exception:  # noqa: BLE001 — cerrar es cortesía; lo que importa es no volver a usarlo
+            pass
+
+
 async def _llamar(url: str, headers: dict, cuerpo: dict, timeout: float) -> tuple[int, object]:
     """El POST a Vertex AI, separado para poder sustituirlo en las pruebas. Devuelve `(estado HTTP, cuerpo JSON o texto)`."""
     r = await _cliente().post(url, headers=headers, json=cuerpo, timeout=timeout)

@@ -75,6 +75,7 @@ import config  # noqa: E402
 from app import app  # noqa: E402
 from db import consulta, tablas  # noqa: E402
 from servicios import auditoria, auth, busqueda_documentos, datos_extraidos, embeddings, fragmentos, indice_semantico, usuarios  # noqa: E402
+from routers import busqueda as busqueda_router  # noqa: E402
 
 fallos = 0
 
@@ -485,6 +486,36 @@ indice_semantico.procesar_vencidos()
 rnuevo = buscar(a_admin, ORG_A, consulta="escritura pública notario", limite=20).json()
 rev("un documento recién indexado ya sale (la matriz se recargó sola)", rnuevo["total"] > total_antes and D_NUEVO in {x["documento"] for x in rnuevo["resultados"]})
 rev("cada organización tiene su propia matriz en memoria", set(busqueda_documentos._matrices) == {ORG_A, ORG_B})
+
+# 2026-11-30: en dev una búsqueda salió bien y la siguiente dio «no está disponible». El vector de la consulta se repite UNA vez si Google falla,
+# y las dos fallas ya no dicen lo mismo.
+busqueda_documentos.PAUSA_REINTENTO_S = 0
+LLAMADAS.clear()
+FALLAR["n"] = 1
+r_re = buscar(a_admin, ORG_A, consulta="acciones de los socios fundadores")
+rev("Google falla una vez: la búsqueda se repite sola y responde 200", r_re.status_code == 200 and r_re.json()["total"] >= 1
+    and [t for t, _ in LLAMADAS] == ["RETRIEVAL_QUERY", "RETRIEVAL_QUERY"], f"{r_re.status_code} {[t for t, _ in LLAMADAS]}")
+LLAMADAS.clear()
+FALLAR["n"] = 2
+r_no = buscar(a_admin, ORG_A, consulta="capital social mínimo fijo")
+rev("Google falla dos veces: 503 sin_vectores con su mensaje, tras un solo reintento", r_no.status_code == 503
+    and r_no.json()["detail"] == {"codigo": "sin_vectores", "mensaje": busqueda_router.MENSAJE_SIN_VECTORES} and len(LLAMADAS) == 2, f"{r_no.status_code} {r_no.text[:200]} {len(LLAMADAS)}")
+FALLAR["n"] = 0
+abrir_real = busqueda_documentos.consulta.abrir
+
+
+def _sin_lectura(*a, **k):
+    raise busqueda_documentos.consulta.ConsultaNoDisponible("sin la conexión de solo lectura (doble)")
+
+
+busqueda_documentos.consulta.abrir = _sin_lectura
+try:
+    r_sl = buscar(a_admin, ORG_A, consulta="acciones de los socios fundadores")
+finally:
+    busqueda_documentos.consulta.abrir = abrir_real
+rev("sin la conexión de solo lectura: 503 sin_configurar con OTRO mensaje", r_sl.status_code == 503
+    and r_sl.json()["detail"] == {"codigo": "sin_configurar", "mensaje": busqueda_router.MENSAJE_SIN_INDICE}
+    and busqueda_router.MENSAJE_SIN_INDICE != busqueda_router.MENSAJE_SIN_VECTORES, r_sl.text[:200])
 
 # ── 9. El barrido ───────────────────────────────────────────────────────────────────────────────────────────────────────
 titulo("9. El barrido")
