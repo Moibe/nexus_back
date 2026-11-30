@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -103,14 +104,17 @@ def _llave(valor: str) -> str:
     return "{" + valor.replace("}", "}}") + "}"
 
 
-def _conectar():
+def _conectar(nueva: bool = False):
+    """Una conexión como `usrNexusLectura`. `nueva=True` la pide FUERA del pool de ODBC (con un nombre de aplicación que no se repite), para
+    cuando la que dio el pool ya trae fijado algo que no se puede cambiar (ver `abrir`)."""
     import pyodbc
 
     v = _credenciales()
     servidor = config.SQLSERVER_HOST if "," in config.SQLSERVER_HOST else f"{config.SQLSERVER_HOST},{config.SQLSERVER_PORT}"
+    app = f"Biblioratum consulta {secrets.token_hex(4)}" if nueva else "Biblioratum consulta"
     cadena = (
         f"DRIVER={{{config.SQLSERVER_DRIVER}}};SERVER={servidor};DATABASE={config.SQLSERVER_DB};UID={USUARIO};PWD={_llave(v['SQLSERVER_PASSWORD'])};"
-        f"TrustServerCertificate={config.SQLSERVER_TRUST_CERT};Encrypt={config.SQLSERVER_ENCRYPT};APP=Biblioratum consulta"
+        f"TrustServerCertificate={config.SQLSERVER_TRUST_CERT};Encrypt={config.SQLSERVER_ENCRYPT};APP={app}"
     )
     try:
         con = pyodbc.connect(cadena, timeout=15, autocommit=True)
@@ -160,9 +164,26 @@ def abrir(organizacion: str, tiempo_maximo: int | None = None, expediente: str |
     try:
         cur = con.cursor()
         cur.execute("SET DEADLOCK_PRIORITY LOW")
+        # El pool de ODBC (2026-11-30, reproducido con unixODBC + ODBC Driver 18 como en el servidor): cerrar una conexión la deja viva en el
+        # pool, y la siguiente que se abre es la MISMA sesión, con la organización (y el expediente) que se fijaron antes, de solo lectura. Volver
+        # a fijarlos da 15664 «The key has been set as read_only for this session»: en dev, la búsqueda en documentos con resultados (que abre
+        # una segunda conexión milisegundos después de la primera) fallaba siempre. Por eso primero se mira qué trae: si ya está fijado lo MISMO
+        # (o la organización y nada de expediente, y aquí se pide uno), se usa; si trae otra cosa, se descarta y se abre una sesión nueva fuera
+        # del pool. Al final se comprueba como siempre que lo fijado sea lo pedido.
+        previa, previo = cur.execute(
+            "SELECT CAST(SESSION_CONTEXT(N'organizacion') AS varchar(63)), CAST(SESSION_CONTEXT(N'expediente') AS varchar(63))"
+        ).fetchone()
+        misma = previa is not None and previa.lower() == organizacion.lower() and previo in (None, expediente)
+        if (previa is not None or previo is not None) and not misma:
+            con.close()
+            con = _conectar(nueva=True)
+            cur = con.cursor()
+            cur.execute("SET DEADLOCK_PRIORITY LOW")
+            previa = previo = None
         try:
-            cur.execute("EXEC sys.sp_set_session_context @key = N'organizacion', @value = ?, @read_only = 1", organizacion)
-            if expediente is not None:
+            if previa is None:
+                cur.execute("EXEC sys.sp_set_session_context @key = N'organizacion', @value = ?, @read_only = 1", organizacion)
+            if expediente is not None and previo is None:
                 cur.execute("EXEC sys.sp_set_session_context @key = N'expediente', @value = ?, @read_only = 1", expediente)
         except pyodbc.Error as exc:
             texto, numero = _texto(exc)
