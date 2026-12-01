@@ -401,6 +401,73 @@ try:
 finally:
     procesadores.estructura_del_procesador = original_lectura  # type: ignore[assignment]
 
+caso("[18] NEX-594: qué tan bien se leyó cada página (`_metadata.lectura`)")
+from servicios.ocr import BAJA_CONFIANZA, SIN_TEXTO, lectura_por_pagina  # noqa: E402
+
+
+def _capa(*paginas):
+    """`paginas` = [(número, [(texto, confianza 0-100 o None), …]), …]"""
+    return {
+        "paginas": [{"page_number": n} for n, _ in paginas],
+        "bloques": [{"page_number": n, "texto": t, "confianza": c} for n, lineas in paginas for t, c in lineas],
+    }
+
+
+limpia = [("PASAPORTE MEXICANO", 97.0), ("NOMBRE ANA LOPEZ RUIZ", 96.5)]
+le = lectura_por_pagina(_capa((1, limpia)))
+if le == {"paginas": 1, "poco_legibles": []}:
+    ok("una página bien leída (97 %) no se marca")
+else:
+    mal(f"limpia: {le}")
+le = lectura_por_pagina(_capa((1, limpia), (2, [("TEXTO BORROSO DE LA PAGINA DOS", 67.0), ("MAS TEXTO BORROSO", 70.0)]), (3, [("2", 99.0)])))
+marcadas = {p["pagina"]: p for p in le["poco_legibles"]}
+if (
+    le["paginas"] == 3
+    and set(marcadas) == {2, 3}
+    and marcadas[2]["motivo"] == BAJA_CONFIANZA
+    and marcadas[2]["confianza_promedio"] == 68.5
+    and marcadas[3]["motivo"] == SIN_TEXTO
+    and marcadas[3]["caracteres"] == 1
+):
+    ok("la página 2 (68.5 % de confianza) por baja confianza y la 3 (un carácter) por casi no tener texto; la 1 no")
+else:
+    mal(f"tres páginas: {le}")
+le = lectura_por_pagina(_capa((1, [("UN RENGLON SUFICIENTE SIN CONFIANZA", None)]), (2, [])))
+marcadas = {p["pagina"]: p["motivo"] for p in le["poco_legibles"]}
+if marcadas == {2: SIN_TEXTO}:
+    ok("sin confianzas una página con texto no se marca; una página sin renglones es «sin texto»")
+else:
+    mal(f"sin confianzas: {le}")
+le = lectura_por_pagina(_capa((1, [("EXACTAMENTE OCHENTA", 80.0), ("OTRA LINEA AL OCHENTA", 80.0)])))
+if le["poco_legibles"] == []:
+    ok("80 % justo no se marca (el corte es «debajo de 80»)")
+else:
+    mal(f"80 justo: {le}")
+
+
+async def _con_paginas(procesador_id, contenido, mime_type, version="", opciones=None):
+    texto = "ACME SOCIEDAD ANONIMA DE CAPITAL VARIABLE"
+    return {
+        "document": {
+            "text": texto,
+            "pages": [
+                {"pageNumber": 1, "lines": [{"layout": {"textAnchor": {"textSegments": [{"startIndex": 0, "endIndex": len(texto)}]}, "confidence": 0.6,
+                                                        "boundingPoly": {"normalizedVertices": [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 0.1}, {"x": 0, "y": 0.1}]}}}]},
+            ],
+            "entities": [entidad("denominacion", "ACME")],
+        }
+    }
+
+
+ia._procesar = _con_paginas  # type: ignore[assignment]
+ia._estructura_de = _sin_estructura  # type: ignore[assignment]
+r = asyncio.run(ia.extraer_con_procesador("proc", b"x", "application/pdf", "v1"))
+lectura = r["_metadata"].get("lectura")
+if lectura and lectura["paginas"] == 1 and [p["motivo"] for p in lectura["poco_legibles"]] == [BAJA_CONFIANZA]:
+    ok("la extracción publica `_metadata.lectura` con la página leída al 60 %")
+else:
+    mal(f"_metadata: {r['_metadata']}")
+
 print()
 print("=== FALLÓ ===" if fallas else "=== EXTRACCIÓN GENÉRICA VERIFICADA ===")
 raise SystemExit(1 if fallas else 0)

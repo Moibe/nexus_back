@@ -1939,9 +1939,86 @@ de la base está al día con el código: `esquema_desfasado` si le faltan migrac
 
 **Migraciones en espera (`migraciones/en_espera/`, 2026-11-12).** Una migración ya escrita y probada que depende de algo que hace el DBA (un esquema, un usuario) espera
 en esa subcarpeta: el corredor solo lee los `.sql` de `migraciones/`, así que ningún deploy la intenta (si la intentara, su guarda la detendría y el back de dev no
-reiniciaría hasta que el DBA cumpliera). Cuando el DBA entrega, se mueve a `migraciones/` (renumerándola si su número ya se ocupó) y entra con el siguiente deploy. Hoy
-espera la `0016_consulta_por_organizacion.sql` (las vistas de `[consulta]` separadas por organización para el usuario de solo lectura; `docs/solicitudes-dba.md` §8),
-probada con `verificar_consulta_por_organizacion.py`. El `README.md` de la carpeta dice qué espera cada una.
+reiniciaría hasta que el DBA cumpliera). Cuando el DBA entrega, se mueve a `migraciones/` (renumerándola si su número ya se ocupó) y entra con el siguiente deploy. La
+primera fue la de las vistas de `[consulta]` separadas por organización (`docs/solicitudes-dba.md` §8): esperó como 0016 y entró como **0017** el 2026-11-23, cuando el
+DBA entregó NEX-604 en dev. El `README.md` de la carpeta dice qué espera cada una (hoy, ninguna).
+
+### Consultas de solo lectura: la búsqueda en lenguaje natural (NEX-605, 2026-11-23)
+
+La consulta SQL la escribe un modelo, así que lo que la hace segura lo pone la BASE, no el código ni el modelo. `db/consulta.py` la corre con **`usrNexusLectura`**,
+que solo tiene SELECT sobre el esquema `[consulta]` (NEX-604): leer `[nexus]`, escribir, crear objetos, `EXECUTE AS` u `OPENROWSET` fallan por permiso. Las vistas de
+`[consulta]` (migración 0017) solo devuelven la organización fijada en la conexión con `sp_set_session_context … @read_only = 1`, y `consultar(organizacion, sql)` la fija
+y la COMPRUEBA antes de correr nada; ni la consulta misma puede cambiarla (15664). Una conexión por pregunta. Errores: `ConsultaRechazada` (la base no la aceptó; trae
+el número y el mensaje limpio, para pedirle al modelo que la corrija), `ConsultaTardo` (pasó del tiempo máximo y se canceló en el servidor) y `ConsultaNoDisponible`
+(problema nuestro: credenciales, conexión o no se pudo fijar la organización).
+
+**Topes** (`.env`): `CONSULTA_TIEMPO_MAXIMO_S` (15) y `CONSULTA_TOPE_RENGLONES` (1000; si hay más, `hay_mas`). La consulta va con `DEADLOCK_PRIORITY LOW`: si choca con una
+escritura, pierde la consulta.
+
+**Credenciales**: `~/.nexus-lectura.env` (o la ruta de `NEXUS_LECTURA_ENV`) del usuario que corre la API (`mbriseno` en el servidor), con `chmod 600`, FUERA de los
+repos y NO en el `.env` de la API; lleva solo `SQLSERVER_USER=usrNexusLectura` y `SQLSERVER_PASSWORD=…` (con comillas simples si la contraseña trae `#` o espacios). El
+servidor, el driver y la base son los del back; si el archivo trae `SQLSERVER_DB` y no coincide, se niega, y también si el usuario no es `usrNexusLectura`. `GET
+/health/consulta` dice si quedó bien: `ok` (entra, sin organización las vistas dan 0 y `[nexus]` está cerrado), `sin_configurar` (falta el archivo), `error` (el
+detalle, en el log) o `inseguro`. Prueba: `verificar_consulta_lectura.py` (Docker).
+
+### La búsqueda en lenguaje natural (NEX-607, 2026-11-23)
+
+`POST /busqueda/preguntar` `{tenant, pregunta}` (llave de servicio + JWT; cualquier rol de la organización). `servicios/busqueda.py` hace la vuelta completa:
+
+1. **El catálogo** (lo que en el plan era NEX-606, que no tenía código): en cada pregunta se leen los tipos documentales de la organización (`catalogo_de`) con el nombre
+   que ve la gente, la LLAVE de cada campo tal como se guarda en lo extraído (`nombres_en_google`), su tipo de dato y su descripción; los grupos con sus subcampos
+   (`socios[n].nombre`). Sin los archivados y sin los de otra organización. Por leerse al preguntar, un tipo nuevo o renombrado ya se conoce y uno borrado deja de aparecer.
+2. **El modelo** (el mismo Gemini de «Sugerir descripción», con `responseMimeType: application/json`) recibe la descripción de las dos vistas de `[consulta]` (`_COMUN`), el
+   catálogo, las preguntas de ejemplo con su consulta (`EJEMPLOS`, probadas contra la base en `verificar_busqueda.py`) y la pregunta. Contesta `{consulta, explicacion,
+   noSePuede}`. **Los datos de los documentos nunca van al modelo.** Elegir los ejemplos por significado y sumar los que apruebe cada organización es de NEX-609.
+3. **La revisión** (`revisar`, la segunda barrera; la primera es la base): una sola sentencia, SELECT o WITH, sin comentarios, sin palabras de escritura o ejecución (INSERT,
+   UPDATE, DELETE, EXEC, INTO, WAITFOR, OPENROWSET…), sin `sp_`/`xp_`, sin `::`, sin nombres de tres partes ni esquemas ajenos (`nexus`, `sys`, `dbo`…), y lo que va tras
+   FROM/JOIN/APPLY solo puede ser `consulta.vDocumentoExtraido`, `consulta.vDatoExtraido` o un CTE propio (una función de tabla tampoco). Lo que no cumple no se ejecuta.
+4. **La base** con `db/consulta.py` (NEX-605). Si la revisión o la base rechazan la consulta (una columna que no existe), se le dice al modelo qué falló y se le pide UNA
+   corrección; si tampoco, 422 `consulta_invalida`.
+
+Respuestas: 200 `{columnas, filas, hayMas, tope, milisegundos, consulta, explicacion, intentos}` (fechas como `AAAA-MM-DD`/ISO, números como números); 400 pregunta
+vacía o de más de 500 caracteres, o el espacio de plataforma; 422 `no_se_puede` (el modelo dice que no se responde con estos datos, con su motivo), `consulta_invalida`,
+`tardo`; 429 cuota del modelo; 502 el modelo falló o no contestó JSON; 503 sin credencial del modelo o sin `~/.nexus-lectura.env`. Ningún mensaje nombra al proveedor ni
+trae lo que dijo Google (eso va al log). Prueba: `verificar_busqueda.py` (Docker, con el modelo falseado).
+
+**NEX-608 (2026-11-23), de dónde sale cada renglón:** al modelo se le pide que toda lista traiga la columna `documento` tal cual (y `pagina` si sale de
+`vDatoExtraido`); la pantalla no las enseña, las usa para abrir el documento en la página de donde salió el dato. Para eso `GET /expedientes/documentos/{id}/datos`
+trae ahora también `documento: {id, nombre, mime, rutaRelativa, tamanoBytes}`. Los renglones que vengan de una ejecución de proceso abrirán la ejecución cuando
+existan sus vistas en `[consulta]` (NEX-612).
+
+### Bitácora, topes y ejemplos de la búsqueda (NEX-609, 2026-11-23; migración `0018`)
+
+Todo el SQL vive en `servicios/busqueda_bitacora.py`, sobre dos tablas nuevas de `[nexus]` (el usuario de solo lectura no las ve):
+
+- **`nexus.searchQuestions`, la bitácora.** Un renglón por pregunta que llega con organización y texto válidos, salga como salga (`outcome`: ok, no_se_puede,
+  consulta_invalida, tardo, modelo, sin_configurar, tope, error): quién, cuándo, la consulta (la que se corrió, o la última que se intentó), de dónde salió
+  (`origin`: modelo, ejemplo o anterior, con `reusedFrom`), cuántos renglones (**no los renglones**), cuánto tardó, los tokens del modelo (`usageMetadata`:
+  entrada, la parte que vino de la caché y salida con lo que pensó), los del modelo de vectores, el costo estimado (`costUsd`, con los precios de lista del
+  `.env`), la huella del catálogo y qué ejemplos se le dieron. Lo único que cambia después es «¿Te sirvió?» (`useful`) y si quien administra la descartó.
+- **`nexus.searchExamples`, los ejemplos aprobados.** Pregunta, consulta, explicación, quién lo aprobó y su vector de significado (`embeddingJson`,
+  `embeddingModel` = `gemini-embedding-001:768`). Uno por pregunta por organización.
+
+El camino de una pregunta (`servicios/busqueda.py`): **tope** (por persona en la última hora y por organización en las últimas 24 h, contando la bitácora sin lo
+que ya frenó un tope; 429 `tope` con `reintentarEn`, sin llegar al modelo) → **la misma pregunta** (normalizada con `clave_de`: minúsculas, sin acentos ni
+signos): primero un ejemplo aprobado de la organización, luego la última pregunta de la organización que salió bien con el MISMO catálogo y que nadie marcó
+«no me sirvió»; se corre su consulta sin llamar al modelo (si ya no corre, se le pregunta) → **los ejemplos más parecidos**: los
+`BUSQUEDA_EJEMPLOS_POR_PREGUNTA` (12) más cercanos por significado entre los 21 comunes y los aprobados de ESA organización (`servicios/embeddings.py`,
+Vertex AI `:predict` con la misma credencial; el más parecido va al final, junto a la pregunta; los aprobados van marcados). Si los vectores fallan, van los
+comunes y los 8 aprobados más recientes. Los de un ejemplo aprobado se sacan al aprobarlo; si Google no contesta, en la siguiente pregunta.
+
+Rutas nuevas (`routers/busqueda.py`): `GET /busqueda/preguntas` (las recientes de quien pide, distintas), `POST /busqueda/preguntas/{id}/valoracion` (solo lo
+propio y lo que salió bien), y para quien administra la organización (`exigir_administrar`; los demás, 403 `sin_permiso` con `ROLE_DENIED`):
+`GET /busqueda/por-revisar` (lo marcado útil: una por pregunta, con cuántas veces se hizo y a cuántas personas les sirvió), `POST /busqueda/ejemplos`
+(aprobar; 409 `ya_es_ejemplo` / `no_valorable`; queda `SEARCH_EXAMPLE_APPROVED`), `POST /busqueda/preguntas/{id}/descartar`, `GET /busqueda/ejemplos` y
+`DELETE /busqueda/ejemplos/{id}` (`SEARCH_EXAMPLE_REMOVED`). Para Nexus Monitor, `GET /monitor-busqueda/?dias=30` (solo llave de servicio, `routers/busqueda_monitor.py`):
+por organización, cuántas preguntas, respondidas, no se podía, fallidas, tope, reusadas, útiles, personas, tiempo, tokens, costo y ejemplos. **Solo números:**
+nunca el texto de una pregunta.
+
+Variables (`.env`, todas con default): `BUSQUEDA_TOPE_PERSONA_POR_HORA` (60), `BUSQUEDA_TOPE_ORGANIZACION_POR_DIA` (500), `BUSQUEDA_EJEMPLOS_POR_PREGUNTA` (12),
+`EMBEDDINGS_MODELO` (gemini-embedding-001), `EMBEDDINGS_REGION` (global), `EMBEDDINGS_DIMENSIONES` (768), `EMBEDDINGS_TIMEOUT` (10) y los precios
+`GEMINI_PRECIO_ENTRADA_USD_MILLON` (0.25), `GEMINI_PRECIO_ENTRADA_CACHE_USD_MILLON` (0.025), `GEMINI_PRECIO_SALIDA_USD_MILLON` (1.50) y
+`EMBEDDINGS_PRECIO_USD_MILLON` (0.15), consultados el 2026-11-23. Prueba: `verificar_busqueda_bitacora.py` (Docker, Google falseado).
 
 ### El piloto: los tipos documentales en SQL (migración `0002`, 2026-10-28)
 
@@ -2036,6 +2113,8 @@ scripts siguen sirviendo: `routers/admins_plataforma.py`.
 | `GET /admins-plataforma/` | Los que existen, con su estado (`pendiente`, `activo`, `inactivo`), su último acceso y si tienen sesión. Los retirados ya no salen. |
 | `POST /admins-plataforma/` | Crea uno con contraseña temporal y le manda la bienvenida (`enviarCorreo: false` equivale a `--sin-correo`). Devuelve la contraseña SIEMPRE, y `correo`: `enviado`, `sin_canal`, `fallo` u `omitido`. Un correo repetido: 409. |
 | `POST /admins-plataforma/{guid}/reenviar-invitacion` | Regenera la contraseña temporal de quien no ha hecho su primer acceso (la anterior deja de servir). Quien ya entró: 409 `ya_hizo_su_primer_acceso`. |
+| `POST /admins-plataforma/{guid}/restablecer-contrasena` | Para quien la olvidó, haya entrado o no: la reemplaza por una temporal que se devuelve una vez (la de antes no se puede ver, es un hash). Vuelve a su primer acceso, se cierran sus sesiones y enlaces pendientes, sin correo. Deja `PASSWORD_RESET_BY_ADMIN`. |
+| `POST /admins-plataforma/cuentas/{guid}/restablecer-contrasena` | Lo mismo para una cuenta de ORGANIZACIÓN. |
 | `DELETE /admins-plataforma/{guid}?motivo=` | Lo retira (borrado lógico; su correo queda libre). El motivo es obligatorio. Al último administrador activo no se le retira: 409 `ultimo_superadmin`. |
 | `GET /admins-plataforma/cuentas/{guid}` | Una cuenta de ORGANIZACIÓN antes de retirarla: sus organizaciones con su rol y `organizacionesSinAdmin`, de cuáles es el único administrador activo. |
 | `DELETE /admins-plataforma/cuentas/{guid}?motivo=&dejarSinAdmin=` | La retira (el mismo borrado lógico). Si alguna organización se quedaría sin administrador: 409 `organizacion_sin_admin` con la lista, salvo con `dejarSinAdmin=true`. |

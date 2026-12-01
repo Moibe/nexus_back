@@ -397,6 +397,30 @@ def health_db():
         return respuesta
 
 
+@app.get(
+    "/health/consulta",
+    tags=["Utilidad"],
+    summary="Health Check de la conexión de solo lectura",
+    description=(
+        "Comprueba la conexión que usa la búsqueda en lenguaje natural: que haya credenciales de `usrNexusLectura` (fuera del .env), que entre a la base "
+        "de este back y que, SIN organización fijada, las vistas de `[consulta]` devuelvan 0 renglones y `[nexus]` esté cerrado. No devuelve datos."
+    ),
+)
+def health_consulta():
+    from db import consulta
+
+    try:
+        r = consulta.probar()
+    except consulta.ConsultaNoDisponible as exc:
+        # El texto lleva rutas y nombres de base: va al log, no a un puerto que alcanza cualquiera en la red.
+        logger.warning("Conexión de solo lectura no disponible: %s", exc)
+        return {"status": "sin_configurar" if "credenciales" in str(exc) or "le falta" in str(exc) else "error"}
+    except Exception:  # noqa: BLE001
+        logger.exception("Falló el health check de la conexión de solo lectura")
+        return {"status": "error"}
+    return {"status": "ok" if r["sin_organizacion_vacio"] and r["nexus_cerrado"] else "inseguro", **r}
+
+
 # ── Registro de routers ───────────────────────────────────────────────────────
 
 from fastapi import Depends  # noqa: E402
@@ -421,6 +445,17 @@ from routers.tipos_documentales import router as tipos_documentales_router  # no
 
 app.include_router(
     tipos_documentales_router,
+    prefix="/tipos-documentales",
+    tags=["Tipos documentales"],
+    dependencies=[Depends(exigir_llave)],
+)
+
+# Los ejemplos etiquetados de un tipo y la medición de su precisión (2026-11-23, migración 0016): la persona confirma o corrige lo que se
+# extrae de cada documento de ejemplo y con eso se mide, campo por campo. Bajo el mismo prefijo que los tipos, con lo mismo: llave Y JWT.
+from routers.ejemplos_etiquetados import router as ejemplos_etiquetados_router  # noqa: E402
+
+app.include_router(
+    ejemplos_etiquetados_router,
     prefix="/tipos-documentales",
     tags=["Tipos documentales"],
     dependencies=[Depends(exigir_llave)],
@@ -460,6 +495,17 @@ app.include_router(
     dependencies=[Depends(exigir_llave)],
 )
 
+# La búsqueda en lenguaje natural sobre los datos extraídos (NEX-607, 2026-11-23): el modelo escribe la consulta, el back la revisa y la corre
+# con la conexión de solo lectura de NEX-605. Cualquier rol de la organización. Llave de servicio Y JWT (HU11).
+from routers.busqueda import router as busqueda_router  # noqa: E402
+
+app.include_router(
+    busqueda_router,
+    prefix="/busqueda",
+    tags=["Búsqueda"],
+    dependencies=[Depends(exigir_llave)],
+)
+
 # Administradores de plataforma: crearlos, verlos, regenerarles la contraseña y retirarlos. Lo usa Nexus Monitor (la herramienta del
 # operador); antes eran tres scripts en una terminal del servidor. ⚠️ Piden SOLO la llave de servicio: sin llave de administración
 # ni JWT (decisión del usuario, 2026-10-20). Ver el docstring de `routers/admins_plataforma.py`.
@@ -490,6 +536,16 @@ from routers.datos_monitor import router as datos_monitor_router  # noqa: E402
 app.include_router(
     datos_monitor_router,
     prefix="/monitor-datos",
+    tags=["Nexus Monitor"],
+    dependencies=[Depends(exigir_llave)],
+)
+
+# Las preguntas de la búsqueda por organización (NEX-609), para la sección «Búsqueda» de Nexus Monitor. Solo llave de servicio y solo números.
+from routers.busqueda_monitor import router as busqueda_monitor_router  # noqa: E402
+
+app.include_router(
+    busqueda_monitor_router,
+    prefix="/monitor-busqueda",
     tags=["Nexus Monitor"],
     dependencies=[Depends(exigir_llave)],
 )
@@ -685,6 +741,44 @@ def detener_entregas_de_webhooks() -> None:
     from servicios import entregas_webhooks
 
     entregas_webhooks.detener()
+
+
+@app.on_event("startup")
+def arrancar_indice_semantico() -> None:
+    """El trabajador que fragmenta e indexa los documentos extraídos para la búsqueda en su texto (épica 14, 0022; ver
+    `servicios/indice_semantico.py`). Lo pendiente vive en la base: un reinicio no pierde nada, a lo sumo lo retrasa."""
+    from servicios import indice_semantico
+
+    indice_semantico.iniciar()
+
+
+@app.on_event("shutdown")
+def detener_indice_semantico() -> None:
+    from servicios import indice_semantico
+
+    indice_semantico.detener()
+
+
+@app.on_event("startup")
+def normalizar_fechas_ya_extraidas() -> None:
+    """Una pasada, en un hilo aparte para no retrasar el arranque: los campos de FECHA ya extraídos que no quedaron guardados como fecha (la vigencia de
+    una INE, «2025» o «2024-2034») se vuelven a derivar con la regla de hoy (`datos_extraidos.normalizar_fechas_guardadas`, 2026-11-30). Es idempotente:
+    lo que ya es fecha no se revisa. Si falla (la base no responde), no tumba la app: lo intenta el siguiente arranque."""
+    if not SQLSERVER_HOST:
+        return
+    import threading
+
+    def pasada() -> None:
+        try:
+            from servicios import datos_extraidos
+
+            hecho = datos_extraidos.normalizar_fechas_guardadas()
+            if hecho["valores"]:
+                logger.info("Fechas ya extraídas: %s valores de %s documentos quedaron como fecha.", hecho["valores"], hecho["documentos"])
+        except Exception:  # noqa: BLE001 — una pasada que falla no debe tumbar nada
+            logger.exception("No se pudo normalizar las fechas ya extraídas; se intentará en el siguiente arranque.")
+
+    threading.Thread(target=pasada, name="normalizar-fechas", daemon=True).start()
 
 
 if __name__ == "__main__":

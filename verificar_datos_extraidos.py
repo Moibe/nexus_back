@@ -17,10 +17,13 @@ Lo que se prueba (Moibe, 2026-10-29: «una cosa es el file y otra los datos que 
   organización (403); y en esos casos Google no se llama;
 - sin `documento`, `/ia/extraer` sigue funcionando como antes y no guarda nada;
 - corregir un dato: el vigente cambia, el extraído no; queda el rastro; los roles que solo leen no corrigen; un campo que no existe: 404;
+- reprocesar conserva la corrección (NEX-614): misma persona y fecha, el valor nuevo aparte, de qué extracción venía; NO pasa (y se avisa
+  en `correccionesSinTrasladar`) si el campo ya no aparece, si la fila de lo que se repite trae otra cosa, o si es otro tipo documental;
 - los listados y el expediente enseñan el tipo documental de cada documento (y el expediente dice, sin duplicados, `duplicado: false` y `duplicados: []`);
 - las reglas de la base: valor o motivo (nunca los dos, nunca ninguno), y borrar el documento se lleva todo lo suyo.
 """
 
+import json
 import os
 import shutil
 import sys
@@ -196,7 +199,8 @@ try:
 
     titulo("1 · Antes de procesar: nada")
     r = datos(adm, org, d1)
-    rev("200 y vacío", r.status_code == 200 and r.json() == {"clasificacion": None, "extraccion": None, "campos": []}, r.text)
+    rev("200 y vacío (con el archivo mismo, NEX-608)", r.status_code == 200 and {k: v for k, v in r.json().items() if k != "documento"} == {"clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": []}
+        and r.json()["documento"]["id"] == d1 and r.json()["documento"]["rutaRelativa"], r.text)
     rev("documento de otra organización: 404", datos(adm, org, db).status_code == 404)
     rev("con el tenant de otra: 403", datos(adm, otra, d1).status_code == 403)
 
@@ -297,6 +301,17 @@ try:
     rev("se puede corregir un campo ausente: deja de ser ausente", r.status_code == 201 and r.json()["valor"] == "5000" and r.json()["motivoSinValor"] is None, r.text)
     r = corr(adm, "socios[2].nombre", "Alberto B.")
     rev("la última corrección manda", r.json()["valor"] == "Alberto B.")
+    # La pantalla de corrección (HU073, 2026-11-26) dice quién corrigió con su NOMBRE y por qué.
+    por_ruta = {f_["ruta"]: f_ for f_ in datos(adm, org, d2).json()["campos"]}
+    k.execute("SELECT firstName FROM nexus.users WHERE guid = ?", por_ruta["capital"]["corregidoPor"])
+    nombre_adm = (k.fetchone() or [None])[0]
+    rev(
+        "un campo corregido trae el NOMBRE de quien lo corrigió (no su guid) y el motivo",
+        bool(nombre_adm) and nombre_adm in (por_ruta["capital"]["corregidoPorNombre"] or "") and por_ruta["capital"]["motivoCorreccion"] == "dice otra cosa",
+        por_ruta["capital"],
+    )
+    sin_corregir = next(f_ for f_ in por_ruta.values() if not f_["corregido"])
+    rev("uno sin corregir no trae ni nombre ni motivo", sin_corregir["corregidoPorNombre"] is None and sin_corregir["motivoCorreccion"] is None, sin_corregir)
     k.execute("SELECT valueNormalized FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId JOIN nexus.documents d ON d.documentId = r.documentId WHERE d.publicId = ? AND f.fieldPath = 'socios[2].nombre'", d2)
     rev("el dato extraído no se tocó", k.fetchone()[0] == "Beto")
     rev("campo que no existe: 404", corr(adm, "no_existe", "x").status_code == 404)
@@ -306,7 +321,210 @@ try:
     from servicios import auditoria as bitacora
 
     rev("queda el rastro FIELD_CORRECTED", len(bitacora.eventos({"FIELD_CORRECTED"})) == 3)
-    rev("reprocesar después de corregir: la corrida nueva manda", (extraer(adm, org, d2, acta, "proc-acta"), campos(adm, org, d2)["socios[2].nombre"]["valor"])[1] == "Beto")
+
+    titulo("9b · Reprocesar conserva la corrección (NEX-614)")
+    antes = datos(adm, org, d2).json()
+    corrida_1 = antes["extraccion"]["id"]
+    previo = {f_["ruta"]: f_ for f_ in antes["campos"]}
+    extraer(adm, org, d2, acta, "proc-acta")
+    x = datos(adm, org, d2).json()
+    f = {f_["ruta"]: f_ for f_ in x["campos"]}
+    socio = f["socios[2].nombre"]
+    rev("otra corrida, y lo vigente sigue siendo lo corregido", x["extraccion"]["totalCorridas"] == 2 and socio["valor"] == "Alberto B." and socio["corregido"], socio)
+    rev("con la misma persona y la misma fecha", socio["corregidoPor"] == previo["socios[2].nombre"]["corregidoPor"] and socio["corregidoEn"] == previo["socios[2].nombre"]["corregidoEn"], (socio["corregidoEn"], previo["socios[2].nombre"]["corregidoEn"]))
+    rev("el valor de la extracción nueva queda aparte", socio["valorExtraido"] == "Beto" and socio["corridaId"] == x["extraccion"]["id"] != corrida_1, socio)
+    rev("dice de qué extracción venía", socio["correccionTrasladadaDe"] == corrida_1 and f["capital"]["correccionTrasladadaDe"] == corrida_1, socio)
+    rev("un campo ausente que se llenó a mano sigue lleno", f["capital"]["valor"] == "5000" and f["capital"]["motivoSinValor"] is None, f["capital"])
+    rev("lo que no se corrigió no dice nada", f["denominacion"]["correccionTrasladadaDe"] is None and not f["denominacion"]["corregido"])
+    rev("nada se quedó sin trasladar", x["correccionesSinTrasladar"] == [], x["correccionesSinTrasladar"])
+    rev("trasladar no es corregir: la bitácora no cambia", len(bitacora.eventos({"FIELD_CORRECTED"})) == 3)
+
+    r = corr(adm, "capital", "6000")
+    rev("una corrección hecha después ya no es trasladada", r.status_code == 201 and r.json()["valor"] == "6000" and r.json()["correccionTrasladadaDe"] is None, r.text)
+    rev("corregir la fecha (para lo siguiente)", corr(adm, "fecha", "2020-03-04").status_code == 201)
+
+    falla_google["si"] = True
+    extraer(adm, org, d2, acta, "proc-acta")
+    falla_google["si"] = False
+    rev("una corrida que falla no toca las correcciones", campos(adm, org, d2)["socios[2].nombre"]["valor"] == "Alberto B.")
+
+    corrida_2 = datos(adm, org, d2).json()["campos"][0]["corridaId"]
+    respuestas["proc-acta"] = {
+        "document": {
+            "text": "",
+            "pages": [{}],
+            "entities": [
+                entidad("denominacion", "ACME SA DE CV", 0.97),
+                {"type": "socios", "mentionText": "", "confidence": 0.9, "properties": [entidad("nombre", "Ana", 0.95), entidad("acciones", "50", 0.9)]},
+                {"type": "socios", "mentionText": "", "confidence": 0.9, "properties": [entidad("nombre", "Carla", 0.9), entidad("acciones", "50", 0.9)]},
+            ],
+        }
+    }
+    extraer(adm, org, d2, acta, "proc-acta")
+    x = datos(adm, org, d2).json()
+    f = {f_["ruta"]: f_ for f_ in x["campos"]}
+    sin = {s["ruta"]: s for s in x["correccionesSinTrasladar"]}
+    rev("un campo que ya no aparece: no se traslada y se avisa", "fecha" not in f and sin.get("fecha", {}).get("motivo") == "campo_ausente" and sin["fecha"]["valor"] == "2020-03-04", sin)
+    rev(
+        "una fila que ahora trae otra cosa: no se traslada (puede ser otra persona) y se avisa",
+        f["socios[2].nombre"]["valor"] == "Carla" and not f["socios[2].nombre"]["corregido"] and sin.get("socios[2].nombre", {}).get("motivo") == "fila_distinta",
+        (f["socios[2].nombre"], sin),
+    )
+    rev("el aviso dice de qué extracción y quién", sin["fecha"]["deExtraccion"] == corrida_2 and sin["fecha"]["corregidoPor"], sin["fecha"])
+    rev("lo demás sí pasó (la última corrección, no la primera)", f["capital"]["valor"] == "6000" and f["capital"]["correccionTrasladadaDe"] == corrida_2, f["capital"])
+
+    respuestas["proc-ine"] = respuestas["proc-acta"]
+    extraer(adm, org, d2, ine, "proc-ine")
+    x = datos(adm, org, d2).json()
+    sin = {s["ruta"]: s for s in x["correccionesSinTrasladar"]}
+    rev("extraído como OTRO tipo documental: no se traslada nada y se avisa", not campos(adm, org, d2)["capital"]["corregido"] and sin.get("capital", {}).get("motivo") == "otro_tipo", sin)
+    respuestas["proc-acta"] = ACTA
+
+    titulo("9c · La «Regla de normalización» de cada campo se aplica al guardar (2026-11-26)")
+    reglas = "tipo-" + uuid.uuid4().hex
+    r = c.put(f"/tipos-documentales/{reglas}", json={"tenant": org, "revision": 0, "datos": {
+        "nombre": "Acta con reglas", "descripcion": "", "estado": "activo", "procesadorId": "proc-reglas",
+        "campos": [
+            {"nombre": "Denominación", "tipoDato": "texto", "reglaTransformacion": "minusculas", "umbralConfianza": "90"},
+            {"nombre": "Capital", "tipoDato": "moneda", "reglaTransformacion": "quitar_moneda", "umbralConfianza": ""},
+            {"nombre": "Socios", "tipoDato": "grupo", "reglaTransformacion": "mayusculas", "umbralConfianza": "70", "subcampos": [{"nombre": "Nombre", "tipoDato": "texto"}]},
+        ],
+    }}, headers=cab(adm))
+    assert r.status_code == 200, r.text
+    respuestas["proc-reglas"] = {"document": {"text": "", "pages": [{}], "entities": [
+        entidad("denominacion", "ACME SA DE CV", 0.97), entidad("capital", "$ 50,000.00 MXN", 0.9),
+        {"type": "socios", "mentionText": "", "confidence": 0.9, "properties": [entidad("nombre", "Ana", 0.95)]},
+    ]}}
+    d4 = subir(adm, org, 5)
+    r = extraer(adm, org, d4, reglas, "proc-reglas")
+    rev("lo que se le devuelve a la bandeja ya viene transformado, con lo leído en value_raw",
+        r.status_code == 200 and r.json()["denominacion"]["value_normalized"] == "acme sa de cv" and r.json()["denominacion"]["value_raw"] == "ACME SA DE CV"
+        and r.json()["capital"]["value_normalized"] == "50000.00", r.text[:400])
+    f = campos(adm, org, d4)
+    rev("en la base: el valor transformado y lo leído como crudo", f["denominacion"]["valor"] == "acme sa de cv" and f["denominacion"]["valorCrudo"] == "ACME SA DE CV", f["denominacion"])
+    rev("el monto sin moneda", f["capital"]["valor"] == "50000.00" and f["capital"]["valorCrudo"] == "$ 50,000.00 MXN", f["capital"])
+    rev("el subcampo de un grupo no tiene regla", f["socios[1].nombre"]["valor"] == "Ana", f.get("socios[1].nombre"))
+    rev("cada campo trae el «Umbral de confianza» de su tipo (el grupo se lo da a sus subcampos; sin umbral, null)",
+        f["denominacion"]["umbral"] == 90 and f["socios[1].nombre"]["umbral"] == 70 and f["capital"]["umbral"] is None, {k: v.get("umbral") for k, v in f.items()})
+    k.execute("SELECT metadataJson FROM nexus.extractionRuns r JOIN nexus.documents d ON d.documentId = r.documentId WHERE d.publicId = ?", d4)
+    rev("la corrida lo anota", '"reglasDeNormalizacion": true' in (k.fetchone()[0] or ""))
+    rev("un tipo sin reglas no cambia nada (el acta de siempre)", campos(adm, org, d2)["denominacion"]["valorCrudo"] in (None, "ACME SA DE CV") and campos(adm, org, d2)["denominacion"]["valor"] != "acme sa de cv")
+
+    titulo("9d · Un campo de tipo FECHA se guarda como fecha: la vigencia de la INE (2026-11-30)")
+    from servicios import datos_extraidos as _de  # noqa: E402
+
+    ESTRUCTURA_INE = {
+        "vigencia": {"obligatorio": True, "multiple": False},
+        "fecha_de_nacimiento": {"obligatorio": True, "multiple": False},
+        "emision": {"obligatorio": False, "multiple": False},
+        "ano_de_registro": {"obligatorio": False, "multiple": False},
+    }
+
+    async def _estructura_por_procesador(procesador_id):
+        return ESTRUCTURA_INE if procesador_id in ("proc-fechas", "proc-fechas-beta", "proc-vig-texto") else ESTRUCTURA
+
+    ia._estructura_de = _estructura_por_procesador  # type: ignore[assignment]
+
+    def tipo_con_campos(bearer, tenant, nombre, procesador, tipo_de_vigencia):
+        tid = "tipo-" + uuid.uuid4().hex
+        rr = c.put(f"/tipos-documentales/{tid}", json={"tenant": tenant, "revision": 0, "datos": {
+            "nombre": nombre, "descripcion": "", "estado": "activo", "procesadorId": procesador,
+            "campos": [
+                {"nombre": "Vigencia", "tipoDato": tipo_de_vigencia, "reglaTransformacion": ""},
+                {"nombre": "Fecha de nacimiento", "tipoDato": "fecha", "reglaTransformacion": ""},
+                {"nombre": "Emisión", "tipoDato": "fecha", "reglaTransformacion": ""},
+                {"nombre": "Año de registro", "tipoDato": "texto", "reglaTransformacion": ""},
+            ],
+        }}, headers=cab(bearer))
+        assert rr.status_code == 200, rr.text
+        return tid
+
+    def ine_con(vigencia):
+        return {"document": {"text": "", "pages": [{}], "entities": [
+            entidad("vigencia", vigencia, 0.97), entidad("fecha_de_nacimiento", "13/10/2006", 0.97, fecha={"year": 2006, "month": 10, "day": 13}),
+            entidad("emision", "2024", 0.9), entidad("ano_de_registro", "2024", 0.9),
+        ]}}
+
+    fechas = tipo_con_campos(adm, org, "INE con fechas", "proc-fechas", "fecha")
+    respuestas["proc-fechas"] = ine_con("2024-2034")
+    dA = subir(adm, org, 11)
+    r = extraer(adm, org, dA, fechas, "proc-fechas")
+    rev("al extraer: la vigencia «2024-2034» vuelve como 2034-12-31, con lo leído en value_raw",
+        r.status_code == 200 and r.json()["vigencia"]["value_normalized"] == "2034-12-31" and r.json()["vigencia"]["value_raw"] == "2024-2034", r.text[:300])
+    f = campos(adm, org, dA)
+    rev("en la base: la fecha y lo leído", f["vigencia"]["valor"] == "2034-12-31" and f["vigencia"]["valorCrudo"] == "2024-2034", f["vigencia"])
+    rev("la fecha de nacimiento, que ya venía como fecha, igual", f["fecha_de_nacimiento"]["valor"] == "2006-10-13", f["fecha_de_nacimiento"])
+    rev("un año suelto en una fecha que NO es de vigencia (Emisión) se queda como vino", f["emision"]["valor"] == "2024", f["emision"])
+    rev("un año en un campo de texto se queda como vino", f["ano_de_registro"]["valor"] == "2024", f["ano_de_registro"])
+    k.execute("SELECT valorFecha, valorNumero FROM nexus.vDatoExtraido WHERE documento = ? AND campo = 'vigencia'", dA)
+    vf = k.fetchone()
+    rev("para la búsqueda y las reglas ya ES una fecha (valorFecha de la vista)", str(vf[0]) == "2034-12-31" and vf[1] is None, tuple(vf))
+    respuestas["proc-fechas"] = ine_con("2025")
+    dB = subir(adm, org, 12)
+    extraer(adm, org, dB, fechas, "proc-fechas")
+    rev("«2025» → 2025-12-31", campos(adm, org, dB)["vigencia"]["valor"] == "2025-12-31" and campos(adm, org, dB)["vigencia"]["valorCrudo"] == "2025")
+
+    # Lo extraído ANTES de la regla: se simula devolviendo el valor normalizado a lo leído, como se guardaba.
+    respuestas["proc-fechas"] = ine_con("2024-2034")
+    dC = subir(adm, org, 13)
+    extraer(adm, org, dC, fechas, "proc-fechas")
+    extraer(adm, org, dC, fechas, "proc-fechas")  # dos corridas: solo la vigente se corrige
+    dD = subir(adm, org, 14)
+    extraer(adm, org, dD, fechas, "proc-fechas")
+    rr = c.post(f"/expedientes/documentos/{dD}/datos/correcciones", json={"tenant": org, "ruta": "vigencia", "valor": "2031-05-05", "motivo": "la leí yo"}, headers=cab(adm))
+    assert rr.status_code == 201, rr.text
+    de_texto = tipo_con_campos(adm, org, "Licencia", "proc-vig-texto", "texto")
+    respuestas["proc-vig-texto"] = ine_con("2025")
+    dE = subir(adm, org, 15)
+    extraer(adm, org, dE, de_texto, "proc-vig-texto")
+    rev("una «Vigencia» declarada como TEXTO no se convierte", campos(adm, org, dE)["vigencia"]["valor"] == "2025")
+    # En la otra organización, un tipo que se llama IGUAL pero declara la vigencia como texto.
+    fechas_beta = tipo_con_campos(adm_b, otra, "INE con fechas", "proc-fechas-beta", "texto")
+    respuestas["proc-fechas-beta"] = ine_con("2025")
+    dF = subir(adm_b, otra, 16)
+    extraer(adm_b, otra, dF, fechas_beta, "proc-fechas-beta")
+
+    def interno(doc):
+        k.execute("SELECT documentId FROM nexus.documents WHERE publicId = ?", doc)
+        return k.fetchone()[0]
+
+    def vigencias(doc):
+        k.execute("SELECT r.runId, f.valueRaw, f.valueNormalized FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId "
+                  "WHERE r.documentId = ? AND f.fieldPath = 'vigencia' ORDER BY r.runId", interno(doc))
+        return [tuple(x) for x in k.fetchall()]
+
+    for doc in (dA, dB, dC, dD):
+        k.execute("UPDATE f SET f.valueNormalized = f.valueRaw FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId WHERE r.documentId = ? AND f.fieldPath = 'vigencia'", interno(doc))
+    # El tipo con que se extrajo dB «se borró» (la corrida conserva su nombre); y la de la otra organización, igual.
+    k.execute("UPDATE nexus.extractionRuns SET documentTypeId = NULL WHERE documentId IN (?, ?)", interno(dB), interno(dF))
+    k.execute("DELETE FROM nexus.documentIndexes WHERE documentId = ?", interno(dA))
+    rev("montaje de «antes de la regla»: las vigencias guardadas como se leyeron", [v[2] for v in vigencias(dA)] == ["2024-2034"] and [v[2] for v in vigencias(dB)] == ["2025"] and [v[2] for v in vigencias(dC)] == ["2024-2034", "2024-2034"], (vigencias(dA), vigencias(dB), vigencias(dC)))
+    k.execute("SELECT count(*) FROM nexus.auditEvents WHERE action = 'EXTRACTION_RENORMALIZED'")
+    antes_de_auditar = k.fetchone()[0]
+
+    hecho = _de.normalizar_fechas_guardadas()
+    rev("la pasada corrige 4 documentos, un valor cada uno", hecho == {"documentos": 4, "valores": 4}, hecho)
+    rev("la vigente de un documento: 2034-12-31, y lo leído intacto", vigencias(dA) == [(vigencias(dA)[0][0], "2024-2034", "2034-12-31")], vigencias(dA))
+    rev("la de una corrida cuyo tipo se borró: con el tipo de la organización que hoy se llama igual", [v[1:] for v in vigencias(dB)] == [("2025", "2025-12-31")], vigencias(dB))
+    rev("de dos corridas, solo la vigente; la anterior es historia y se queda", [v[2] for v in vigencias(dC)] == ["2024-2034", "2034-12-31"], vigencias(dC))
+    fD = campos(adm, org, dD)["vigencia"]
+    rev("un campo corregido a mano: lo vigente sigue siendo la corrección, y debajo queda la fecha", fD["valor"] == "2031-05-05" and fD["corregido"] and fD["valorExtraido"] == "2034-12-31", fD)
+    rev("la «Vigencia» de texto sigue igual", [v[2] for v in vigencias(dE)] == ["2025"], vigencias(dE))
+    rev("la de la OTRA organización (mismo nombre de tipo, vigencia de texto) no se toca", [v[2] for v in vigencias(dF)] == ["2025"], vigencias(dF))
+    k.execute("SELECT valorFecha FROM nexus.vDatoExtraido WHERE documento = ? AND campo = 'vigencia'", dB)
+    rev("…y la vista ya la da como fecha", str(k.fetchone()[0]) == "2025-12-31")
+    k.execute("SELECT dataJson FROM nexus.auditEvents WHERE action = 'EXTRACTION_RENORMALIZED' ORDER BY eventId")
+    rastros = [json.loads(x[0]) for x in k.fetchall()][antes_de_auditar:]
+    de_dB = next((x for x in rastros if x.get("documento") == dB), {})
+    rev("cada documento deja su rastro con el antes y el después", len(rastros) == 4 and de_dB.get("tenant") == org and de_dB.get("campos") == [{"ruta": "vigencia", "antes": "2025", "despues": "2025-12-31"}]
+        and str(de_dB.get("corrida", "")).startswith("extraccion-"), rastros[:2])
+    k.execute("SELECT status FROM nexus.documentIndexes WHERE documentId = ?", interno(dA))
+    fila = k.fetchone()
+    rev("el índice de la búsqueda queda programado para rehacer su fragmento de datos", fila is not None and fila[0] == "INDEX_PENDING", fila)
+    rev("es idempotente: otra pasada no cambia nada", _de.normalizar_fechas_guardadas() == {"documentos": 0, "valores": 0})
+    k.execute("SELECT count(*) FROM nexus.auditEvents WHERE action = 'EXTRACTION_RENORMALIZED'")
+    rev("…ni deja más rastros", k.fetchone()[0] == antes_de_auditar + 4)
+    ia._estructura_de = _estructura_falsa  # type: ignore[assignment]
 
     titulo("10 · Las reglas de la base")
     k.execute("SELECT TOP (1) runId FROM nexus.extractionRuns WHERE status = 'ok'")

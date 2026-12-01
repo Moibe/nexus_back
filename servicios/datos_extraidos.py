@@ -11,7 +11,9 @@ dónde vinieron; aquí vive lo que Document AI dijo de él:
 - **correcciones** (`field_correction`): una persona corrige un valor y queda como fila nueva; el dato original nunca se toca.
 
 Todo es de solo agregar. Lo vigente de un documento lo da la vista `nexus.vEntityFactCurrent` (su última corrida que terminó, con la última
-corrección de cada campo): es lo que leerá el motor de reglas.
+corrección de cada campo): es lo que leerá el motor de reglas. La única excepción es `normalizar_fechas_guardadas` (2026-11-30): el valor
+NORMALIZADO de un campo es derivado de lo leído con las reglas y se puede volver a derivar cuando la regla cambia; lo leído (`valueRaw`) nunca se
+toca, y cada cambio queda en la auditoría.
 
 Quien escribe es el SERVIDOR, no el navegador: `/ia/clasificar` y `/ia/extraer` guardan lo que Google les contestó cuando la petición dice
 de qué documento se trata. Así nadie puede guardar datos que Document AI no produjo.
@@ -20,14 +22,18 @@ Solo SQL (decisión del 2026-10-28): sin base, escribir levanta `SinBase` y leer
 """
 
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from config import SQLSERVER_HOST
+from servicios import indice_semantico, transformaciones
 from servicios.bloques import es_campo
 from servicios.tipos_documentales_comun import momento
+
+logger = logging.getLogger(__name__)
 
 #: Las llaves de la respuesta de una extracción que NO son campos.
 _NO_SON_CAMPOS = frozenset({"confianza_promedio", "confianza_minima", "ocr", "_metadata"})
@@ -88,11 +94,13 @@ def _confianza(valor: Any) -> float | None:
 # ── De la respuesta de Document AI a renglones ──────────────────────────────────────────────────────────────────────────
 
 
-def aplanar(resultado: dict[str, Any]) -> list[dict[str, Any]]:
+def aplanar(resultado: dict[str, Any], bloques: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Los renglones de `entityFacts` de una extracción: uno por campo hoja, y uno por cada campo obligatorio ausente.
 
     La ruta conserva la jerarquía de la respuesta: `rfc`, `domicilio.calle`, `accionistas[2].nombre`, `telefonos[1]` (las filas cuentan desde
     1, como en `campos_ausentes`). `recordIndex` es el índice de la fila más cercana al campo; NULL si nada de su camino se repite.
+
+    Con `bloques`, además anota ahí `ruta → bloque_indice` (la línea de la capa OCR de donde salió cada valor, 0022).
     """
     renglones: list[dict[str, Any]] = []
 
@@ -117,6 +125,8 @@ def aplanar(resultado: dict[str, Any]) -> list[dict[str, Any]]:
                     "nullReason": None,
                 }
             )
+            if bloques is not None:
+                bloques[ruta] = nodo.get("bloque_indice")
         elif isinstance(nodo, list):
             for i, elemento in enumerate(nodo, start=1):
                 recorrer(elemento, f"{ruta}[{i}]", nombre, i)
@@ -217,12 +227,13 @@ def registrar_extraccion(
     if not isinstance(tipo_id, str) or not tipo_id:
         raise TipoNoEncontrado(tipo_id)
     metadata = (resultado or {}).get("_metadata") or {}
+    bloques: dict[str, Any] = {}
     if error is not None:
         estado, renglones = "error", []
     elif metadata.get("quality_alert"):
-        estado, renglones = "no_reconocido", aplanar(resultado or {})
+        estado, renglones = "no_reconocido", aplanar(resultado or {}, bloques)
     else:
-        estado, renglones = "ok", aplanar(resultado or {})
+        estado, renglones = "ok", aplanar(resultado or {}, bloques)
     paginas = metadata.get("paginas_totales")
     if not isinstance(paginas, int):
         # Un documento procesado entero no trae `paginas_totales`: las cuenta su capa de OCR.
@@ -232,11 +243,34 @@ def registrar_extraccion(
     with tablas.transaccion() as cur:
         documento = _documento(cur, tenant, documento_id)
         cur.execute(
-            "SELECT documentTypeId, publicId, name, revision, processorId FROM nexus.documentTypes WHERE publicId = ? AND tenant = ?", tipo_id, tenant
+            "SELECT documentTypeId, publicId, name, revision, processorId, dataJson FROM nexus.documentTypes WHERE publicId = ? AND tenant = ?", tipo_id, tenant
         )
         tipo = tablas.una(cur)
         if tipo is None or (tipo["processorId"] or "") != procesador_id:
             raise TipoNoEncontrado(tipo_id)
+        if renglones:
+            # La «Regla de normalización» de cada campo (2026-11-26), sobre la MISMA respuesta que se le devuelve a quien extrajo (la bandeja, los
+            # webhooks): value_raw conserva lo leído y value_normalized queda transformado; luego se vuelve a aplanar. Antes de comparar con las
+            # correcciones de la corrida anterior, para que NEX-614 compare valores ya transformados.
+            try:
+                campos_def = (json.loads(tipo["dataJson"] or "{}") or {}).get("campos") or []
+            except ValueError:
+                campos_def = []
+            if isinstance(campos_def, list) and transformaciones.aplicar_a_resultado(resultado, [c for c in campos_def if isinstance(c, dict)]):
+                renglones = aplanar(resultado or {}, bloques)
+                metadata = {**metadata, "reglasDeNormalizacion": True}
+        trasladar: list[dict[str, Any]] = []
+        if estado != "error":
+            # NEX-614: las correcciones a mano de la corrida vigente se trasladan a la nueva. Se leen ANTES de insertarla.
+            trasladar, sin_trasladar = _que_trasladar(_correcciones_vigentes(tablas, cur, documento), renglones, tipo["documentTypeId"])
+            if trasladar or sin_trasladar:
+                metadata = {
+                    **metadata,
+                    "correcciones": {
+                        "trasladadas": [{"ruta": p["fieldPath"], "deExtraccion": p["corridaId"]} for p in trasladar],
+                        "sinTrasladar": sin_trasladar,
+                    },
+                }
         cur.execute(
             "INSERT INTO nexus.extractionRuns (publicId, documentId, documentTypeId, documentTypePublicId, documentTypeName, documentTypeRevision, engine, "
             "processorId, processorVersion, status, errorDetail, confidenceAverage, confidenceMinimum, pageCount, metadataJson, startedAt, finishedAt, createdBy) "
@@ -248,6 +282,11 @@ def registrar_extraccion(
             json.dumps(metadata, ensure_ascii=False, default=str) if metadata else None, iniciada, _ahora(), por,
         )
         corrida = cur.fetchone()[0]
+        # 0022: lo que se LEYÓ (la capa OCR), y de qué línea salió cada dato.
+        ids_de_bloque = indice_semantico.guardar_capa_ocr(cur, corrida, (resultado or {}).get("ocr")) if estado != "error" else {}
+        for r in renglones:
+            indice = bloques.get(r["fieldPath"])
+            r["ocrBlockId"] = ids_de_bloque.get(indice) if isinstance(indice, int) else None
         if renglones:
             columnas = list(renglones[0].keys())
             cur.fast_executemany = True
@@ -255,7 +294,75 @@ def registrar_extraccion(
                 f"INSERT INTO nexus.entityFacts (runId, {', '.join(columnas)}) VALUES (?, {', '.join('?' * len(columnas))})",
                 [(corrida, *[r[c] for c in columnas]) for r in renglones],
             )
+        if trasladar:
+            cur.execute("SELECT fieldPath, factId FROM nexus.entityFacts WHERE runId = ?", corrida)
+            hechos = {ruta: fact for ruta, fact in cur.fetchall()}
+            # La misma persona, la misma fecha y el mismo motivo: la corrección es la de antes, ahora sobre el dato nuevo.
+            cur.executemany(
+                "INSERT INTO nexus.fieldCorrections (factId, valueNormalized, reason, correctedAt, correctedBy) VALUES (?, ?, ?, ?, ?)",
+                [(hechos[p["fieldPath"]], p["corregido"], p["reason"], p["correctedAt"], p["correctedBy"]) for p in trasladar],
+            )
+    if estado != "error":
+        # 0022: el índice de la búsqueda en el texto se arma aparte (un trabajador); la extracción ya quedó guardada pase lo que pase.
+        indice_semantico.programar_seguro(documento, tenant, corrida)
     return publico
+
+
+def _correcciones_vigentes(tablas, cur, documento: int) -> list[dict[str, Any]]:
+    """Los campos de la corrida vigente del documento que tienen corrección a mano, cada uno con la última."""
+    cur.execute(
+        "SELECT r.publicId AS corridaId, r.documentTypeId, f.fieldPath, f.valueNormalized AS extraido, c.valueNormalized AS corregido, c.reason, "
+        "c.correctedAt, c.correctedBy "
+        "FROM nexus.extractionRuns r JOIN nexus.entityFacts f ON f.runId = r.runId "
+        "CROSS APPLY (SELECT TOP (1) fc.valueNormalized, fc.reason, fc.correctedAt, fc.correctedBy FROM nexus.fieldCorrections fc "
+        "WHERE fc.factId = f.factId ORDER BY fc.correctionId DESC) c "
+        "WHERE r.runId = (SELECT MAX(r2.runId) FROM nexus.extractionRuns r2 WHERE r2.documentId = ? AND r2.status <> 'error') "
+        "ORDER BY f.factId",
+        documento,
+    )
+    return tablas.filas(cur)
+
+
+def _que_trasladar(previas: list[dict[str, Any]], renglones: list[dict[str, Any]], tipo_id: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Qué correcciones pasan a la corrida nueva y cuáles no (con su motivo). Una persona leyó el documento, que no cambió: su valor manda
+    sobre lo que diga la extracción nueva. No se trasladan:
+
+    - `otro_tipo`: la corrida nueva es de otro tipo documental; sus campos son otros aunque se llamen igual;
+    - `campo_ausente`: la extracción nueva ya no trae ese campo;
+    - `fila_distinta`: en lo que se repite (`socios[2].nombre`) las filas pueden cambiar de lugar entre extracciones (p. ej. al unir filas
+      partidas); la corrección solo pasa si la fila nueva trae lo mismo que extrajo la vieja, o ya el valor corregido.
+    """
+    nuevos = {r["fieldPath"]: r["valueNormalized"] for r in renglones}
+    trasladar: list[dict[str, Any]] = []
+    sin_trasladar: list[dict[str, Any]] = []
+    for p in previas:
+        ruta = p["fieldPath"]
+        if p["documentTypeId"] != tipo_id:
+            motivo = "otro_tipo"
+        elif ruta not in nuevos:
+            motivo = "campo_ausente"
+        elif _RE_INDICE.search(ruta) and nuevos[ruta] not in (p["extraido"], p["corregido"]):
+            motivo = "fila_distinta"
+        else:
+            trasladar.append(p)
+            continue
+        sin_trasladar.append({"ruta": ruta, "valor": p["corregido"], "motivo": motivo, "deExtraccion": p["corridaId"], "corregidoPor": p["correctedBy"]})
+    return trasladar, sin_trasladar
+
+
+def _correcciones_de(metadata_json: str | None) -> dict[str, list]:
+    """`correcciones` del metadataJson de una corrida (NEX-614), solo con lo esperado. Ilegible o ausente: listas vacías."""
+    try:
+        bruto = (json.loads(metadata_json) if metadata_json else {}).get("correcciones") or {}
+    except (ValueError, AttributeError):
+        bruto = {}
+    trasladadas = [t for t in bruto.get("trasladadas") or [] if isinstance(t, dict) and isinstance(t.get("ruta"), str)]
+    sin = [
+        {k: s.get(k) for k in ("ruta", "valor", "motivo", "deExtraccion", "corregidoPor")}
+        for s in bruto.get("sinTrasladar") or []
+        if isinstance(s, dict) and isinstance(s.get("ruta"), str)
+    ]
+    return {"trasladadas": trasladadas, "sinTrasladar": sin}
 
 
 def corregir(tenant: str, documento_id: object, ruta: object, valor: object, motivo: object, por: str) -> dict:
@@ -276,11 +383,122 @@ def corregir(tenant: str, documento_id: object, ruta: object, valor: object, mot
             "INSERT INTO nexus.fieldCorrections (factId, valueNormalized, reason, correctedBy) VALUES (?, ?, ?, ?)",
             fila[0], valor.strip(), (motivo or "").strip() or None, por,
         )
+    # 0022 (HU-094 CA-3): el fragmento de campos de su página cambia; el trabajador lo rehace y borra el vector anterior.
+    indice_semantico.programar_seguro(documento, tenant)
     campo = next((c for c in de_documento(tenant, documento_id)["campos"] if c["ruta"] == ruta), None)
     return campo or {}
 
 
+#: Lo que YA es una fecha para las vistas (`valorFecha` de la 0015): eso no se revisa.
+_YA_ES_FECHA = "[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]%"
+
+
+def normalizar_fechas_guardadas() -> dict[str, int]:
+    """Vuelve a derivar el valor normalizado de los campos de FECHA ya extraídos que no quedaron como fecha (2026-11-30, Moibe: «arregla lo de la
+    vigencia de las INE para que sea fecha»). La regla de las fechas (`transformaciones.fecha_de_campo`) se aplica al extraer; esto la aplica a lo
+    que se extrajo ANTES de que existiera: la vigencia de una INE guardada como «2025» o «2024-2034» pasa a «2025-12-31» / «2034-12-31».
+
+    Es la ÚNICA escritura de este módulo que no agrega una fila: `valueNormalized` es un valor DERIVADO de lo leído con las reglas, y aquí se vuelve
+    a derivar. Lo que se leyó (`valueRaw`) no cambia nunca (si venía vacío, recibe el valor de antes, para no perderlo), y cada documento tocado
+    deja `EXTRACTION_RENORMALIZED` en la auditoría con el antes y el después de cada campo. Las correcciones a mano no se tocan.
+
+    Qué revisa: la extracción VIGENTE de cada documento, los campos sueltos que su tipo documental declara como fecha y cuyo valor no es ya una fecha.
+    Una extracción cuyo tipo se borró se revisa con el tipo de la misma organización que hoy se llama igual (la INE de antes con la INE de hoy); si
+    no hay, se queda como está. Solo cambia lo que la regla entiende: lo demás se queda como vino. Es idempotente: lo convertido ya no se vuelve a
+    revisar. Después, el índice de la búsqueda en documentos rehace el fragmento de datos de cada documento tocado.
+
+    Devuelve `{"documentos", "valores"}`: cuántos documentos y cuántos valores cambió."""
+    from servicios import auditoria
+
+    tablas = _tablas()
+    with tablas.lectura() as cur:
+        cur.execute("SELECT documentTypeId, tenant, name, dataJson FROM nexus.documentTypes")
+        tipos = cur.fetchall()
+    por_documento: dict[int, dict[str, Any]] = {}
+    for tipo_id, tenant, nombre, data_json in tipos:
+        try:
+            campos = [c for c in ((json.loads(data_json or "{}") or {}).get("campos") or []) if isinstance(c, dict)]
+        except ValueError:
+            continue
+        de_fecha = transformaciones.campos_de_fecha(campos)
+        if not de_fecha:
+            continue
+        llaves = sorted(de_fecha)
+        with tablas.lectura() as cur:
+            cur.execute(
+                "SELECT f.factId, f.fieldPath, f.fieldName, f.valueNormalized, r.publicId, d.documentId, d.publicId "
+                "FROM nexus.entityFacts f JOIN nexus.extractionRuns r ON r.runId = f.runId JOIN nexus.documents d ON d.documentId = r.documentId "
+                "WHERE d.tenant = ? AND (r.documentTypeId = ? OR (r.documentTypeId IS NULL AND r.documentTypeName = ?)) "
+                "AND r.runId = (SELECT MAX(r2.runId) FROM nexus.extractionRuns r2 WHERE r2.documentId = r.documentId AND r2.status <> 'error') "
+                f"AND f.fieldName IN ({', '.join('?' * len(llaves))}) AND f.fieldPath NOT LIKE '%.%' "
+                "AND f.valueNormalized IS NOT NULL AND f.valueNormalized NOT LIKE ?",
+                tenant, tipo_id, nombre, *llaves, _YA_ES_FECHA,
+            )
+            candidatos = cur.fetchall()
+        for hecho, ruta, llave, valor, corrida, documento, documento_publico in candidatos:
+            campo = de_fecha.get(llave)
+            if campo is None or not isinstance(valor, str):
+                continue
+            nuevo = transformaciones.aplicar(transformaciones.regla_efectiva(campo), valor, campo)
+            if not isinstance(nuevo, str) or nuevo == valor or len(nuevo) > _MAX_VALOR:
+                continue
+            d = por_documento.setdefault(documento, {"tenant": tenant, "documento": documento_publico, "corrida": corrida, "cambios": []})
+            d["cambios"].append({"hecho": hecho, "ruta": ruta, "antes": valor, "despues": nuevo})
+
+    valores = 0
+    documentos = 0
+    for documento, d in por_documento.items():
+        hechos: list[dict[str, str]] = []
+        with tablas.transaccion() as cur:
+            for c in d["cambios"]:
+                # Solo si sigue como se leyó (nadie lo cambió entre tanto); `valueRaw` conserva lo leído y, si venía vacío, recibe el valor de antes.
+                cur.execute(
+                    "UPDATE nexus.entityFacts SET valueNormalized = ?, valueRaw = COALESCE(valueRaw, valueNormalized) WHERE factId = ? AND valueNormalized = ?",
+                    c["despues"], c["hecho"], c["antes"],
+                )
+                if cur.rowcount == 1:
+                    hechos.append({"ruta": c["ruta"], "antes": c["antes"], "despues": c["despues"]})
+        if not hechos:
+            continue
+        documentos += 1
+        valores += len(hechos)
+        try:
+            auditoria.registrar(auditoria.EXTRACTION_RENORMALIZED, tenant=d["tenant"], documento=d["documento"], corrida=d["corrida"], campos=hechos)
+        except Exception as exc:  # noqa: BLE001 — el rastro no deshace lo ya corregido
+            logger.warning("No se pudo anotar EXTRACTION_RENORMALIZED de %s: %s", d["documento"], exc)
+        # El fragmento de datos del documento cambió («Vigencia: 2034-12-31»): el índice de la búsqueda lo rehace.
+        indice_semantico.programar_seguro(documento, d["tenant"])
+    return {"documentos": documentos, "valores": valores}
+
+
 # ── Leer ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+_RE_PRIMERA_LLAVE = re.compile(r"[\[.]")
+
+
+def umbrales_de(data_json: str | None) -> dict[str, float]:
+    """El «Umbral de confianza» (paso 3) de cada campo de un tipo documental, por el nombre con que el extractor lo devuelve (`esquema.nombres_en_google`,
+    el mismo cruce que usan las ejecuciones y las reglas de normalización). Un grupo da el suyo a sus subcampos (la ruta empieza con su nombre). Sin
+    umbral, o uno que no es número, el campo no aparece."""
+    from servicios.esquema import nombres_en_google
+
+    try:
+        campos = (json.loads(data_json) if data_json else {}).get("campos") or []
+    except (ValueError, AttributeError):
+        return {}
+    campos = [c for c in campos if isinstance(c, dict)] if isinstance(campos, list) else []
+    nombres = nombres_en_google(campos)
+    salida: dict[str, float] = {}
+    for campo in campos:
+        grupo, llave = nombres.get(campo.get("nombre", ""), (None, None))
+        try:
+            umbral = float(campo.get("umbralConfianza"))
+        except (TypeError, ValueError):
+            continue
+        if llave and grupo is None and 0 <= umbral <= 100:
+            salida[llave] = umbral
+    return salida
 
 
 def _numero(valor) -> float | None:
@@ -291,12 +509,15 @@ def de_documento(tenant: str, documento_id: object) -> dict:
     """Lo que se sabe hoy de un documento: su última clasificación, su última corrida (aunque haya fallado) y los campos VIGENTES.
 
     Sin base, o de un documento sin nada todavía, todo viene vacío. Un documento que no es de la organización: `DocumentoNoEncontrado`."""
-    vacio = {"clasificacion": None, "extraccion": None, "campos": []}
+    vacio = {"documento": None, "clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": []}
     if not SQLSERVER_HOST:
         return vacio
     tablas = _tablas()
     with tablas.lectura() as cur:
         documento = _documento(cur, tenant, documento_id)
+        # El archivo mismo (NEX-608, 2026-11-23): la búsqueda abre el documento en la página de donde salió el dato, y para eso necesita su ruta en el almacén.
+        cur.execute("SELECT publicId, originalName, mime, relativePath, sizeBytes FROM nexus.documents WHERE documentId = ?", documento)
+        archivo = tablas.una(cur)
         cur.execute(
             "SELECT TOP (1) c.category, c.confidence, c.classifiedAt, c.classifiedBy, t.publicId AS tipoId, t.name AS tipoNombre "
             "FROM nexus.documentClassifications c LEFT JOIN nexus.documentTypes t ON t.documentTypeId = c.documentTypeId "
@@ -314,12 +535,38 @@ def de_documento(tenant: str, documento_id: object) -> dict:
         corrida = tablas.una(cur)
         cur.execute(
             "SELECT v.runId, r.publicId AS corridaId, v.fieldPath, v.fieldName, v.recordIndex, v.valueRaw, v.valueNormalized, v.valueExtracted, v.nullReason, "
-            "v.confidence, v.pageNumber, v.isCorrected, v.correctedAt, v.correctedBy "
-            "FROM nexus.vEntityFactCurrent v JOIN nexus.extractionRuns r ON r.runId = v.runId WHERE v.documentId = ? ORDER BY v.factId",
+            "v.confidence, v.pageNumber, v.isCorrected, v.correctedAt, v.correctedBy, r.finishedAt AS corridaTerminada, "
+            # Quién corrigió, con su NOMBRE (la pantalla de corrección lo dice; el guid no le sirve a nadie), y el motivo de la última corrección (2026-11-26).
+            "COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF(u.firstName, N''), NULLIF(u.lastName, N''), NULLIF(u.secondLastName, N'')), N''), u.email) AS corregidoPorNombre, "
+            "m.reason AS motivoCorreccion "
+            "FROM nexus.vEntityFactCurrent v JOIN nexus.extractionRuns r ON r.runId = v.runId "
+            "LEFT JOIN nexus.users u ON v.isCorrected = 1 AND u.guid = v.correctedBy "
+            "OUTER APPLY (SELECT TOP (1) fc.reason FROM nexus.fieldCorrections fc WHERE v.isCorrected = 1 AND fc.factId = v.factId ORDER BY fc.correctionId DESC) m "
+            "WHERE v.documentId = ? ORDER BY v.factId",
             documento,
         )
         campos = tablas.filas(cur)
+        correcciones = {"trasladadas": [], "sinTrasladar": []}
+        umbrales: dict[str, float] = {}
+        if campos:
+            cur.execute(
+                "SELECT r.metadataJson, t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId WHERE r.runId = ?",
+                campos[0]["runId"],
+            )
+            meta_json, tipo_json = cur.fetchone()
+            correcciones = _correcciones_de(meta_json)
+            umbrales = umbrales_de(tipo_json)
+    trasladadas = {t["ruta"]: t.get("deExtraccion") for t in correcciones["trasladadas"]}
+
+    def trasladada_de(c: dict) -> str | None:
+        # Una corrección trasladada conserva su fecha, que es de antes de la corrida que la tiene; una que se hizo después ya es nueva.
+        if not c["isCorrected"] or c["fieldPath"] not in trasladadas or not c["correctedAt"] or not c["corridaTerminada"]:
+            return None
+        return trasladadas[c["fieldPath"]] if c["correctedAt"] < c["corridaTerminada"] else None
+
     return {
+        "documento": archivo
+        and {"id": archivo["publicId"], "nombre": archivo["originalName"], "mime": archivo["mime"], "rutaRelativa": archivo["relativePath"], "tamanoBytes": archivo["sizeBytes"]},
         "clasificacion": clasificacion
         and {
             "categoria": clasificacion["category"],
@@ -358,10 +605,17 @@ def de_documento(tenant: str, documento_id: object) -> dict:
                 "corregido": bool(c["isCorrected"]),
                 "corregidoEn": momento(c["correctedAt"]) if c["correctedAt"] else None,
                 "corregidoPor": c["correctedBy"],
+                "corregidoPorNombre": c["corregidoPorNombre"] if c["isCorrected"] else None,
+                "motivoCorreccion": c["motivoCorreccion"] if c["isCorrected"] else None,
+                "correccionTrasladadaDe": trasladada_de(c),
+                # El «Umbral de confianza» del campo en el tipo (paso 3): debajo de él, «Revisar campos» lo pide revisar (2026-11-26).
+                "umbral": umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]),
                 "corridaId": c["corridaId"],
             }
             for c in campos
         ],
+        # NEX-614: lo que alguien corrigió a mano en la extracción anterior y NO pasó a la vigente, con su motivo. Para avisarlo.
+        "correccionesSinTrasladar": correcciones["sinTrasladar"],
     }
 
 

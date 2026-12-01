@@ -181,3 +181,48 @@ def bloque_de(offsets_por_bloque: list[list[tuple[int, int]]], tramos_entidad: l
             mejor_solape = solape
             mejor_indice = indice
     return mejor_indice
+
+
+# ── Qué tan bien se leyó cada página (NEX-594, 2026-11-30) ───────────────────
+#
+# El extractor no dice POR QUÉ falta un campo: «no viene en el documento» y «no se pudo leer» llegan igual, sin la entidad. Lo que sí
+# se sabe es qué tan bien se leyó cada página, y con eso el aviso de los campos obligatorios que faltan puede decir dónde mirar.
+#
+# Medido con un pasaporte sintético degradado (scratchpad `etiquetado/legibilidad.py`, 2026-11-30): limpio, sus líneas salen con
+# 97 % de confianza promedio (la peor, 90 %); con un desenfoque leve, 89 %; a 20 % de resolución, 67 % y 103 caracteres de 331. Más
+# degradado, Google ya no devuelve nada y eso se avisa aparte (`quality_alert`, «Calidad del OCR inferior…»). De ahí el corte en 80.
+# Una página con menos de `MIN_CARACTERES_DE_PAGINA` caracteres «casi no tiene texto»: puede estar en blanco de verdad (un reverso), y
+# por eso se dice así y no «no se pudo leer».
+CONFIANZA_MINIMA_DE_PAGINA = 80.0
+MIN_CARACTERES_DE_PAGINA = 20
+SIN_TEXTO = "sin_texto"
+BAJA_CONFIANZA = "baja_confianza"
+
+
+def lectura_por_pagina(capa: dict[str, Any]) -> dict[str, Any]:
+    """`{"paginas": N, "poco_legibles": [{"pagina", "caracteres", "confianza_promedio", "motivo"}]}` de una capa de OCR.
+
+    `motivo` es `sin_texto` (menos de `MIN_CARACTERES_DE_PAGINA` caracteres sin contar espacios) o `baja_confianza` (la confianza
+    promedio de sus líneas, 0-100, queda debajo de `CONFIANZA_MINIMA_DE_PAGINA`). Una página sin confianzas (otra versión del modelo
+    que no las mande) solo puede salir por `sin_texto`."""
+    paginas = [p.get("page_number") for p in capa.get("paginas") or []]
+    caracteres: dict[Any, int] = {n: 0 for n in paginas}
+    confianzas: dict[Any, list[float]] = {n: [] for n in paginas}
+    for b in capa.get("bloques") or []:
+        n = b.get("page_number")
+        if n not in caracteres:
+            caracteres[n], confianzas[n] = 0, []
+        caracteres[n] += len("".join(str(b.get("texto") or "").split()))
+        if isinstance(b.get("confianza"), (int, float)):
+            confianzas[n].append(float(b["confianza"]))
+    poco: list[dict[str, Any]] = []
+    for n in caracteres:
+        promedio = round(sum(confianzas[n]) / len(confianzas[n]), 1) if confianzas[n] else None
+        if caracteres[n] < MIN_CARACTERES_DE_PAGINA:
+            motivo = SIN_TEXTO
+        elif promedio is not None and promedio < CONFIANZA_MINIMA_DE_PAGINA:
+            motivo = BAJA_CONFIANZA
+        else:
+            continue
+        poco.append({"pagina": n, "caracteres": caracteres[n], "confianza_promedio": promedio, "motivo": motivo})
+    return {"paginas": len(caracteres), "poco_legibles": poco}
