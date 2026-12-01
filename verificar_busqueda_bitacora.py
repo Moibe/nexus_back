@@ -346,6 +346,18 @@ P_NUEVA = r.json().get("preguntaId")
 k.execute("UPDATE nexus.searchQuestions SET sqlText = 'SELECT columnaQueYaNoExiste FROM consulta.vDocumentoExtraido' WHERE publicId = ?", P_NUEVA)
 r = preguntar(a_admin, ORG_A, "¿Cuántas INE vencen este año?", sql(VENCEN, "Corregida."))
 rev("si la consulta que se reusaría ya no corre, se le pregunta al modelo (y sale bien)", r.status_code == 200 and r.json()["origen"] == "modelo" and r.json()["filas"] == [[2]], r.text[:200])
+# 2026-11-30: una consulta guardada que se queda con un campo en el WHERE y pide otro (así contestaba el modelo «credencial para votar vencida de
+# Mexicali») corre y sale vacía. Tampoco se reusa: `revisar` la descarta y se le pregunta al modelo.
+k.execute(
+    "UPDATE nexus.searchQuestions SET sqlText = ? WHERE publicId = ?",
+    "SELECT documento, MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido WHERE campo = 'vigencia' GROUP BY documento "
+    "HAVING MAX(CASE WHEN campo = 'nombre' THEN valor END) LIKE '%ANA%'",
+    r.json().get("preguntaId"),
+)
+antes_de_reusar = len(llamadas)
+r = preguntar(a_admin, ORG_A, "¿Cuántas INE vencen este año?", sql(VENCEN, "Otra vez bien."))
+rev("una consulta guardada que no puede traer lo que pide (un campo en el WHERE y otro en el HAVING) tampoco se reusa: se le pregunta al modelo",
+    r.status_code == 200 and r.json()["origen"] == "modelo" and r.json()["filas"] == [[2]] and len(llamadas) == antes_de_reusar + 1, r.text[:200])
 
 # ── [3] ¿Te sirvió? ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 titulo("3 · «¿Te sirvió?»")

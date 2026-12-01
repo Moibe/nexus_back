@@ -7,7 +7,8 @@ Corre contra el SQL Server desechable de `pruebas_sql.py` (sin Docker se salta y
 `usrNexusLectura`, aquí creado por la prueba). El modelo se sustituye por un doble que anota lo que le llegaría y contesta lo que cada caso necesita: NO se
 llama a Google. Lo que se prueba:
 - `revisar`: deja pasar un SELECT (con CTE, alias, corchetes, texto con `;` dentro) y frena escritura, varias sentencias, comentarios, `[nexus]`, `sys`,
-  tres partes, funciones de tabla, `EXEC`, `INTO`, `::`;
+  tres partes, funciones de tabla, `EXEC`, `INTO`, `::`; y, desde el 2026-11-30, la que no puede traer lo que pide (se queda con un campo en el WHERE
+  y pide otro: `campo_que_no_llega`), que se manda a corregir en vez de contestarse vacía;
 - el catálogo: los tipos de la organización con la LLAVE de cada campo (la de los datos extraídos), sin los archivados y sin los de otra organización; un
   tipo recién creado o renombrado ya se conoce en la siguiente pregunta;
 - la ruta: cualquier rol (también Viewer); otra organización 403; el espacio de plataforma 400; las tres preguntas del ticket dan lo mismo que la consulta
@@ -250,6 +251,12 @@ for sql in (
     "select top (5) d.archivo from consulta.vDocumentoExtraido d join consulta.vDatoExtraido v on v.documento = d.documento where v.valor like '%; drop table--%'",
     "SELECT * FROM [consulta].[vDatoExtraido];",
     "SELECT archivo, MAX(CASE WHEN campo = 'socios[1].nombre' THEN valor END) AS [Socio] FROM consulta.vDatoExtraido GROUP BY archivo",
+    # Condiciones sobre dos campos, bien escritas (en el HAVING, con IN, con JOIN) y un solo campo con otras mayúsculas: `campo_que_no_llega` no opina.
+    "SELECT documento, archivo AS [Archivo] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'vigencia' THEN valorFecha END) < CAST(GETDATE() AS date) AND MAX(CASE WHEN campo = 'domicilio' THEN valor END) LIKE '%Mexicali%'",
+    "SELECT documento FROM consulta.vDatoExtraido WHERE campo IN ('vigencia', 'domicilio') GROUP BY documento HAVING MAX(CASE WHEN campo = 'vigencia' THEN valorFecha END) < GETDATE() AND MAX(CASE WHEN campo = 'domicilio' THEN valor END) LIKE '%x%'",
+    "SELECT v.documento FROM consulta.vDatoExtraido v JOIN consulta.vDatoExtraido d ON d.documento = v.documento WHERE v.campo = 'vigencia' AND d.campo = 'domicilio' AND d.valor LIKE '%x%'",
+    "SELECT documento, MAX(CASE WHEN campo = 'vigencia' THEN valor END) AS [Vigencia] FROM consulta.vDatoExtraido WHERE campo = 'Vigencia' AND valorFecha < GETDATE() GROUP BY documento",
+    "SELECT documento, MAX(CASE WHEN campo = 'b' THEN valor END) AS [B] FROM consulta.vDatoExtraido WHERE campo = 'a' OR campo = 'b' GROUP BY documento",
 ):
     try:
         rev(f"pasa: {sql[:70]}…", busqueda.revisar(sql).rstrip(";") == sql.strip().rstrip(";"))
@@ -277,6 +284,11 @@ for sql, motivo in (
     ("SELECT 1 WHERE 1 = 1 WAITFOR DELAY '00:00:05'", "WAITFOR"),
     ("", "no hay"),
     (None, "no hay"),
+    # 2026-11-30, «credencial para votar vencida de Mexicali»: no es peligrosa, pero se queda con un campo en el WHERE y pide otro, así que corre y
+    # sale vacía. Las dos formas en que la escribió el modelo, y dos `campo = …` distintos a la vez.
+    ("SELECT TOP (200) documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'domicilio' THEN valor END) AS [Domicilio], pagina FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'vigencia' AND valorFecha < CAST(GETDATE() AS date) GROUP BY documento, archivo, pagina HAVING MAX(CASE WHEN campo = 'domicilio' THEN valor END) LIKE '%Mexicali%'", "'domicilio'"),
+    ("SELECT DISTINCT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'vigencia' THEN valor END) AS [Vigencia] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'domicilio' AND valor LIKE '%Mexicali%' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'vigencia' THEN valorFecha END) < CAST(GETDATE() AS date)", "'vigencia'"),
+    ("SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'vigencia' AND valorFecha < GETDATE() AND campo = 'domicilio'", "a la vez"),
 ):
     try:
         busqueda.revisar(sql)
@@ -384,6 +396,29 @@ r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?",
               {"consulta": "SELECT COUNT(*) FROM consulta.vDocumentoExtraido; SELECT 1", "explicacion": "", "noSePuede": None},
               {"consulta": "SELECT COUNT(*) AS n FROM consulta.vDocumentoExtraido WHERE tipoDocumental = 'INE'", "explicacion": "Conté las INE", "noSePuede": None})
 rev("no pasa la revisión y la corrección sí: 200 con intentos = 2", r.status_code == 200 and r.json()["intentos"] == 2, r.text[:300])
+# 2026-11-30, «credencial para votar vencida de Mexicali»: el modelo se quedaba con un campo en el WHERE y pedía otro en el HAVING. Esa consulta corre y
+# sale vacía, así que la persona leía «no hay» de algo que sí hay. Ahora no se contesta: se le pide al modelo que la corrija.
+SIN_SALIDA = (
+    "SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido "
+    "WHERE tipoDocumental = 'INE' AND campo = 'vigencia' AND valorFecha >= CAST(GETDATE() AS date) GROUP BY documento, archivo "
+    "HAVING MAX(CASE WHEN campo = 'nombre' THEN valor END) LIKE '%Ana%'"
+)
+CON_SALIDA = (
+    "SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido "
+    "WHERE tipoDocumental = 'INE' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'nombre' THEN valor END) LIKE '%Ana%' "
+    "AND MAX(CASE WHEN campo = 'vigencia' THEN valorFecha END) >= CAST(GETDATE() AS date)"
+)
+rev("un campo en el WHERE y otro en el HAVING: a mano corre y sale vacía; con las dos condiciones en el HAVING trae la INE de Ana",
+    a_mano(SIN_SALIDA, ORG_A) == [] and [f[1:] for f in a_mano(CON_SALIDA, ORG_A)] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]], str(a_mano(CON_SALIDA, ORG_A)))
+r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana siguen vigentes?", {"consulta": SIN_SALIDA, "explicacion": "", "noSePuede": None},
+              {"consulta": CON_SALIDA, "explicacion": "Busqué las INE vigentes de Ana", "noSePuede": None})
+rev("…esa consulta no se contesta como «no hay»: se pide corregirla y la segunda trae la INE de Ana (intentos = 2)",
+    r.status_code == 200 and [f[1:] for f in r.json()["filas"]] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]] and r.json()["intentos"] == 2, r.text[:300])
+motivo = llamadas[-1]["texto"].split("Y falló así:")[-1]
+rev("…al modelo se le dijo por qué (se queda con 'vigencia' y pide 'nombre') y cómo se arregla (las condiciones al HAVING)",
+    "se queda solo con el campo 'vigencia'" in motivo and "'nombre'" in motivo and "HAVING" in motivo, motivo[:400])
+r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana ya vencieron?", {"consulta": SIN_SALIDA, "explicacion": "", "noSePuede": None}, {"consulta": SIN_SALIDA, "explicacion": "", "noSePuede": None})
+rev("…y si la repite igual: 422 consulta_invalida, nunca una tabla vacía", r.status_code == 422 and r.json()["detail"]["codigo"] == "consulta_invalida" and r.json()["detail"]["mensaje"] == busqueda.MENSAJE_INVALIDA, r.text[:300])
 r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?", {"consulta": "SELECT x FROM consulta.vDocumentoExtraido", "explicacion": "", "noSePuede": None}, {"consulta": "SELECT y FROM consulta.vDocumentoExtraido", "explicacion": "", "noSePuede": None})
 rev("dos veces rechazada por la base: 422 consulta_invalida con mensaje para la persona", r.status_code == 422 and r.json()["detail"]["mensaje"] == busqueda.MENSAJE_INVALIDA, r.text[:300])
 r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?", "```json\n" + json.dumps({"consulta": "SELECT COUNT(*) AS n FROM consulta.vDocumentoExtraido", "explicacion": "Conté", "noSePuede": None}) + "\n```")

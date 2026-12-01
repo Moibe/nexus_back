@@ -57,6 +57,11 @@ La base ya impide escribir, salirse de `[consulta]` o cambiar la organización (
 una sola sentencia, que empiece con SELECT (o WITH), sin comentarios, sin palabras de escritura ni de ejecución, y con todo lo que va después de FROM /
 JOIN / APPLY dentro de `consulta.vDocumentoExtraido`, `consulta.vDatoExtraido` o un CTE propio. Lo que no cumple no se ejecuta.
 
+Desde el 2026-11-30 también frena una consulta que no es peligrosa pero no puede traer lo que pide (`campo_que_no_llega`): la que se queda con un
+campo en el WHERE (`campo = 'vigencia'`) y además pide otro (`CASE WHEN campo = 'domicilio'`). Corre, sale vacía y la persona lee «no hay» de algo
+que sí hay; así contestaba el modelo «credencial para votar vencida de Mexicali». Como va en `revisar`, vale igual para la consulta que escribe el
+modelo (se le pide corregirla) y para la que se iba a reusar de una pregunta anterior (se descarta y se le pregunta de nuevo).
+
 ## Cuando sale mal
 
 Si la consulta no pasa la revisión o la base la rechaza (una columna que no existe, 207), se le dice al modelo qué falló y se le pide UNA corrección; si
@@ -291,6 +296,9 @@ Cómo se pregunta:
 
 #: Preguntas de ejemplo con su consulta. Las del juego común usan los tipos y las llaves de una organización de ejemplo (INE con nombre, curp y vigencia;
 #: Acta constitutiva con razon_social y el grupo socios): el modelo las adapta a los del catálogo. Todas corren contra la base (verificar_busqueda.py).
+#: OJO al tocar este juego o `_COMUN`: cambian lo que el modelo contesta a OTRAS preguntas. El 2026-11-30, una regla y dos ejemplos para condiciones
+#: sobre dos campos arreglaban «credencial para votar vencida de Mexicali» y descomponían «¿Quiénes nacieron antes de 1980?» (de 4 renglones a 1) y
+#: «quién nació en Bocas del Toro» (de 2 a 0), medido con el modelo real; por eso ese caso se resuelve en `campo_que_no_llega`, no aquí.
 EJEMPLOS: tuple[tuple[str, str], ...] = (
     ("¿Cuántos documentos hay?", "SELECT COUNT(*) AS [Documentos] FROM consulta.vDocumentoExtraido"),
     (
@@ -797,6 +805,75 @@ def _sin_corchetes(nombre: str) -> str:
     return ".".join(p.strip("[]") for p in nombre.split("."))
 
 
+#: `campo = '…'` (con alias o sin él, con N o sin ella) en el SQL enmascarado: el texto del literal queda en blanco y se lee del original.
+_CAMPO_IGUAL = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*=\s*N?'", re.I)
+#: El mismo, como condición suelta del WHERE: justo después de WHERE o de AND (con paréntesis de por medio o sin ellos).
+_CAMPO_FILTRADO = re.compile(r"\b(?:WHERE|AND)\b\s*\(*\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*=\s*N?'", re.I)
+_FIN_DEL_WHERE = re.compile(r"\b(?:GROUP\s+BY|HAVING|ORDER\s+BY)\b", re.I)
+CONSEJO_DOS_CAMPOS = (
+    "Cuando la pregunta pone condiciones sobre dos o más campos del mismo documento, no filtres campo en el WHERE: agrupa por documento y archivo y pon "
+    "cada condición en el HAVING, con MAX(CASE WHEN campo = '…' THEN valor END) (valorFecha o valorNumero si el campo es fecha o número)."
+)
+
+
+def campo_que_no_llega(sql: str) -> str | None:
+    """Si la consulta se queda con UN campo en el WHERE (`campo = 'vigencia'`) y además pide OTRO (`CASE WHEN campo = 'domicilio' …` en la lista, en el
+    HAVING o en el ORDER BY), devuelve el motivo, en español, para pedirle al modelo que la corrija; si no, None. Con ese filtro los renglones del otro
+    campo no llegan y lo que se pide de él sale siempre vacío: la consulta corre, no trae nada y la persona lee «no hay» de algo que sí hay. Así
+    contestaba el modelo «credencial para votar vencida de Mexicali» (2026-11-30). También avisa de dos `campo = …` distintos unidos por AND.
+
+    Es prudente a propósito: solo opina de una consulta de UN solo SELECT sobre UNA sola vista, con un WHERE sin OR, sin CASE y sin NOT (…). De
+    cualquier otra (subconsultas, CTE, uniones, JOIN, donde `campo` puede ser de otra fuente o de otro nivel) no dice nada."""
+    mascara = _enmascarar(sql)
+    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(r"\b(?:JOIN|APPLY)\b", mascara, re.I):
+        return None
+    donde = re.search(r"\bWHERE\b", mascara, re.I)
+    if not donde:
+        return None
+    desde = [m.end() for m in re.finditer(r"\bFROM\b", mascara[: donde.start()], re.I)]
+    if not desde or "," in mascara[desde[-1] : donde.start()]:
+        return None
+    # El WHERE acaba en el primer GROUP BY / HAVING / ORDER BY que no esté dentro de un paréntesis (o al final).
+    fin, hondo = len(mascara), 0
+    for i in range(donde.end(), len(mascara)):
+        c = mascara[i]
+        if c == "(":
+            hondo += 1
+        elif c == ")":
+            hondo -= 1
+        elif hondo == 0 and _FIN_DEL_WHERE.match(mascara, i):
+            fin = i
+            break
+    if re.search(r"\b(?:OR|CASE|IIF)\b|\bNOT\s*\(", mascara[donde.start() : fin], re.I):
+        return None
+
+    def literal(m: re.Match) -> str:
+        abre = m.end() - 1
+        cierra = mascara.find("'", abre + 1)
+        return sql[abre + 1 : cierra if cierra >= 0 else len(sql)].replace("''", "'").strip()[:80]
+
+    filtrados: dict[str, str] = {}
+    for m in _CAMPO_FILTRADO.finditer(mascara, donde.start(), fin):
+        filtrados.setdefault(literal(m).casefold(), literal(m))
+    if not filtrados:
+        return None
+    if len(filtrados) > 1:
+        uno, otro = list(filtrados.values())[:2]
+        return f"la consulta pide en el WHERE que campo sea '{uno}' y también '{otro}' a la vez: ningún renglón cumple las dos. {CONSEJO_DOS_CAMPOS}"
+    (unico,) = filtrados.values()
+    otros: dict[str, str] = {}
+    for m in _CAMPO_IGUAL.finditer(mascara):
+        if not donde.start() <= m.start() < fin and literal(m).casefold() not in filtrados:
+            otros.setdefault(literal(m).casefold(), literal(m))
+    if not otros:
+        return None
+    pedidos = ", ".join(f"'{o}'" for o in list(otros.values())[:6])
+    return (
+        f"la consulta se queda solo con el campo '{unico}' en el WHERE y además pide de otros campos ({pedidos}): con ese filtro sus renglones no "
+        f"llegan y lo que se pide de ellos sale siempre vacío. {CONSEJO_DOS_CAMPOS}"
+    )
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -837,6 +914,15 @@ def revisar(sql: object) -> str:
         if objeto.startswith("consulta."):
             raise ConsultaInvalida(f"{objeto} no existe: solo {', '.join(VISTAS)}")
         raise ConsultaInvalida(f"solo se pueden leer las vistas de consulta: {', '.join(VISTAS)} (no «{objeto}»)")
+    # Esto ya no es de seguridad sino de sentido: una consulta que no puede traer lo que pide se manda a corregir, en vez de contestar «no hay».
+    # Es una ayuda, no una barrera: si esa revisión llegara a fallar con algo que escriba el modelo, la consulta sigue su camino como antes.
+    try:
+        sin_sentido = campo_que_no_llega(limpia)
+    except Exception:  # noqa: BLE001
+        logger.exception("Búsqueda: campo_que_no_llega falló; la consulta sigue sin esa revisión.")
+        sin_sentido = None
+    if sin_sentido:
+        raise ConsultaInvalida(sin_sentido)
     return limpia
 
 
