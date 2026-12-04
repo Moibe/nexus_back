@@ -2,7 +2,7 @@
 
 Lo usa SOLO el front (Configuración › Conectores), con su llave de servicio y el JWT de la persona (HU11): el router va detrás de `exigir_llave`
 en `app.py`. Todo es de quien administra la organización (`exigir_administrar`): Administrador, Supervisor y el administrador de plataforma en su
-espacio. Un conector de otra organización contesta igual que uno que no existe (404), y el intento queda anotado (CROSS_TENANT_ACCESS).
+espacio. La excepción es `/consultar` (2026-12-04), que usa el motor de reglas al ejecutar un proceso: la puede quien organiza. Un conector de otra organización contesta igual que uno que no existe (404), y el intento queda anotado (CROSS_TENANT_ACCESS).
 
 La credencial entra aquí y no vuelve a salir: ninguna respuesta la trae (solo `auth.configurada`) y no va a la bitácora ni a los logs.
 
@@ -169,6 +169,20 @@ def borrar(identificador: str, tenant: str = Query(...), authorization: str | No
         raise _error(exc) from exc
     _anotar(auditoria.CONNECTOR_DELETED, actor, tenant, conector=identificador, nombre=previo["nombre"])
     return previo
+
+
+@router.post("/{identificador}/consultar", summary="Consultar una operación del conector desde el motor de reglas")
+def consultar(identificador: str, datos: Prueba, authorization: str | None = Header(default=None)):
+    """Lo que usa «Consultar API» del motor de reglas: el lienzo, con sus valores de ejemplo, y cada ejecución, con los reales. Lo puede quien
+    ORGANIZA (quien ejecuta procesos), no solo quien administra, y no anota la última prueba del conector. Devuelve lo de `probar` y además la
+    respuesta interpretada (`json`). Contesta 200 aunque la API haya fallado: `ok`, `estatus` y `error` lo dicen."""
+    actor = aislamiento.exigir_organizar(authorization, datos.tenant, "conector")
+    try:
+        return servicio.consultar(datos.tenant, identificador, datos.operacion, datos.parametros)
+    except servicio.NoEncontrado as exc:
+        raise _no_existe(actor, datos.tenant, identificador) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _error(exc) from exc
 
 
 @router.post("/{identificador}/probar", summary="Llamar a una operación del conector y ver la respuesta")

@@ -359,6 +359,31 @@ r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "none"}},
 fila = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor().execute("SELECT authType, authName, authSecretEncrypted FROM nexus.connectors WHERE publicId = ?", ID).fetchone()
 rev("quitar la autenticación borra la credencial de la base", r.status_code == 200 and tuple(fila) == ("none", None, None), tuple(fila) if fila else None)
 
+titulo("4b · consultar desde el motor de reglas")
+a_analista = sumar_persona(a_admin, "ana@ejemplo.com", "ANALISTA", "Rio-Manso-Ocre-61!")
+antes = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID)["ultimaPrueba"]
+recibidas.clear()
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "Mexicali"}}, headers=cab(a_analista))
+res = r.json() if r.status_code == 200 else {}
+rev("quien organiza (Analista) puede consultar: 200 con la respuesta interpretada en `json` y sin el cuerpo en texto",
+    r.status_code == 200 and res.get("ok") and res.get("estatus") == 200 and res.get("json", {}).get("temperatura") == 21.5 and "cuerpo" not in res
+    and res.get("conector") == "Clima MX", r.text[:400])
+rev("…la API recibió la llamada", recibidas and recibidas[-1]["ruta"] == "/v1/clima/Mexicali", recibidas[-1:])
+despues = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID)["ultimaPrueba"]
+rev("…y no toca la «última prueba» del conector", despues == antes, (antes, despues))
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "no_existe", "parametros": {}}, headers=cab(a_analista))
+rev("la API responde 404: 200 con ok=false y estatus 404 (es un dato, no un error de la ruta)", r.status_code == 200 and r.json()["estatus"] == 404 and not r.json()["ok"], r.text)
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "borrar", "parametros": {}}, headers=cab(a_analista))
+rev("una operación que ya no se expone: 400", r.status_code == 400, r.text)
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_viewer))
+rev("un Viewer no consulta: 403", r.status_code == 403, r.text)
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_B, "operacion": "lista", "parametros": {}}, headers=cab(b_admin))
+rev("otra organización: 404", r.status_code == 404, r.text)
+r = c.post("/conectores/conector-00000000000000000000000000000000/consultar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_analista))
+rev("un conector que no existe: 404", r.status_code == 404, r.text)
+r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_analista))
+rev("el Analista sigue sin poder administrar conectores (listarlos): 403", r.status_code == 403, r.text)
+
 titulo("5 · descargar la especificación por URL")
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/openapi.json"}, headers=cab(a_admin))
 rev("por URL: la descarga, la analiza y devuelve el texto", r.status_code == 200 and r.json()["titulo"] == "Clima de prueba" and json.loads(r.json()["spec"]) == SPEC_31, r.text[:300])

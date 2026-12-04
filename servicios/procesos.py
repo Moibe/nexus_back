@@ -71,7 +71,7 @@ logger = logging.getLogger(__name__)
 _RE_ID = re.compile(r"^proceso-[a-z0-9-]{6,58}$")
 
 #: Los tipos de nodo que existen en el lienzo.
-TIPOS_DE_NODO = ("tipo-documental", "operador", "constante", "valor-final", "resultado-final")
+TIPOS_DE_NODO = ("tipo-documental", "operador", "constante", "valor-final", "resultado-final", "consulta")
 
 #: De qué clase es el valor de un nodo `constante`: las cuatro familias que el lienzo sabe comparar.
 FAMILIAS = ("texto", "numero", "fecha", "booleano")
@@ -111,6 +111,14 @@ _RESERVADAS = frozenset({"revision", "creadoPor", "creadoEn", "modificadoPor", "
 #: Lo que un cliente viejo todavía puede mandar dentro de `datos` y el servidor DESCARTA sin fallar: ni se guarda ni se devuelve. Hoy, la liga con un tipo
 #: de expediente virtual (Moibe, 2026-11-05: se quitaron los expedientes virtuales; un proceso ya no se limita a ningún tipo).
 _DESCARTADAS = frozenset({"tipoExpedienteVirtualId"})
+
+#: «Consultar API» (2026-12-04, Moibe: «haz que el motor de reglas pueda consultar un conector»): un nodo que llama a una operación de un conector de la
+#: organización con los valores que le llegan por sus entradas (una por parámetro, `p:<nombre>`) y entrega UN dato de la respuesta (`campo`: una ruta
+#: con puntos, `$estatus` = el código HTTP), de la clase `familia`, para compararlo como un campo. Del conector y la operación se guarda una FOTO
+#: (nombres y parámetros) para que el lienzo se lea aunque el conector cambie o se borre. Topes:
+_RE_CONECTOR = re.compile(r"^conector-[0-9a-f]{32}$")
+MAX_PARAMETROS_CONSULTA = 50
+MAX_CAMPO_CONSULTA = 300
 
 
 class ProcesoInvalido(ValueError):
@@ -188,6 +196,8 @@ def _nodo(n: object) -> dict:
         # como un operador, el valor de EJEMPLO con que se probó mientras el lienzo no corre sobre un expediente de verdad.
         limpio_datos["nombre"] = _texto(datos.get("nombre", ""), "El nombre de un valor final", MAX_NOMBRE_FINAL, obligatorio=False)
         limpio_datos["a"] = _texto(datos.get("a", ""), "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
+    elif n["type"] == "consulta":
+        limpio_datos.update(_datos_de_consulta(datos))
     elif n["type"] == "resultado-final":
         for caso in CASOS_DEL_RESULTADO:
             limpio_datos[caso] = _texto(datos.get(caso), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
@@ -232,6 +242,38 @@ def _nodo(n: object) -> dict:
         "position": {"x": _numero(posicion.get("x"), "La posición de un nodo"), "y": _numero(posicion.get("y"), "La posición de un nodo")},
         "data": limpio_datos,
     }
+
+
+def _datos_de_consulta(datos: dict) -> dict:
+    """Lo que se guarda de un nodo «Consultar API». Un nodo recién puesto todavía no tiene conector ni operación (texto vacío): se guarda igual."""
+    conector_id = _texto(datos.get("conectorId", ""), "El conector de una consulta", 41, obligatorio=False)
+    if conector_id and not _RE_CONECTOR.match(conector_id):
+        raise ProcesoInvalido("El conector de una consulta no es válido.")
+    parametros_crudos = datos.get("parametros", [])
+    if not isinstance(parametros_crudos, list) or len(parametros_crudos) > MAX_PARAMETROS_CONSULTA:
+        raise ProcesoInvalido("Los parámetros de una consulta no son válidos.")
+    parametros = []
+    for p in parametros_crudos:
+        if not isinstance(p, dict) or not isinstance(p.get("requerido"), bool):
+            raise ProcesoInvalido("Un parámetro de una consulta no es válido.")
+        parametros.append({"nombre": _texto(p.get("nombre"), "El nombre de un parámetro de una consulta", 200), "requerido": p["requerido"]})
+    if datos.get("familia", "texto") not in FAMILIAS:
+        raise ProcesoInvalido("La clase del dato de una consulta no es válida.")
+    limpio = {
+        "conectorId": conector_id,
+        "conector": _texto(datos.get("conector", ""), "El nombre del conector de una consulta", 200, obligatorio=False),
+        "operacionId": _texto(datos.get("operacionId", ""), "La operación de una consulta", 64, obligatorio=False),
+        "operacion": _texto(datos.get("operacion", ""), "El nombre de la operación de una consulta", 300, obligatorio=False),
+        "parametros": parametros,
+        "campo": _texto(datos.get("campo", ""), "El dato de la respuesta de una consulta", MAX_CAMPO_CONSULTA, obligatorio=False),
+        "familia": datos.get("familia", "texto"),
+    }
+    # Los valores de EJEMPLO de los parámetros que llegan de un campo (como `a` y `b` de un operador), uno por parámetro.
+    for p in parametros:
+        clave = f"p:{p['nombre']}"
+        if clave in datos:
+            limpio[clave] = _texto(datos[clave], "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
+    return limpio
 
 
 def _arista(a: object) -> dict:

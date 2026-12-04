@@ -545,7 +545,7 @@ def _elementos(valor: Any) -> list[str]:
     return [t for t in (_texto(x).strip() for x in crudos) if t]
 
 
-def ejecutar(fila: dict, operacion: dict, argumentos: dict) -> dict:
+def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = False) -> dict:
     """Llama a la operación con `argumentos` y la credencial del conector. `{ok, estatus, url, ms, tipoContenido, esJson, cuerpo, recortado,
     error}`; en `url` la credencial que viaja en la consulta va tapada."""
     ruta = operacion["ruta"]
@@ -604,8 +604,10 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict) -> dict:
         return {**vacio, "url": mostrada, "error": str(exc)}
     texto = r["cuerpo"].decode("utf-8", errors="replace")
     es_json = False
+    datos_json = None
     try:
-        texto = json.dumps(json.loads(texto), ensure_ascii=False, indent=2)
+        datos_json = json.loads(texto)
+        texto = json.dumps(datos_json, ensure_ascii=False, indent=2)
         es_json = True
     except (ValueError, RecursionError):
         pass
@@ -617,7 +619,7 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict) -> dict:
         error = f"La API respondió con una redirección ({r['estatus']})" + (f" a {r['ubicacion']}" if r["ubicacion"] else "") + ". Usa la dirección final como URL base."
     else:
         error = f"La API respondió {r['estatus']}."
-    return {
+    salida = {
         "ok": ok,
         "estatus": r["estatus"],
         "url": mostrada,
@@ -628,6 +630,10 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict) -> dict:
         "recortado": recortado,
         "error": error,
     }
+    if con_json:
+        # Para el motor de reglas: la respuesta ya interpretada (de ella se toma el dato que entrega el nodo), si era JSON y llegó completa.
+        salida["json"] = datos_json if es_json and not r["recortado"] else None
+    return salida
 
 
 # ── El registro (SQL) ───────────────────────────────────────────────────────
@@ -862,3 +868,40 @@ def probar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) 
                 bool(resultado["ok"]), resultado["estatus"], f["connectorId"],
             )
     return resultado, {"id": identificador, "nombre": f["name"], "operacion": operacion["id"]}
+
+
+#: Las consultas del motor de reglas (el lienzo con sus ejemplos y cada ejecución) tienen su propio tope, más holgado que el de las pruebas: una
+#: ejecución puede hacer varias y no debe quedarse sin ellas porque alguien estuvo probando.
+CONSULTAS_POR_MINUTO = 120
+
+
+class _LimiteDeConsultas(_Limite):
+    def tomar(self, tenant: str) -> None:
+        ahora = time.monotonic()
+        with self._candado:
+            cola = self._llamadas.setdefault(tenant, deque())
+            while cola and ahora - cola[0] > 60:
+                cola.popleft()
+            if len(cola) >= CONSULTAS_POR_MINUTO:
+                raise Limite("Los procesos consultaron demasiadas veces las APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
+            cola.append(ahora)
+
+
+limite_consultas = _LimiteDeConsultas()
+
+
+def consultar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) -> dict:
+    """Lo que usa el motor de reglas («Consultar API», 2026-12-04): llama a una operación expuesta del conector como `probar`, pero devuelve además la
+    respuesta interpretada (`json`) y NO toca la última prueba del conector. La credencial no sale de aquí."""
+    with tablas.lectura() as cur:
+        f = _fila(cur, tenant, identificador, completa=True)
+    if not f:
+        raise NoEncontrado("Ese conector no existe.")
+    operacion = next((o for o in json.loads(f["operationsJson"] or "[]") if o.get("id") == operacion_id), None)
+    if not operacion:
+        raise Invalido(f"La operación ya no está expuesta en el conector «{f['name']}».")
+    limite_consultas.tomar(tenant)
+    resultado = ejecutar(f, operacion, argumentos if isinstance(argumentos, dict) else {}, con_json=True)
+    if resultado.get("json") is not None:
+        resultado.pop("cuerpo", None)  # ya va interpretada: no se manda dos veces
+    return {**resultado, "conector": f["name"]}
