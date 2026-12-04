@@ -16,6 +16,16 @@ de esa página.
    resultado por documento, página y clase (los fragmentos de una página se enciman: no se repite la misma página). Orden por relevancia o por
    fecha de procesamiento, todo del lado del servidor.
 4. De la página pedida se leen el texto, los expedientes y los datos extraídos (también por `[consulta]`).
+
+## La coincidencia exacta (NEX-632 «BS-07», 2026-12-04)
+
+El vector acierta con el sentido y falla con las llaves: «QU-004582» devolvía 4 de los 9 documentos que lo traen, todos «Poco parecido», y «Maria»
+(un nombre de pila presente en 9) ninguno, porque una palabra suelta no se parece a un pasaje. Así que, además del vector, cuando lo buscado es un
+IDENTIFICADOR (una palabra con dígitos: un número de empleado, una póliza, un folio) o una consulta CORTA (hasta tres palabras), se buscan los
+fragmentos que traen ESAS palabras tal cual —sin distinguir mayúsculas ni acentos— y entran a la lista aunque no pasen el parecido mínimo, con
+`exacta: true` y un parecido de `PARECIDO_EXACTO` si es un identificador (o el suyo, si es mayor) o, si son palabras, apenas por encima del
+mínimo más el margen de «poco parecido» (así no se amontonan arriba de lo que sí se parece por sentido). Una pregunta larga («convocatoria con horario de 8 a 13 horas») sigue
+siendo solo por sentido: ahí buscar palabras sueltas traería ruido. Los filtros de tipo y de fechas valen igual para las dos vías.
 """
 
 from __future__ import annotations
@@ -27,6 +37,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -49,6 +60,18 @@ PAUSA_REINTENTO_S = 0.5
 MAX_VECTORES_RECORDADOS = 256
 ORDENES = ("relevancia", "fecha")
 SIN_RESULTADOS = "Sin resultados relevantes para tu consulta"
+#: El parecido que se le da a un fragmento que trae EXACTAMENTE lo buscado (un identificador, un nombre) y que por sentido no habría pasado el mínimo.
+PARECIDO_EXACTO = 0.95
+#: Una consulta de hasta tantas palabras (sin contar las vacías) se busca también tal cual.
+MAX_PALABRAS_EXACTAS = 3
+#: Cuántos fragmentos con la coincidencia exacta se traen como mucho.
+MAX_EXACTOS = 500
+#: Un renglón «8:00», «13:00» o «2026-12-04» es una hora o una fecha, no un identificador.
+_HORA_O_FECHA = re.compile(r"^\d{1,4}([:/.-]\d{1,4}){1,2}$")
+#: Cuánto sobre el mínimo se pone el parecido de un fragmento con las palabras de una consulta corta (apenas fuera de «poco parecido»).
+MARGEN_PALABRAS = 0.04
+_SEPARADOR = re.compile(r"\s+")
+_BORDES = " \t\r\n.,;:¿?¡!()[]{}«»\"'"
 
 
 @dataclass
@@ -61,10 +84,17 @@ class _Matriz:
     clases: list[str] = field(default_factory=list)
     paginas: list[int | None] = field(default_factory=list)
     vectores: np.ndarray | None = None
+    posiciones: dict[int, int] | None = None
 
     @property
     def n(self) -> int:
         return len(self.fragmentos)
+
+    def posicion(self, fragmento: int) -> int | None:
+        """En qué renglón de la matriz está el fragmento (se arma la primera vez y se queda con la matriz)."""
+        if self.posiciones is None:
+            self.posiciones = {f: i for i, f in enumerate(self.fragmentos)}
+        return self.posiciones.get(fragmento)
 
 
 _matrices: dict[str, _Matriz] = {}
@@ -254,6 +284,7 @@ def _enriquecer(tenant: str, elegidos: list[dict[str, Any]], texto: str) -> list
                 "pagina": e["pagina"],
                 "clase": e["clase"],
                 "score": round(e["score"], 4),
+                "exacta": bool(e.get("exacta")),
                 "pasaje": p["texto"],
                 "resaltado": p["resaltado"],
                 "pasajeAlInicio": p["alInicio"],
@@ -277,7 +308,52 @@ def _nombres_de_tipos(tenant: str, tipos: set[str]) -> dict[str, dict[str, str]]
         return {publico: indice_semantico._nombres_en_pantalla(datos) for publico, datos in cur.fetchall()}
 
 
-def _comparar(tenant: str, q: np.ndarray, tipos: list[str], desde: date | None, hasta: date | None, orden: str) -> tuple[list[dict[str, Any]], float]:
+def literales(texto: str) -> tuple[list[str], bool]:
+    """Lo que se busca TAL CUAL además de por sentido (ver «La coincidencia exacta»), y si son identificadores: los de la consulta (una palabra con
+    dígitos y letras de cuatro caracteres o más —«QU-004582», «POL-01»— o de seis o más sin letras, que no sea una hora ni una fecha) o, si no hay y la
+    consulta es corta, sus palabras. `([], False)`: la consulta es solo por sentido."""
+    palabras = [p.strip(_BORDES) for p in _SEPARADOR.split(texto.strip())]
+    palabras = [p for p in palabras if p]
+    ids: list[str] = []
+    for p in palabras:
+        if not any(ch.isdigit() for ch in p) or _HORA_O_FECHA.match(p) or p.lower() in (i.lower() for i in ids):
+            continue
+        if len(p) >= 6 or (len(p) >= 4 and any(ch.isalpha() for ch in p)):
+            ids.append(p)
+    if ids:
+        return ids, True
+    claves = fragmentos.terminos(texto)
+    cortas = [p for p in palabras if len(p) >= 3 and not _HORA_O_FECHA.match(p)]
+    if 0 < len(claves) <= MAX_PALABRAS_EXACTAS and len(claves) == len(cortas):
+        return claves, False
+    return [], False
+
+
+def _como_patron(literal: str) -> str:
+    """El literal como patrón de LIKE: `%`, `_` y `[` van entre corchetes para que valgan tal cual."""
+    return "%" + "".join(f"[{ch}]" if ch in "%_[" else ch for ch in literal) + "%"
+
+
+def _exactos(tenant: str, buscados: list[str]) -> set[int]:
+    """Los fragmentos vigentes de la organización que traen TODOS los literales (sin distinguir mayúsculas ni acentos), por `[consulta]`."""
+    if not buscados:
+        return set()
+    condicion = " AND ".join("texto COLLATE Latin1_General_CI_AI LIKE ?" for _ in buscados)
+    con = consulta.abrir(tenant)
+    try:
+        cur = con.cursor()
+        cur.execute(
+            f"SELECT TOP ({MAX_EXACTOS}) fragmento FROM consulta.vFragmento WHERE modelo = ? AND {condicion} ORDER BY fragmento",
+            embeddings.etiqueta(), *[_como_patron(b) for b in buscados],
+        )
+        return {int(f[0]) for f in cur.fetchall()}
+    finally:
+        con.close()
+
+
+def _comparar(
+    tenant: str, q: np.ndarray, tipos: list[str], desde: date | None, hasta: date | None, orden: str, texto: str = ""
+) -> tuple[list[dict[str, Any]], float]:
     minimo = float(indice_semantico.ajustes(tenant)["minimo"])
     m = _matriz(tenant)
     if m.n == 0 or m.vectores is None or m.vectores.shape[1] != q.shape[0]:
@@ -290,7 +366,16 @@ def _comparar(tenant: str, q: np.ndarray, tipos: list[str], desde: date | None, 
     if hasta:
         mascara &= m.fechas < np.datetime64(hasta + timedelta(days=1), "s")
     parecidos = m.vectores @ q
-    candidatos = np.nonzero(mascara & (parecidos >= minimo))[0]
+    # La coincidencia exacta: entra aunque el sentido no alcance el mínimo, con al menos PARECIDO_EXACTO.
+    exactas = np.zeros(m.n, dtype=bool)
+    buscados, identificadores = literales(texto)
+    for fragmento in _exactos(tenant, buscados):
+        i = m.posicion(fragmento)
+        if i is not None:
+            exactas[i] = True
+    suelo = PARECIDO_EXACTO if identificadores else min(PARECIDO_EXACTO, minimo + MARGEN_PALABRAS)
+    parecidos = np.where(exactas, np.maximum(parecidos, suelo), parecidos)
+    candidatos = np.nonzero(mascara & (exactas | (parecidos >= minimo)))[0]
     candidatos = candidatos[np.argsort(-parecidos[candidatos], kind="stable")]
     vistos: set[tuple] = set()
     lista: list[dict[str, Any]] = []
@@ -302,7 +387,7 @@ def _comparar(tenant: str, q: np.ndarray, tipos: list[str], desde: date | None, 
         lista.append(
             {
                 "fragmento": m.fragmentos[i], "documento": m.documentos[i], "tipo": m.tipos[i], "fecha": m.fechas[i],
-                "clase": m.clases[i], "pagina": m.paginas[i], "score": float(parecidos[i]),
+                "clase": m.clases[i], "pagina": m.paginas[i], "score": float(parecidos[i]), "exacta": bool(exactas[i]),
             }
         )
         if len(lista) >= MAX_RESULTADOS:
@@ -331,7 +416,7 @@ async def buscar(
     q, reusado = await _vector(texto)
 
     def sincrono() -> dict[str, Any]:
-        lista, minimo = _comparar(tenant, q, tipos, desde, hasta, orden)
+        lista, minimo = _comparar(tenant, q, tipos, desde, hasta, orden, texto)
         resultados = _enriquecer(tenant, lista[inicio : inicio + limite], texto)
         return {"lista": lista, "minimo": minimo, "resultados": resultados}
 

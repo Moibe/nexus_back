@@ -217,7 +217,9 @@ bien no aparece. Columnas:
 - extraccion (id de la extracción vigente), tipoDocumentalId (id del tipo documental), tipoDocumental (su nombre, el que ve la gente),
   revisionTipoDocumental, estado (de la extracción), confianzaPromedio y confianzaMinima (0 a 100), paginas, extraidoEn (datetime),
 - extracciones (cuántas veces se extrajo), campos (cuántos campos trae la extracción), camposConValor, camposFaltantes (campos sin valor),
-  camposCorregidos (campos corregidos a mano).
+  camposCorregidos (campos corregidos a mano), copias (cuántas veces se subió ESE MISMO archivo, con los mismos bytes: 1 = una sola vez).
+  Un archivo subido varias veces cuenta UNA sola vez en las dos vistas: no hace falta DISTINCT ni deduplicar, y `copias` solo sirve si preguntan
+  por duplicados.
 
 consulta.vDatoExtraido: UN renglón por CAMPO vigente de cada documento (ya corregido si se corrigió a mano). Columnas:
 - documento, archivo, tipoDocumentalId, tipoDocumental (los mismos que arriba),
@@ -226,7 +228,8 @@ consulta.vDatoExtraido: UN renglón por CAMPO vigente de cada documento (ya corr
 - valor (texto; NULL si el campo no tiene valor), valorNumero (el mismo valor como número, NULL si no es número),
   valorFecha (el mismo valor como fecha, NULL si no es fecha; las fechas vienen como AAAA-MM-DD),
 - confianza (0 a 100), pagina (en qué página del documento está), corregido (1 si se corrigió a mano, 0 si no),
-- motivoSinValor (por qué no hay valor: not_present = no apareció, illegible, below_threshold, extraction_error; NULL si hay valor), extraidoEn.
+- motivoSinValor (por qué no hay valor: not_present = no apareció, illegible, below_threshold, extraction_error; NULL si hay valor), extraidoEn,
+  copias (lo mismo que en vDocumentoExtraido).
 
 EXPEDIENTES, PROCESOS Y EJECUCIONES (un expediente junta documentos; un proceso del motor de reglas se ejecuta sobre un expediente y termina con una
 palabra de Resultado que escribe la organización, por ejemplo «Aprobado» o «Requiere revisión»; las ejecuciones son un historial que no cambia):
@@ -292,7 +295,10 @@ Cómo se pregunta:
   valorFinal, una regla en regla de vReglaDeEjecucion con LIKE '%…%'), aunque no diga qué es.
 - «Incumple / no pasó la regla X»: vReglaDeEjecucion con regla LIKE '%X%' y estado = 'no_pasa' en la última ejecución (esLaUltima = 1), salvo que
   pregunten por el historial.
-- Las comparaciones de texto no distinguen mayúsculas. Para «contiene» usa LIKE '%…%'."""
+- Las comparaciones de texto (=, LIKE, IN) sobre archivo, tipoDocumental, campo, nombreCampo y valor NO distinguen mayúsculas NI acentos: «María López» y
+  «Maria Lopez» son lo mismo. Escribe lo que dice la persona, tal cual, sin quitarle ni agregarle acentos. Para «contiene» usa LIKE '%…%'.
+- Una persona por su nombre, en una consulta que se pueda repetir: si dan el nombre completo o solo una parte («Carlos Medina»), usa SIEMPRE el mismo
+  criterio —LIKE con sus palabras en orden, '%Carlos%Medina%'— para que la misma pregunta dé la misma respuesta con cualquier redacción."""
 
 #: Preguntas de ejemplo con su consulta. Las del juego común usan los tipos y las llaves de una organización de ejemplo (INE con nombre, curp y vigencia;
 #: Acta constitutiva con razon_social y el grupo socios): el modelo las adapta a los del catálogo. Todas corren contra la base (verificar_busqueda.py).

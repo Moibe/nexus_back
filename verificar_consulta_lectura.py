@@ -61,8 +61,8 @@ def documento(tenant: str, nombre: str) -> int:
     k.execute(
         "INSERT INTO nexus.documents (publicId, tenant, sha256, relativePath, sizeBytes, mime, originalName, channel) "
         "OUTPUT INSERTED.documentId VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        f"documento-{secrets.token_hex(16)}", tenant, "a" * 64, f"{tenant}/aa/aa/{'a' * 64}", 1234, "application/pdf", nombre, "MANUAL",
-    )
+        f"documento-{secrets.token_hex(16)}", tenant, (sha := secrets.token_hex(32)), f"{tenant}/{sha[:2]}/{sha[2:4]}/{sha}", 1234, "application/pdf", nombre, "MANUAL",
+    )  # bytes propios: con los mismos, la 0024 deja UNO de los dos en las vistas de [consulta]
     return k.fetchone()[0]
 
 
@@ -149,7 +149,8 @@ VISTAS = ("vDocumentoExtraido", "vDatoExtraido")
 for org, nombre in ((ORG_A, "A"), (ORG_B, "B"), (ORG_C, "C (sin documentos)")):
     for vista in VISTAS:
         r = consulta.consultar(org, f"SELECT * FROM consulta.{vista}")
-        rev(sorted(tuple(f) for f in r.filas) == de_nexus(vista, org), f"{nombre}: consulta.{vista} = lo de {nombre} en [nexus] ({len(r.filas)})")
+        # La 0024 le agrega `copias` al final (1 = un solo archivo con esos bytes): el resto, igual que en [nexus].
+        rev(sorted(tuple(f)[:-1] for f in r.filas) == de_nexus(vista, org) and all(f[-1] == 1 for f in r.filas), f"{nombre}: consulta.{vista} = lo de {nombre} en [nexus] ({len(r.filas)})")
 rev(consulta.consultar(ORG_A, f"SELECT COUNT(*) FROM consulta.vDatoExtraido WHERE organizacionGuid = '{ORG_B}'").filas == [[0]], "A pidiendo a B con su WHERE: 0")
 rev(pyodbc.pooling is True, "este proceso usa el pool del driver (como la API)")
 bien = 0
@@ -175,8 +176,8 @@ casos = {
     "SELECT sobre nexus.entityFacts": ("SELECT TOP (1) * FROM nexus.entityFacts", {229}),
     "SELECT sobre nexus.vDatoExtraido": ("SELECT TOP (1) * FROM nexus.vDatoExtraido", {229}),
     "SQL dinámico hacia [nexus]": ("EXEC('SELECT TOP (1) * FROM nexus.tenants')", {229}),
-    "INSERT en la vista": ("INSERT INTO consulta.vDatoExtraido (campo) VALUES ('x')", {229}),
-    "UPDATE en la vista": ("UPDATE consulta.vDatoExtraido SET campo = campo", {229}),
+    "INSERT en la vista": ("INSERT INTO consulta.vDatoExtraido (campo) VALUES ('x')", {229, 4406}),  # 4406: la vista trae columnas derivadas (COLLATE, 0024)
+    "UPDATE en la vista": ("UPDATE consulta.vDatoExtraido SET campo = campo", {229, 4406}),
     # La vista junta varias tablas: SQL Server la rechaza por eso (4405) antes de mirar el permiso; en dev, con el usuario real, igual.
     "DELETE en la vista": ("DELETE FROM consulta.vDocumentoExtraido", {229, 4405}),
     "CREATE TABLE": ("CREATE TABLE consulta.t (x int)", {262}),
