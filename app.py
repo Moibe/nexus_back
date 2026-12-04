@@ -581,6 +581,12 @@ from routers.webhooks import router as webhooks_router  # noqa: E402
 
 app.include_router(webhooks_router, prefix="/webhooks", dependencies=[Depends(exigir_llave)])
 
+# Conectores (2026-12-04): APIs de terceros dadas de alta con su especificación OpenAPI. Solo el front, con su llave y el JWT de quien
+# administra la organización.
+from routers.conectores import router as conectores_router  # noqa: E402
+
+app.include_router(conectores_router, prefix="/conectores", tags=["Conectores"], dependencies=[Depends(exigir_llave)])
+
 # Acceso (Sprint 1): login, refresh, logout, cambio de contraseña. Lo llama SOLO
 # la capa server del front, con la llave de servicio; el navegador recibe las
 # cookies del front. Queda fuera del dominio público como todo lo que no es
