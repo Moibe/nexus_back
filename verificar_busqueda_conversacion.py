@@ -444,6 +444,31 @@ rev("con muchas, solo van las últimas cinco, de la más vieja a la más recient
 titulo("8 · los CHECK de la 0019 muerden")
 
 
+# ── [5] NEX-629 «BS-04»: no afirmar un contexto que no existe, ni repetir la frase ──────────────────────────────────────────
+print("\n[5] Lo que el modelo dice que tomó de antes (BS-04)")
+rev("la frase «de la pregunta anterior» que el modelo mete en lo tomado se quita (el código ya antepone «de tu pregunta anterior»)",
+    busqueda._tomado_de("el curso de la pregunta anterior") == "el curso" and busqueda._tomado_de("las INE de este año de tu pregunta anterior") == "las INE de este año"
+    and busqueda._tomado_de("de antes") is None and busqueda._tomado_de("nada") is None)
+rev("…y la explicación ya no sale con «de la pregunta anterior de tu pregunta anterior»",
+    busqueda.explicacion_con_lo_tomado("Conté los documentos.", busqueda._tomado_de("el curso de la pregunta anterior")) == "Tomé el curso de tu pregunta anterior. Conté los documentos.")
+historial_ine = [{"pregunta": "¿Cuántas INE llegaron este año?", "consulta": INE_ANO, "explicacion": "Conté las INE que llegaron este año."}]
+rev("lo tomado se respalda si alguna palabra suya está en la conversación; si no, se descarta",
+    busqueda.tomado_verificado("las INE de este año", historial_ine) == "las INE de este año" and busqueda.tomado_verificado("el curso de análisis de datos", historial_ine) is None
+    and busqueda.tomado_verificado("los pasaportes de este año", historial_ine) is None and busqueda.tomado_verificado("las INE", None) is None)
+rev("sin respaldo, se quita de la explicación la frase que lo afirma y se conserva lo demás",
+    busqueda.explicacion_con_lo_tomado("Tomé el curso de la pregunta anterior de tu pregunta anterior. Listé quién tomó el taller.", None, sin_respaldo=True) == "Listé quién tomó el taller."
+    and busqueda.explicacion_con_lo_tomado("Tomé el curso de tu pregunta anterior.", None, sin_respaldo=True) == "Respondí solo con lo que preguntaste ahora."
+    and busqueda.explicacion_con_lo_tomado("Conté por tipo.", None, sin_respaldo=True) == "Conté por tipo.")
+r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay por tipo documental?", None, sql(INE_ANO, "Conté las INE.", None))
+cid = r.json().get("conversacion") if r.status_code == 200 else None
+r = preguntar(a_admin, ORG_A, "¿Quién tomó el taller de análisis de datos para auditoría?", cid,
+              sql(CORREGIDOS_TODOS, "Tomé el curso de la pregunta anterior de tu pregunta anterior. Conté los corregidos.", "el curso de análisis de datos de la pregunta anterior"))
+falso = r.json() if r.status_code == 200 else {}
+rev("de punta a punta: el modelo dice que tomó «el curso» de una pregunta que era de INE → no se afirma: usaAnteriores false y sin la frase falsa",
+    r.status_code == 200 and falso.get("usaAnteriores") is False and "anterior" not in falso.get("explicacion", "").lower() and falso.get("explicacion") == "Conté los corregidos.",
+    str({x: falso.get(x) for x in ("usaAnteriores", "explicacion")}))
+rev("…y en la bitácora «tomó de antes» queda en 0", renglon(falso.get("preguntaId") or "").get("usesContext") is False)
+
 def choca(set_sql: str, *params) -> bool:
     try:
         k.execute(f"UPDATE nexus.searchQuestions SET {set_sql} WHERE publicId = ?", *params, uno.get("preguntaId"))

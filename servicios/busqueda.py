@@ -972,10 +972,39 @@ def _uso_de(respuesta: object) -> dict:
 _NADA = frozenset({"", "null", "none", "ninguno", "ninguna", "nada", "no"})
 
 
+#: «de la pregunta anterior», «de tu pregunta anterior», «de antes»…: la frase que antepone el código ya lo dice, y repetirlo daba «Tomé el curso de la pregunta
+#: anterior de tu pregunta anterior» (NEX-629, «BS-04»).
+_DE_LA_ANTERIOR = re.compile(r"(?:^|\s+)(?:de|en|desde)\s+(?:la|tu|esa|su)?\s*(?:pregunta\s+)?(?:anterior|previa)\b|(?:^|\s+)de\s+antes\b", re.IGNORECASE)
+
+
 def _tomado_de(valor: object) -> str | None:
     """Lo que el modelo dice que tomó de las preguntas anteriores, limpio; `None` si no tomó nada."""
     texto = _limpio(valor, 120) if isinstance(valor, str) else ""
-    return None if texto.strip(" .").lower() in _NADA else texto.rstrip(" .")
+    if texto.strip(" .").lower() in _NADA:
+        return None
+    texto = _DE_LA_ANTERIOR.sub("", texto).strip(" ,.;")
+    return texto or None
+
+
+_SIN_CONTENIDO = frozenset("las los una uno unas unos del con por para que este esta estos estas esas esos ese esa sus tus como mas ano mes dia anos meses dias".split())
+
+
+def _palabras_de(texto: object) -> set[str]:
+    """Las palabras de contenido de un texto (3 letras o más, sin artículos ni preposiciones, sin acentos ni mayúsculas), para comparar lo que el modelo dice
+    contra la conversación."""
+    return {p for p in bitacora.clave_de(str(texto or "")).split() if len(p) >= 3 and p not in _SIN_CONTENIDO}
+
+
+def tomado_verificado(tomado: str | None, historial: list[dict] | None) -> str | None:
+    """Lo que el modelo dice que tomó de antes, SOLO si alguna palabra suya está de verdad en las preguntas anteriores (la pregunta, cómo se entendió o su
+    consulta). Si no hay ninguna, es una afirmación sin respaldo («Tomé el curso… de tu pregunta anterior» cuando la anterior era otra cosa) y se descarta
+    (NEX-629, «BS-04»): la respuesta queda como la de una pregunta sola, sin decir que usó un contexto que no usó."""
+    if not tomado or not historial:
+        return None
+    antes: set[str] = set()
+    for h in historial:
+        antes |= _palabras_de(h.get("pregunta")) | _palabras_de(h.get("explicacion")) | _palabras_de(h.get("consulta"))
+    return tomado if _palabras_de(tomado) & antes else None
 
 
 def limpiar_sugerencias(valor: object, pregunta: str) -> list[str]:
@@ -999,8 +1028,17 @@ def limpiar_sugerencias(valor: object, pregunta: str) -> list[str]:
     return salida
 
 
-def explicacion_con_lo_tomado(explicacion: str, tomado: str | None) -> str:
-    """La explicación dice qué se tomó de la pregunta anterior (NEX-611). El modelo la empieza así; si no lo hizo, se le antepone la frase."""
+_AFIRMACION = re.compile(r"^\s*Tom[eé]\b[^.]*?anterior[^.]*\.\s*", re.IGNORECASE)
+
+
+def explicacion_con_lo_tomado(explicacion: str, tomado: str | None, sin_respaldo: bool = False) -> str:
+    """La explicación dice qué se tomó de la pregunta anterior (NEX-611). El modelo la empieza así; si no lo hizo, se le antepone la frase.
+
+    `sin_respaldo`: el modelo dijo que tomó algo de antes y no es cierto (`tomado_verificado`, NEX-629): se quita de la explicación la frase en que lo
+    afirma («Tomé … de tu pregunta anterior.»), y el resto de lo que explica se conserva."""
+    if sin_respaldo and not tomado:
+        limpia = _AFIRMACION.sub("", explicacion).strip()
+        return (limpia[:1].upper() + limpia[1:]) if limpia else "Respondí solo con lo que preguntaste ahora."
     if not tomado or "anterior" in bitacora.clave_de(explicacion):
         return explicacion
     return f"Tomé {tomado} de tu pregunta anterior. {explicacion}".strip()[:300]
@@ -1241,8 +1279,9 @@ async def _responder(
             correccion, consulta_anterior = motivo, escrito["consulta"]
             continue
         # Sin preguntas anteriores no hay de dónde tomar nada, diga lo que diga el modelo.
-        tomado = escrito["tomadoDeAntes"] if historial else None
-        explicacion = explicacion_con_lo_tomado(escrito["explicacion"], tomado)
+        tomado = tomado_verificado(escrito["tomadoDeAntes"], historial)
+        # Si el modelo dijo que tomó algo de antes y no hay respaldo en la conversación, la frase en que lo afirma se quita (NEX-629).
+        explicacion = explicacion_con_lo_tomado(escrito["explicacion"], tomado, sin_respaldo=bool(historial) and bool(escrito["tomadoDeAntes"]))
         registro.update(origen="modelo", consulta=sql, explicacion=explicacion, renglones=len(r.filas), hayMas=r.hay_mas, msBase=r.milisegundos,
                         usaAnteriores=bool(tomado) if historial else None, sugerencias=escrito["sugerencias"])
         respuesta = _respuesta_de(r, sql, explicacion, intento, "modelo", None, escrito["sugerencias"], bool(tomado))
