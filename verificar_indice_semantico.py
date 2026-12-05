@@ -614,6 +614,18 @@ rev("resaltar ignora acentos y mayúsculas", fragmentos.resaltar("Ana LÓPEZ sus
 rev("resaltar no marca palabras vacías", fragmentos.resaltar("la casa de la sociedad", "la de") == [])
 p = fragmentos.pasaje("palabra " * 200 + "notario " + "palabra " * 200, fragmentos.resaltar("palabra " * 200 + "notario " + "palabra " * 200, "notario"), 100)
 rev("el pasaje se centra en la coincidencia y sus tramos siguen apuntando a ella", p["texto"][p["resaltado"][0][0]:p["resaltado"][0][1]] == "notario" and not p["alInicio"] and not p["alFinal"], str(p)[:200])
+# NEX-631 «BS-06» (2026-12-05): una póliza (renglones unidos con saltos de línea, cifras sin espacios) daba un pasaje que empezaba en «...144.24».
+poliza = "\n".join(f"Cobertura {i}: suma asegurada $1,{i:03d},144.24 deducible 5% prima neta $3,{i:03d}.50" for i in range(40)) + "\nVigencia: del 01/01/2026 al 01/01/2027"
+pv = fragmentos.pasaje(poliza, fragmentos.resaltar(poliza, "vigencia"), 420)
+rev("pasaje de una póliza: empieza al principio de un renglón y termina al final de uno (nunca a media cifra)",
+    not pv["alInicio"] and (poliza[poliza.find(pv["texto"]) - 1] == "\n") and pv["texto"].startswith("Cobertura") and pv["texto"].endswith("2027"), repr(pv["texto"][:60]))
+rev("…y conserva el resaltado de lo buscado", any(pv["texto"][a:b].lower() == "vigencia" for a, b in pv["resaltado"]), str(pv["resaltado"]))
+lista = "Día de sesión: sábado\nNombre del empleado: Carlos Alberto Medina Ortega\n" * 15 + "Número de oficio: QU-2026-118"
+pl = fragmentos.pasaje(lista, fragmentos.resaltar(lista, "oficio"), 200)
+rev("pasaje de una lista de datos: sin renglones cortados al principio ni al final", pl["texto"].split("\n")[0].split(":")[0] in ("Día de sesión", "Nombre del empleado")
+    and pl["texto"].endswith("QU-2026-118"), repr(pl["texto"]))
+pe = fragmentos.pasaje("palabra " * 200 + "notario " + "palabra " * 200, fragmentos.resaltar("palabra " * 200 + "notario " + "palabra " * 200, "notario"), 100)
+rev("un texto con espacios sigue cortándose en espacios (sin blancos en las orillas)", not pe["texto"].startswith(" ") and not pe["texto"].endswith(" ") and pe["texto"].split()[0] == "palabra")
 rev("vectores ida y vuelta por bytes", [round(x, 5) for x in indice_semantico.de_bytes(indice_semantico.a_bytes([0.5, -1.25, 3.0]))] == [0.5, -1.25, 3.0])
 
 print()

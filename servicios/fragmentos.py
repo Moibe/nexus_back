@@ -30,6 +30,8 @@ TAMANO = 512
 SOLAPE = 64
 
 _PIEZA = re.compile(r"\S+\s*")
+#: Hasta cuántos caracteres se corre el principio de un pasaje para empezar en un renglón o en un espacio (y no a media palabra o a media cifra).
+VENTANA_DE_CORTE = 80
 _PALABRA = re.compile(r"\w+", re.UNICODE)
 
 #: Palabras que no se resaltan aunque estén en la consulta: no dicen nada del pasaje.
@@ -186,12 +188,28 @@ def pasaje(texto: str, tramos: list[list[int]], largo: int = 420) -> dict[str, A
         inicio = 0
     fin = min(len(texto), inicio + largo)
     inicio = max(0, fin - largo)
-    # Cortar en espacios para no partir palabras.
+    # Cortar en un límite legible (NEX-631 «BS-06», 2026-12-05: un pasaje empezaba en «...144.24», a media cifra). Antes solo se buscaba un ESPACIO a
+    # menos de 40 caracteres, y el texto de una página son renglones unidos con saltos de línea: en una tabla o en una lista de datos no había espacio
+    # cerca y se cortaba a media palabra. Ahora se prefiere el principio de un renglón y, si no hay, cualquier espacio en blanco; al final, igual.
     if inicio > 0:
-        espacio = texto.find(" ", inicio)
-        inicio = espacio + 1 if 0 <= espacio < inicio + 40 else inicio
+        ventana = texto[inicio : inicio + VENTANA_DE_CORTE]
+        renglon = ventana.find("\n")
+        blanco = re.search(r"\s", ventana)
+        if renglon >= 0:
+            inicio += renglon + 1
+        elif blanco:
+            inicio += blanco.end()
     if fin < len(texto):
-        espacio = texto.rfind(" ", inicio, fin)
-        fin = espacio if espacio > inicio + largo // 2 else fin
+        desde = inicio + largo // 2
+        renglon = texto.rfind("\n", desde, fin + 1)
+        blancos = [m.start() for m in re.finditer(r"\s", texto[desde : fin + 1])]
+        if renglon >= desde:
+            fin = renglon
+        elif blancos:
+            fin = desde + blancos[-1]
+    while inicio < fin and texto[inicio].isspace():
+        inicio += 1
+    while fin > inicio and texto[fin - 1].isspace():
+        fin -= 1
     dentro = [[a - inicio, b - inicio] for a, b in tramos if a >= inicio and b <= fin]
     return {"texto": texto[inicio:fin], "resaltado": dentro, "alInicio": inicio == 0, "alFinal": fin == len(texto)}
