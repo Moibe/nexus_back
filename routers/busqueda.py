@@ -17,7 +17,7 @@ organización sobre la cual preguntar: 400 al preguntar.
   las anteriores de esa conversación. Sin él (o si no es de esta persona en esta organización), empieza una conversación nueva. `expediente` (NEX-612)
   es el expediente desde el que se pregunta: la conexión lo fija y todas las vistas solo traen lo suyo; 404 `expediente_no_existe` si no es de la
   organización. La respuesta trae también `expediente` y `aviso` (por qué no hubo renglones: el expediente no tiene ejecuciones o no tiene documentos).
-- 200 `{columnas, filas, hayMas, tope, milisegundos, consulta, explicacion, intentos, preguntaId, origen, reusoDe, conversacion, turno, usaAnteriores,
+- 200 `{columnas, filas, hayMas, tope, milisegundos (lo que tardó la base), tiempos (preparar, ejemplos, modelo, base, total, en ms), consulta, explicacion, intentos, preguntaId, origen, reusoDe, conversacion, turno, usaAnteriores,
   sugerencias}`. `filas` es una lista de listas en el orden de `columnas`; si había más renglones que `tope`, `hayMas` lo dice. `origen` es `modelo`,
   `ejemplo` (la consulta de un ejemplo aprobado de la organización, la misma pregunta) o `anterior` (la de una pregunta igual que ya había salido bien);
   con `reusoDe` dice de cuál. `preguntaId` es para valorarla (null si la bitácora no se pudo escribir). `conversacion` y `turno` dicen en qué conversación
@@ -158,6 +158,7 @@ async def preguntar(entrada: Pregunta, authorization: str | None = Header(defaul
         "hayMas": r.hay_mas,
         "tope": r.tope,
         "milisegundos": r.milisegundos,
+        "tiempos": r.tiempos,
         "consulta": r.consulta,
         "explicacion": r.explicacion,
         "intentos": r.intentos,

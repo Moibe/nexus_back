@@ -469,6 +469,33 @@ rev("de punta a punta: el modelo dice que tomó «el curso» de una pregunta que
     str({x: falso.get(x) for x in ("usaAnteriores", "explicacion")}))
 rev("…y en la bitácora «tomó de antes» queda en 0", renglon(falso.get("preguntaId") or "").get("usesContext") is False)
 
+# ── [6] NEX-634 «BS-09»: la respuesta dice en qué se fue el tiempo, y la primera pregunta no paga los vectores del juego común ──────
+print("\n[6] Tiempos y calentamiento (BS-09)")
+import asyncio  # noqa: E402
+from servicios import embeddings  # noqa: E402
+
+busqueda._VECTORES_COMUNES.clear()
+n_antes = len(vectorizados)
+sacados = asyncio.run(busqueda.precalentar())
+comunes_texto = [e.pregunta for e in busqueda.comunes()]
+lotes = -(-len(comunes_texto) // embeddings.LOTE)
+pedidos = [x for lote in vectorizados[n_antes:] for x in lote]
+rev("precalentar saca los vectores de TODO el juego común (en lotes de Google, ni uno más)", sacados == len(comunes_texto) and len(vectorizados) == n_antes + lotes and pedidos == comunes_texto,
+    f"{sacados} de {len(comunes_texto)}, llamadas nuevas {len(vectorizados) - n_antes}")
+rev("…y una segunda vez no vuelve a pedir nada", asyncio.run(busqueda.precalentar()) == 0 and len(vectorizados) == n_antes + lotes)
+r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay de cada tipo este mes?", None,
+              sql("SELECT tipoDocumental AS [Tipo documental], COUNT(*) AS [Documentos] FROM consulta.vDocumentoExtraido GROUP BY tipoDocumental", "Conté por tipo.", None))
+caliente = r.json() if r.status_code == 200 else {}
+rev("la primera pregunta después de calentar pide el vector de la pregunta y NINGUNO del juego común",
+    r.status_code == 200 and len(vectorizados) == n_antes + lotes + 1 and vectorizados[-1][0] == "¿Cuántos documentos hay de cada tipo este mes?" and not (set(vectorizados[-1]) & set(comunes_texto)),
+    str([t[:40] for t in vectorizados[-1]][:3]))
+t = caliente.get("tiempos") or {}
+rev("la respuesta trae `tiempos` (ms): preparar, ejemplos, modelo, base y total, enteros", set(t) == {"preparar", "ejemplos", "modelo", "base", "total"} and all(isinstance(v, int) and v >= 0 for v in t.values()), str(t))
+rev("…y las etapas suman menos que el total (el total llega hasta guardar en la bitácora)", t and t["preparar"] + t["ejemplos"] + t["modelo"] + t["base"] <= t["total"], str(t))
+r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay de cada tipo este mes?", None, sql("SELECT 1", "no debe llamarse", None))
+mismo = r.json() if r.status_code == 200 else {}
+rev("una pregunta que se reusa (sin modelo ni ejemplos) trae `tiempos` con preparar y base, y sin modelo", mismo.get("origen") == "anterior" and set(mismo.get("tiempos", {})) == {"preparar", "base", "total"}, str(mismo.get("tiempos")))
+
 def choca(set_sql: str, *params) -> bool:
     try:
         k.execute(f"UPDATE nexus.searchQuestions SET {set_sql} WHERE publicId = ?", *params, uno.get("preguntaId"))

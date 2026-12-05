@@ -766,6 +766,30 @@ def detener_indice_semantico() -> None:
 
 
 @app.on_event("startup")
+def calentar_la_busqueda() -> None:
+    """En un hilo aparte (no retrasa el arranque): saca los vectores del juego común de ejemplos de la búsqueda y la credencial de Google, para que la primera
+    pregunta después de cada reinicio no pague ~2 s de más (`busqueda.precalentar`, NEX-634). Si Google no responde o no está configurado, se queda para la
+    primera pregunta, como antes."""
+    if not SQLSERVER_HOST:
+        return
+    import threading
+
+    def calentar() -> None:
+        import asyncio
+
+        try:
+            from servicios import busqueda
+
+            n = asyncio.run(busqueda.precalentar())
+            if n:
+                logger.info("Búsqueda: %s vectores del juego común listos al arrancar.", n)
+        except Exception as exc:  # noqa: BLE001 — calentar es una ayuda: nunca tumba nada
+            logger.info("Búsqueda: no se pudo calentar al arrancar (%s); se hará con la primera pregunta.", type(exc).__name__)
+
+    threading.Thread(target=calentar, name="calentar-busqueda", daemon=True).start()
+
+
+@app.on_event("startup")
 def normalizar_fechas_ya_extraidas() -> None:
     """Una pasada, en un hilo aparte para no retrasar el arranque: los campos de FECHA ya extraídos que no quedaron guardados como fecha (la vigencia de
     una INE, «2025» o «2024-2034») se vuelven a derivar con la regla de hoy (`datos_extraidos.normalizar_fechas_guardadas`, 2026-11-30). Es idempotente:

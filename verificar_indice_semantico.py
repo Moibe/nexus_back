@@ -451,10 +451,11 @@ fechas = [x["procesadoEn"] for x in r3.json()["resultados"]]
 rev("orden por fecha de procesamiento: lo más reciente primero, sin pedir el vector", r3.status_code == 200 and fechas == sorted(fechas, reverse=True) and LLAMADAS == [], str(fechas))
 r4 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", tipos=[T_INE], limite=20)
 rev("filtro por tipo documental: solo INE", r4.status_code == 200 and r4.json()["total"] >= 1 and {x["tipoDocumentalId"] for x in r4.json()["resultados"]} == {T_INE}, r4.text[:300])
-manana = (date.today() + timedelta(days=1)).isoformat()
+# Las fechas del servidor son UTC: con la fecha LOCAL la prueba fallaba después de las 18:00 en México (ya es «mañana» en UTC).
+manana = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
 r5 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", desde=manana)
 rev("filtro de fechas sin coincidencias: lista vacía con el mensaje", r5.status_code == 200 and r5.json()["total"] == 0 and r5.json()["mensaje"] == busqueda_documentos.SIN_RESULTADOS, r5.text[:200])
-r6 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", desde=date.today().isoformat(), hasta=date.today().isoformat(), limite=20)
+r6 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", desde=datetime.now(timezone.utc).date().isoformat(), hasta=datetime.now(timezone.utc).date().isoformat(), limite=20)
 rev("hasta incluye el día", r6.status_code == 200 and r6.json()["total"] >= 1)
 k.execute("UPDATE nexus.semanticSearchSettings SET minScore = 0.70 WHERE tenant = ?", ORG_A)
 sa.commit()

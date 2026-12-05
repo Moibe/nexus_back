@@ -188,6 +188,10 @@ class Respuesta:
     #: documentos lo dice así, en vez de solo «no hay información»).
     expediente: str | None = None
     aviso: str | None = None
+    #: NEX-634 «BS-09»: en qué se fueron los milisegundos de ESTA respuesta, para que quien mide (QA, con las herramientas del navegador) vea dónde: `preparar`
+    #: (el tope, el catálogo y buscar si ya se contestó), `ejemplos` (elegirlos por significado: un vector de la pregunta), `modelo` (la suma de sus
+    #: llamadas: dos si hubo que corregir), `base` (correr la consulta) y `total` (todo, hasta guardar en la bitácora).
+    tiempos: dict[str, int] = field(default_factory=dict)
 
 
 class ExpedienteNoEncontrado(LookupError):
@@ -1166,6 +1170,20 @@ async def elegir_ejemplos(tenant: str, pregunta: str, registro: dict | None = No
     return list(reversed(puntuados))
 
 
+async def precalentar() -> int:
+    """Saca YA los vectores del juego común de ejemplos (y la credencial de Google), para que la primera pregunta después de arrancar no los pague
+    (NEX-634 «BS-09»: medido con el modelo real, esa primera pregunta tardaba unos 2 s de más; cada despliegue reinicia la app, así que a QA le tocaba
+    siempre). Devuelve cuántos vectores sacó. Si Google no responde se deja para la primera pregunta, como antes (`SinEmbeddings`)."""
+    etiqueta = embeddings.etiqueta()
+    faltan = [e for e in comunes() if (etiqueta, e.pregunta) not in _VECTORES_COMUNES]
+    if not faltan:
+        return 0
+    vectores, _ = await embeddings.vectores([e.pregunta for e in faltan])
+    for e, v in zip(faltan, vectores):
+        _VECTORES_COMUNES[(etiqueta, e.pregunta)] = v
+    return len(faltan)
+
+
 async def vectorizar_ejemplo(tenant: str, ejemplo_id: str, pregunta: str) -> bool:
     """Saca y guarda el vector de un ejemplo recién aprobado. Si no se puede, se sacará cuando haga falta: no es un error."""
     try:
@@ -1219,9 +1237,15 @@ def aviso_sin_renglones(sql: str, expediente: dict | None) -> str | None:
     return None
 
 
+def _ms(desde: float) -> int:
+    return int((time.monotonic() - desde) * 1000)
+
+
 async def _responder(
     tenant: str, pregunta: str, clave: str, registro: dict, historial: list[dict] | None = None, expediente: dict | None = None
 ) -> Respuesta:
+    tiempos: dict[str, int] = registro.setdefault("tiempos", {})
+    t_preparar = time.monotonic()
     tope = await asyncio.to_thread(bitacora.tope_alcanzado, tenant, registro["usuario"])
     if tope is not None:
         raise tope
@@ -1237,10 +1261,13 @@ async def _responder(
     # anteriores en la conversación: con ellas, la misma frase puede querer decir otra cosa («¿cuántas tienen campos corregidos?» de las INE de antes).
     # NEX-612: solo del mismo ámbito (desde un expediente, lo que se preguntó desde un expediente; desde el Módulo de uso, lo del Módulo de uso).
     fuente = None if historial else await asyncio.to_thread(bitacora.reusable, tenant, clave, registro["huella"], fijado is not None)
+    tiempos["preparar"] = _ms(t_preparar)
     if fuente is not None:
         try:
             sql = revisar(fuente["consulta"])
+            t_base = time.monotonic()
             r = await asyncio.to_thread(lambda: consulta.consultar(tenant, sql, expediente=fijado))
+            tiempos["base"] = _ms(t_base)
         except (ConsultaInvalida, consulta.ConsultaRechazada) as exc:
             logger.info("Búsqueda: la consulta de %s ya no corre (%s); se le pregunta al modelo.", fuente["id"], str(getattr(exc, "mensaje", exc))[:200])
         else:
@@ -1253,25 +1280,32 @@ async def _responder(
 
     # Los ejemplos se eligen por el significado de la pregunta; si sigue una conversación, junto con la anterior («¿y de esas?» sola no dice nada).
     para_elegir = f"{historial[-1]['pregunta']} {pregunta}" if historial else pregunta
+    t_ejemplos = time.monotonic()
     ejemplos = await elegir_ejemplos(tenant, para_elegir, registro)
+    tiempos["ejemplos"] = _ms(t_ejemplos)
     registro["ejemplos"] = [e.id for e in ejemplos]
     registro["modelo"] = GEMINI_MODELO
     correccion = consulta_anterior = None
     ultimo: Exception | None = None
     for intento in range(1, INTENTOS + 1):
         registro["intentos"] = intento
+        t_modelo = time.monotonic()
         try:
             escrito = await escribir(pregunta, texto_catalogo, ejemplos, correccion, consulta_anterior, historial or [], fijado is not None)
         except ModeloNoDisponible as exc:
+            tiempos["modelo"] = tiempos.get("modelo", 0) + _ms(t_modelo)
             _sumar_uso(registro, exc.uso)
             raise
+        tiempos["modelo"] = tiempos.get("modelo", 0) + _ms(t_modelo)
         _sumar_uso(registro, escrito["uso"])
         if escrito["consulta"] is None:
             raise NoSePuede(escrito["noSePuede"] or MENSAJE_NO_SE_PUEDE)
         registro["consulta"] = escrito["consulta"]
         try:
             sql = revisar(escrito["consulta"])
+            t_base = time.monotonic()
             r = await asyncio.to_thread(lambda: consulta.consultar(tenant, sql, expediente=fijado))
+            tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
         except (ConsultaInvalida, consulta.ConsultaRechazada) as exc:
             ultimo = exc
             motivo = str(exc) if isinstance(exc, ConsultaInvalida) else f"la base la rechazó: {exc.mensaje}"
@@ -1363,6 +1397,8 @@ async def preguntar(tenant: str, usuario: str, pregunta: object, conversacion: o
     registro["resultado"] = "ok"
     registro["ms"] = int((time.monotonic() - inicio) * 1000)
     respuesta.pregunta_id = await asyncio.to_thread(bitacora.guardar, registro)
+    respuesta.tiempos = {**registro.get("tiempos", {}), "total": _ms(inicio)}
+    logger.info("Búsqueda: tiempos de la respuesta (ms) %s, %s intento(s), origen %s.", respuesta.tiempos, respuesta.intentos, respuesta.origen)
     respuesta.conversacion, respuesta.turno = registro["conversacion"], registro["turno"]
     respuesta.expediente = registro["expediente"]
     return respuesta
