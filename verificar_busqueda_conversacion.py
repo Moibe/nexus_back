@@ -496,6 +496,32 @@ r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay de cada tipo este mes?"
 mismo = r.json() if r.status_code == 200 else {}
 rev("una pregunta que se reusa (sin modelo ni ejemplos) trae `tiempos` con preparar y base, y sin modelo", mismo.get("origen") == "anterior" and set(mismo.get("tiempos", {})) == {"preparar", "base", "total"}, str(mismo.get("tiempos")))
 
+# ── [7] NEX-633 «BS-08»: lo que lee la persona, sin llaves de campos ni razonamiento interno ──────────────────────────────────────────
+print("\n[7] Textos en lenguaje de la persona (BS-08)")
+CAT = [{"campos": [{"llave": "nombre_del_empleado", "nombre": "Nombre del empleado"}, {"llave": "curp", "nombre": "CURP"},
+                   {"llave": "socios", "nombre": "Socios", "subcampos": [{"llave": "nombre_socio", "nombre": "Nombre del socio"}]}]}]
+rev("se quita la frase que cuenta la corrección y nombra el catálogo, y se queda lo que sí explica",
+    busqueda.legible("Corregí la consulta anterior utilizando los nombres de campo correctos del catálogo ('nombre_del_empleado'). Busqué convocatorias del sábado.", CAT)
+    == "Busqué convocatorias del sábado.")
+rev("una llave de campo (también de un subcampo) se cambia por su nombre en pantalla",
+    busqueda.legible("Sumé las sesiones donde nombre_del_empleado coincide con Carlos y nombre_socio con Ana.", CAT)
+    == "Sumé las sesiones donde «Nombre del empleado» coincide con Carlos y «Nombre del socio» con Ana.")
+rev("una columna en camello se separa en palabras", busqueda.legible("Busqué por tipoDocumental y camposCorregidos mayor a 0.", CAT) == "Busqué por tipo documental y campos corregidos mayor a 0.")
+rev("lo que nombra vistas o SQL se quita; si no queda nada, vacío", busqueda.legible("No existe el campo en la vista vDatoExtraido.", CAT) == "" and busqueda.legible("Escribí un SELECT en SQL.", CAT) == "")
+rev("lo que ya está en lenguaje de la persona no cambia (ni «vigencia», ni «campos corregidos», ni «curp»)",
+    all(busqueda.legible(t, CAT) == t for t in ("Conté las INE cuya vigencia termina en 2026.", "Tomé las INE de este año de tu pregunta anterior y conté las que tienen campos corregidos.",
+                                                 "Listé los documentos con la curp vacía.")))
+llave_razon = next(c["llave"] for t in busqueda.catalogo_de(ORG_A) for c in t["campos"] if c["nombre"] == "Razón social")
+r = preguntar(a_admin, ORG_A, "¿Qué razones sociales tienen las actas de este mes?", None,
+              sql(CORREGIDOS_TODOS, f"Corregí la consulta anterior con el nombre correcto del catálogo. Listé la {llave_razon} de las actas de este mes.", None))
+limpia = r.json() if r.status_code == 200 else {}
+rev("de punta a punta: la explicación llega sin la corrección y con el nombre del campo como lo ve la persona",
+    r.status_code == 200 and limpia.get("explicacion") == "Listé la «Razón social» de las actas de este mes.", str(limpia.get("explicacion")))
+r = preguntar(a_admin, ORG_A, "receta de mole poblano con chocolate", None,
+              {"consulta": None, "explicacion": "", "noSePuede": "No hay una vista con recetas; la columna valor no las trae. No se puede responder con los datos extraídos de tus documentos.", "tomadoDeAntes": None, "sugerencias": []})
+rev("…y por qué no se puede, también sin vistas ni columnas", r.status_code == 422 and r.json().get("detail", {}).get("mensaje") == "No se puede responder con los datos extraídos de tus documentos.",
+    r.text[:300])
+
 def choca(set_sql: str, *params) -> bool:
     try:
         k.execute(f"UPDATE nexus.searchQuestions SET {set_sql} WHERE publicId = ?", *params, uno.get("preguntaId"))
