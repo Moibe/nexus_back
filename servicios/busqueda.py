@@ -105,6 +105,15 @@ MAX_DESCRIPCION = 160
 MAX_TOKENS_SALIDA = 4000
 #: Cuántas veces se le pide al modelo: la primera y, si lo que escribió no pasa o la base lo rechaza, una corrección.
 INTENTOS = 2
+#: NEX-634 «BS-09»: en la segunda vuelta solo se pide la consulta. La explicación, lo tomado de antes y las sugerencias son de la PREGUNTA, no de cómo se
+#: escribió la consulta, así que se quedan las del primer intento. Menos texto que escribir, y la ganancia es chica. Medido con el modelo real el
+#: 2026-12-07: repitiendo solo la segunda vuelta de las 11 preguntas de staging que se corrigieron, bajó de 1.7 s a 1.3 s de mediana. Por el camino
+#: completo (las 43 de staging, dos veces cada una), los tokens de salida de la segunda vuelta bajaron de 219 a 173 y la respuesta corregida de 3.4 s
+#: a 3.1 s de mediana. Las 86 corridas salieron bien con el código anterior y con este, y ninguna corregida perdió su explicación ni sus sugerencias.
+SOLO_LA_CONSULTA = (
+    'En esta vuelta contesta SOLO este objeto JSON: {"consulta": "<la consulta corregida, o null>", "noSePuede": "<si no se puede, por qué; si se '
+    'puede, null>"}. La explicación, lo tomado de antes y las sugerencias ya los tengo: no los escribas.'
+)
 #: NEX-611: cuántas preguntas anteriores de la conversación se le cuentan al modelo (las más recientes), y hasta qué largo va cada consulta.
 TURNOS_EN_CONTEXTO = 5
 MAX_CONSULTA_EN_CONTEXTO = 3000
@@ -769,6 +778,7 @@ def armar_prompt(
             f"Tu consulta anterior fue:\n{consulta_anterior}\nY falló así: {correccion}\nEscribe una consulta corregida que cumpla las reglas; "
             "si no se puede, pon consulta en null y dilo en noSePuede."
         )
+        partes.append(SOLO_LA_CONSULTA)
     partes.append(f"Pregunta: «{_limpio(pregunta, MAX_PREGUNTA)}»")
     return "\n\n".join(partes)
 
@@ -909,9 +919,14 @@ def revisar(sql: object) -> str:
         raise ConsultaInvalida("no se permiten procedimientos ni funciones del sistema")
     if "::" in mascara:
         raise ConsultaInvalida("no se permite ::")
-    # Los nombres con punto: `alias.columna` sí; `nexus.x`, `sys.x`, `base.esquema.x` no.
-    for m in re.finditer(r"((?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*))+)", limpia):
-        partes = [p.strip().strip("[]").lower() for p in m.group(1).split(".")]
+    # Los nombres con punto: `alias.columna` sí; `nexus.x`, `sys.x`, `base.esquema.x` no. Se buscan en la consulta enmascarada (lo que va entre comillas
+    # es texto, no un nombre: `archivo LIKE '%reporte.final.pdf%'` no es otra base) y el nombre se lee de la original, que tiene el mismo largo.
+    # NEX-634 «BS-09»: `consulta.vDocumentoExtraido.documento` (esquema, vista y columna) es una de nuestras vistas, no otra base: frenarla obligaba a
+    # pedirle otra consulta al modelo.
+    for m in re.finditer(r"((?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*(?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*))+)", mascara):
+        partes = [p.strip().strip("[]").lower() for p in limpia[m.start(1) : m.end(1)].split(".")]
+        if len(partes) == 3 and f"{partes[0]}.{partes[1]}" in _VISTAS:
+            continue
         if len(partes) >= 3:
             raise ConsultaInvalida("no se permiten nombres de tres partes (otra base u otro servidor)")
         if partes[0] in _ESQUEMAS_AJENOS:
@@ -1332,6 +1347,7 @@ async def _responder(
     registro["modelo"] = GEMINI_MODELO
     correccion = consulta_anterior = None
     ultimo: Exception | None = None
+    primero: dict | None = None
     for intento in range(1, INTENTOS + 1):
         registro["intentos"] = intento
         t_modelo = time.monotonic()
@@ -1343,6 +1359,13 @@ async def _responder(
             raise
         tiempos["modelo"] = tiempos.get("modelo", 0) + _ms(t_modelo)
         _sumar_uso(registro, escrito["uso"])
+        if primero is None:
+            primero = dict(escrito)
+        else:
+            # La segunda vuelta solo trae la consulta (SOLO_LA_CONSULTA): lo que es de la pregunta se queda del primer intento.
+            for llave in ("explicacion", "tomadoDeAntes", "sugerencias"):
+                if not escrito[llave]:
+                    escrito[llave] = primero[llave]
         # NEX-633 «BS-08»: lo que lee la persona, sin llaves de campos ni razonamiento interno.
         escrito["explicacion"] = legible(escrito["explicacion"], catalogo) or "Busqué en los datos extraídos de tus documentos."
         escrito["noSePuede"] = legible(escrito["noSePuede"], catalogo) or None

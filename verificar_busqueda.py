@@ -257,6 +257,11 @@ for sql in (
     "SELECT v.documento FROM consulta.vDatoExtraido v JOIN consulta.vDatoExtraido d ON d.documento = v.documento WHERE v.campo = 'vigencia' AND d.campo = 'domicilio' AND d.valor LIKE '%x%'",
     "SELECT documento, MAX(CASE WHEN campo = 'vigencia' THEN valor END) AS [Vigencia] FROM consulta.vDatoExtraido WHERE campo = 'Vigencia' AND valorFecha < GETDATE() GROUP BY documento",
     "SELECT documento, MAX(CASE WHEN campo = 'b' THEN valor END) AS [B] FROM consulta.vDatoExtraido WHERE campo = 'a' OR campo = 'b' GROUP BY documento",
+    # 2026-12-07 (NEX-634 «BS-09»): esquema, vista y columna de una de NUESTRAS vistas no es otra base (el modelo la escribió así en staging y se le
+    # pedía otra consulta); y lo que va entre comillas es texto, no un nombre, aunque lleve puntos.
+    "SELECT consulta.vDocumentoExtraido.documento FROM consulta.vDocumentoExtraido WHERE consulta.vDocumentoExtraido.archivo LIKE '%QU-004582%'",
+    "SELECT documento FROM [consulta].[vDocumentoExtraido] WHERE [consulta].[vDocumentoExtraido].[archivo] LIKE '%x%'",
+    "SELECT documento FROM consulta.vDocumentoExtraido WHERE archivo LIKE '%reporte.final.pdf%' OR archivo = 'sys.config.v2'",
 ):
     try:
         rev(f"pasa: {sql[:70]}…", busqueda.revisar(sql).rstrip(";") == sql.strip().rstrip(";"))
@@ -271,6 +276,11 @@ for sql, motivo in (
     ("SELECT * FROM nexus.tenants", "nexus.tenants"),
     ("SELECT * FROM consulta.vOtra", "no existe"),
     ("SELECT * FROM master.sys.sql_logins", "tres partes"),
+    ("SELECT * FROM [master].[sys].[sql_logins]", "tres partes"),
+    ("SELECT nexus.tenants.name FROM consulta.vDatoExtraido", "tres partes"),
+    ("SELECT consulta.vOtra.x FROM consulta.vDatoExtraido", "tres partes"),
+    ("SELECT consulta.vDatoExtraido.valor.x FROM consulta.vDatoExtraido", "tres partes"),
+    ("SELECT IA_Nexus.consulta.vDatoExtraido.valor FROM consulta.vDatoExtraido", "tres partes"),
     ("EXEC sp_set_session_context N'organizacion', 'x'", "SELECT"),
     ("SELECT * FROM consulta.vDatoExtraido WHERE 1 = 1; EXEC('x')", "una sola sentencia"),
     ("SELECT * INTO t FROM consulta.vDatoExtraido", "INTO"),
@@ -396,6 +406,16 @@ r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?",
               {"consulta": "SELECT COUNT(*) FROM consulta.vDocumentoExtraido; SELECT 1", "explicacion": "", "noSePuede": None},
               {"consulta": "SELECT COUNT(*) AS n FROM consulta.vDocumentoExtraido WHERE tipoDocumental = 'INE'", "explicacion": "Conté las INE", "noSePuede": None})
 rev("no pasa la revisión y la corrección sí: 200 con intentos = 2", r.status_code == 200 and r.json()["intentos"] == 2, r.text[:300])
+# NEX-634 «BS-09» (2026-12-07): en la segunda vuelta solo se pide la consulta; la explicación y las sugerencias se quedan las del primer intento.
+r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?",
+              {"consulta": "SELECT COUNT(*) AS n FROM consulta.vDocumentoExtraido WHERE tipoDocumentl = 'INE'", "explicacion": "Conté las INE de la organización",
+               "noSePuede": None, "sugerencias": ["¿Y cuántas están vigentes?"]},
+              {"consulta": "SELECT COUNT(*) AS n FROM consulta.vDocumentoExtraido WHERE tipoDocumental = 'INE'", "noSePuede": None})
+rev("la corrección solo trae la consulta: la respuesta lleva la explicación y la sugerencia del primer intento",
+    r.status_code == 200 and r.json()["intentos"] == 2 and r.json()["explicacion"] == "Conté las INE de la organización"
+    and r.json().get("sugerencias") == ["¿Y cuántas están vigentes?"], r.text[:400])
+rev("…y en la segunda vuelta se le pidió solo la consulta (y en la primera no)",
+    busqueda.SOLO_LA_CONSULTA in llamadas[-1]["texto"] and busqueda.SOLO_LA_CONSULTA not in llamadas[-2]["texto"])
 # 2026-11-30, «credencial para votar vencida de Mexicali»: el modelo se quedaba con un campo en el WHERE y pedía otro en el HAVING. Esa consulta corre y
 # sale vacía, así que la persona leía «no hay» de algo que sí hay. Ahora no se contesta: se le pide al modelo que la corrija.
 SIN_SALIDA = (
