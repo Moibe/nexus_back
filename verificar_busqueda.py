@@ -515,6 +515,8 @@ conocidas = {
     "¿Cuál es la CURP de Juan Pérez?": [["ine-juan.pdf", None]],
     "¿Qué documentos hay de Juan Pérez?": [["ine-juan.pdf", "INE"]],
     "¿Cuál es el RFC de Juan Pérez?": [],  # A no tiene campo rfc; con datos se prueba en verificar_consulta_acentos_copias.py (3b)
+    "¿Qué facturas tienen el monto pagado menor al monto total?": [],  # A no tiene facturas
+    "¿Cuánto suman las facturas de Juan Pérez?": [[None]],
     "¿Cuántos socios tiene cada acta constitutiva?": [["acta-acme.pdf", 2]],
     "¿Qué socios aparecen en las actas constitutivas?": [["acta-acme.pdf", 1, "ANA"], ["acta-acme.pdf", 2, "LUIS"]],
     "¿Cuántos documentos tienen más de una extracción?": [[0]],
@@ -533,6 +535,20 @@ for pregunta, sql in busqueda.EJEMPLOS:
         rev(f"«{pregunta}» corre" + (f" y da {esperado}" if esperado is not None else f" ({len(filas)} renglones)"), esperado is None or filas == esperado, str(filas)[:300])
     except Exception as exc:  # noqa: BLE001
         rev(f"«{pregunta}» corre", False, repr(exc))
+
+# ── [8] Vacía buscando a una persona en ciertos campos ──────────────────────────────────────────────────────────────────────────────
+titulo("8 · si sale vacía buscando a la persona en ciertos campos, se busca en cualquiera")
+# 2026-12-07: el modelo a veces trae mal la lista de campos del nombre. Sin otra llamada al modelo, la misma consulta sin el filtro de campo.
+MAL = ("SELECT TOP (200) documento, archivo AS [Archivo] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY documento, archivo "
+       "HAVING MAX(CASE WHEN campo IN ('apellidos', 'nombres') AND valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 "
+       "AND MAX(CASE WHEN campo IN ('apellidos', 'nombres') AND valor LIKE '%Pérez%' THEN 1 ELSE 0 END) = 1")
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "INE de Juan Pérez por apellidos", {"consulta": MAL, "explicacion": "", "noSePuede": None})
+rev("encuentra la INE de Juan y la consulta que se enseña es la ampliada, con una sola llamada al modelo",
+    r.status_code == 200 and [f[-1] for f in r.json()["filas"]] == ["ine-juan.pdf"] and "campo IN" not in r.json()["consulta"] and len(llamadas) == antes + 1, r.text[:300])
+r = preguntar(a_admin, ORG_A, "INE de Zutano Mengano por apellidos", {"consulta": MAL.replace("Juan", "Zutano").replace("Pérez", "Mengano"), "explicacion": "", "noSePuede": None})
+rev("si tampoco así hay nadie, sale vacía con la consulta original", r.status_code == 200 and r.json()["filas"] == [] and "campo IN" in r.json()["consulta"], r.text[:300])
+rev("una consulta que no busca así no se toca", busqueda.en_cualquier_campo("SELECT documento FROM consulta.vDatoExtraido WHERE campo IN ('a') AND valor LIKE '%x%'") is None)
 
 ARCHIVO_LECTURA.unlink()
 os.rmdir(carpeta)

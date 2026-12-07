@@ -535,6 +535,26 @@ EJEMPLOS: tuple[tuple[str, str], ...] = (
         "FROM consulta.vDatoExtraido GROUP BY documento, archivo, tipoDocumental HAVING MAX(CASE WHEN campo = 'rfc' THEN 1 ELSE 0 END) = 1 "
         "AND MAX(CASE WHEN valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 AND MAX(CASE WHEN valor LIKE '%Pérez%' THEN 1 ELSE 0 END) = 1 ORDER BY archivo",
     ),
+    # NEX-634 «BS-09», 2026-12-07 (Moibe: «si punto 1»): comparar dos campos numéricos del mismo documento, y sumar un campo de los documentos de
+    # una persona. Sin ellos el modelo usaba la llave del campo como columna (SELECT nombre_empleado, SUM(sesiones_asistidas)) y la respuesta
+    # costaba una corrección. Medido en staging con el modelo real (18 preguntas, cinco veces): bien a la primera 49 de 90 → 60, y 90 de 90 bien
+    # al final; «¿Qué empleados tienen sesiones asistidas menores a 24?» pasó de corregirse siempre a salir a la primera 5 de 5. Se probaron y
+    # NO entraron un ejemplo de restar dos campos de una persona (no cambió nada) y uno de listar un campo filtrando por otro (rompió 1 de 5 de
+    # «¿Quién tomó el taller…?»). Las de «¿Cuántas sesiones asistió / le faltaron a …?» siguen costando la corrección.
+    (
+        "¿Qué facturas tienen el monto pagado menor al monto total?",
+        "SELECT TOP (200) documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'cliente' THEN valor END) AS [Cliente], "
+        "MAX(CASE WHEN campo = 'monto_total' THEN valorNumero END) AS [Monto total], "
+        "MAX(CASE WHEN campo = 'monto_pagado' THEN valorNumero END) AS [Monto pagado] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Factura' GROUP BY documento, archivo "
+        "HAVING MAX(CASE WHEN campo = 'monto_pagado' THEN valorNumero END) < MAX(CASE WHEN campo = 'monto_total' THEN valorNumero END) ORDER BY archivo",
+    ),
+    (
+        "¿Cuánto suman las facturas de Juan Pérez?",
+        "SELECT SUM(valorNumero) AS [Monto total] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Factura' AND campo = 'monto_total' AND documento IN "
+        "(SELECT documento FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Factura' GROUP BY documento "
+        "HAVING MAX(CASE WHEN campo = 'cliente' AND valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 "
+        "AND MAX(CASE WHEN campo = 'cliente' AND valor LIKE '%Pérez%' THEN 1 ELSE 0 END) = 1)",
+    ),
 )
 
 
@@ -993,6 +1013,29 @@ def campo_que_no_llega(sql: str) -> str | None:
         f"la consulta se queda solo con {cuales} en el WHERE y además pide de otros campos ({pedidos}): con ese filtro sus renglones no "
         f"llegan y lo que se pide de ellos sale siempre vacío. {CONSEJO_DOS_CAMPOS}"
     )
+
+
+#: `CASE WHEN campo IN ('nombre', 'apellidos') AND valor LIKE` (o `campo = '…' AND valor LIKE`): la búsqueda de una persona en ciertos campos.
+_PERSONA_EN_CAMPOS = re.compile(
+    r"(\bCASE\s+WHEN\s+)(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*(?:IN\s*\(\s*(?:N?'[^']*'\s*,?\s*)+\)|=\s*N?'[^']*')\s+AND\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?valor\s+LIKE\b)",
+    re.I,
+)
+
+
+def en_cualquier_campo(sql: str) -> str | None:
+    """La misma consulta buscando las palabras de la persona en cualquier campo (`CASE WHEN campo IN (…) AND valor LIKE '%Keysi%'` →
+    `CASE WHEN valor LIKE '%Keysi%'`), o None si no busca así. Es la red de cuando sale vacía (2026-12-07): con el modelo real, 1 de cada 4 veces
+    «¿Cuál es la fecha de nacimiento de Keysi Morales?» traía mal la lista de campos del nombre ('nombre', 'apellidos', 'nombres', sin
+    apellido_paterno) y no encontraba a nadie. Solo se usa si la consulta original no trajo nada: nunca cambia una respuesta que sí trae renglones."""
+    mascara = _enmascarar(sql)
+    if not _PERSONA_EN_CAMPOS.search(mascara):
+        return None
+    salida, ultimo = [], 0
+    for m in _PERSONA_EN_CAMPOS.finditer(mascara):
+        salida.append(sql[ultimo : m.end(1)])
+        ultimo = m.start(2)
+    salida.append(sql[ultimo:])
+    return "".join(salida)
 
 
 def revisar(sql: object) -> str:
@@ -1481,6 +1524,20 @@ async def _responder(
             logger.info("Búsqueda: intento %s no pasó (%s).", intento, motivo[:200])
             correccion, consulta_anterior = motivo, escrito["consulta"]
             continue
+        # Vacía y buscaba a una persona en ciertos campos: la misma consulta con sus palabras en cualquier campo. Si así sí trae, esa es la respuesta.
+        if not r.filas:
+            try:
+                amplia = en_cualquier_campo(sql)
+                if amplia:
+                    amplia = revisar(amplia)
+                    t_base = time.monotonic()
+                    r2 = await asyncio.to_thread(lambda: consulta.consultar(tenant, amplia, expediente=fijado))
+                    tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
+                    if r2.filas:
+                        logger.info("Búsqueda: salió vacía buscando a la persona en ciertos campos; en cualquier campo trae %s.", len(r2.filas))
+                        sql, r = amplia, r2
+            except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta vacía de antes)
+                logger.info("Búsqueda: la consulta en cualquier campo no corrió (%s); queda la original.", str(exc)[:200])
         # Sin preguntas anteriores no hay de dónde tomar nada, diga lo que diga el modelo.
         tomado = tomado_verificado(escrito["tomadoDeAntes"], historial)
         # Si el modelo dijo que tomó algo de antes y no hay respaldo en la conversación, la frase en que lo afirma se quita (NEX-629).
