@@ -14,6 +14,9 @@ dos expedientes de capacitación y otro vacío, y la organización Beta, y se mi
    Desde la 0025 (2026-12-07) la copia que se queda es la lectura más reciente CON extracción: una copia nunca extraída, una «no reconocida» o una con
    error no tapan a las demás, y un archivo leído con dos tipos cuenta una vez, con el tipo de su lectura más reciente (en su propia organización, Gama);
 3. BS-03: la misma pregunta con el nombre completo o parcial da el mismo valor (los dos criterios caen en un solo documento);
+   3b (2026-12-07): con el nombre repartido en varios campos (nombre, apellido_paterno, apellido_materno), los ejemplos de la búsqueda («¿Cuál es
+   la CURP de Juan Pérez?», «¿Qué documentos hay de Juan Pérez?» y «¿Cuál es el RFC de Juan Pérez?») lo encuentran palabra por palabra, sin
+   confundirlo con otro Juan ni con otra Pérez, en su propia organización (Delta);
 4. desde un expediente: se ve la copia de ESE expediente (no «la primera»), con `copias` = 1; en uno vacío, nada;
 5. el aislamiento no cambia: sin organización nada, con la de Beta solo lo suyo;
 6. mismas columnas que antes y `copias` al final.
@@ -229,6 +232,32 @@ completo = uno(ORG_A, "SELECT SUM(s.valorNumero) FROM consulta.vDatoExtraido n J
 parcial = uno(ORG_A, "SELECT SUM(s.valorNumero) FROM consulta.vDatoExtraido n JOIN consulta.vDatoExtraido s ON s.documento = n.documento AND s.nombreCampo = 'sesiones' "
                      "WHERE n.nombreCampo = 'nombre_empleado' AND n.valor LIKE N'%Carlos%Medina%'")
 rev("nombre completo y «Carlos Medina» dan lo mismo", completo == parcial == 17, f"{completo} / {parcial}")
+
+titulo("3b · BS-01 / BS-03: un nombre repartido en varios campos")
+# Como las INE de Dorama en dev (2026-12-07): nombre, apellido_paterno y apellido_materno por separado; la cédula trae nombre y apellidos. Se corren
+# los dos ejemplos de la búsqueda tal como los ve el modelo. En su propia organización, para no mover los números de arriba.
+from servicios import busqueda  # noqa: E402
+
+ORG_D, d_admin = crear_organizacion(bearer_super, "Delta", "dalia@ejemplo.com", "Rumbo-Sereno-Gris-50!")
+E_D = expediente(d_admin, ORG_D, "Identificaciones Delta")
+D_JUAN_PEREZ = documento(ORG_D, E_D, "ine-1.pdf", "INE", {"nombre": "JUAN CARLOS", "apellido_paterno": "PEREZ", "apellido_materno": "SOLIS", "curp": "PESJ800101HDFRLN01"})
+D_JUAN_OTRO = documento(ORG_D, E_D, "ine-2.pdf", "INE", {"nombre": "JUAN", "apellido_paterno": "LOPEZ", "apellido_materno": "NAVA", "curp": "LONJ900202HDFPVN02"})
+D_OTRO_PEREZ = documento(ORG_D, E_D, "cedula-1.pdf", "Cédula", {"nombre": "Ana", "apellidos": "Pérez Gómez"})
+D_JUAN_CSF = documento(ORG_D, E_D, "csf-1.pdf", "Constancia fiscal", {"nombre_completo": "JUAN CARLOS PEREZ SOLIS", "rfc": "PESJ800101AB1"})
+D_OTRO_CSF = documento(ORG_D, E_D, "csf-2.pdf", "Constancia fiscal", {"nombre_completo": "JUAN LOPEZ NAVA", "rfc": "LONJ900202CD2"})
+ejemplo = dict(busqueda.EJEMPLOS)
+filas = ve(ORG_D, busqueda.revisar(ejemplo["¿Cuál es la CURP de Juan Pérez?"]))
+rev("«¿Cuál es la CURP de Juan Pérez?» (el ejemplo) encuentra la INE con el nombre repartido, y solo esa",
+    [(f[0], f[2]) for f in filas] == [(D_JUAN_PEREZ, "PESJ800101HDFRLN01")], str(filas))
+filas = ve(ORG_D, busqueda.revisar(ejemplo["¿Qué documentos hay de Juan Pérez?"]))
+rev("«¿Qué documentos hay de Juan Pérez?» (el ejemplo): en cualquier campo, sin confundirlo con otro Juan ni con otra Pérez",
+    [f[0] for f in filas] == [D_JUAN_CSF, D_JUAN_PEREZ], str(filas))
+filas = ve(ORG_D, busqueda.revisar(ejemplo["¿Cuál es el RFC de Juan Pérez?"]))
+rev("«¿Cuál es el RFC de Juan Pérez?» (el ejemplo): sin saber el tipo, solo el documento suyo que trae RFC, con su RFC",
+    [(f[0], f[3]) for f in filas] == [(D_JUAN_CSF, "PESJ800101AB1")], str(filas))
+rev("la forma de antes (las dos palabras en un LIKE sobre nombre) no lo encontraba",
+    ve(ORG_D, "SELECT documento FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY documento "
+              "HAVING MAX(CASE WHEN campo = 'nombre' THEN valor END) LIKE '%Juan%Pérez%'") == [])
 
 titulo("4 · Desde un expediente")
 rev("desde el 2.º expediente se ve SU copia, con copias = 1",

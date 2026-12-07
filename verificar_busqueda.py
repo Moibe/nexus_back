@@ -262,6 +262,13 @@ for sql in (
     "SELECT consulta.vDocumentoExtraido.documento FROM consulta.vDocumentoExtraido WHERE consulta.vDocumentoExtraido.archivo LIKE '%QU-004582%'",
     "SELECT documento FROM [consulta].[vDocumentoExtraido] WHERE [consulta].[vDocumentoExtraido].[archivo] LIKE '%x%'",
     "SELECT documento FROM consulta.vDocumentoExtraido WHERE archivo LIKE '%reporte.final.pdf%' OR archivo = 'sys.config.v2'",
+    # 2026-12-07 (NEX-626 «BS-01» / NEX-628 «BS-03»): una persona con el nombre repartido en varios campos. Con `campo IN (…)` en el WHERE, un
+    # `campo IN (…)` de fuera del que llega alguno se puede cumplir; y un LIKE sin campo sobre lo que sí llega (el domicilio) es válido.
+    "SELECT documento, MAX(CASE WHEN campo = 'curp' THEN valor END) AS [CURP] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo IN ('nombre', 'apellido_paterno', 'curp') GROUP BY documento HAVING MAX(CASE WHEN campo IN ('nombre', 'apellido_paterno', 'apellido_materno') AND valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1",
+    "SELECT documento FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'domicilio' GROUP BY documento HAVING MAX(CASE WHEN valor LIKE '%Mexicali%' THEN 1 ELSE 0 END) = 1",
+    # nombreCampo es el último tramo de la ruta: el subcampo de un grupo que se repite, o el mismo campo.
+    "SELECT documento, MAX(CASE WHEN nombreCampo = 'nombre' THEN valor END) AS [Socio] FROM consulta.vDatoExtraido WHERE campo IN ('socios[1].nombre', 'socios[2].nombre') GROUP BY documento",
+    "SELECT documento, MAX(CASE WHEN nombreCampo = 'sesiones_asistidas' THEN valorNumero END) AS [Sesiones] FROM consulta.vDatoExtraido WHERE campo = 'sesiones_asistidas' GROUP BY documento",
 ):
     try:
         rev(f"pasa: {sql[:70]}…", busqueda.revisar(sql).rstrip(";") == sql.strip().rstrip(";"))
@@ -299,6 +306,14 @@ for sql, motivo in (
     ("SELECT TOP (200) documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'domicilio' THEN valor END) AS [Domicilio], pagina FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'vigencia' AND valorFecha < CAST(GETDATE() AS date) GROUP BY documento, archivo, pagina HAVING MAX(CASE WHEN campo = 'domicilio' THEN valor END) LIKE '%Mexicali%'", "'domicilio'"),
     ("SELECT DISTINCT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'vigencia' THEN valor END) AS [Vigencia] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'domicilio' AND valor LIKE '%Mexicali%' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'vigencia' THEN valorFecha END) < CAST(GETDATE() AS date)", "'vigencia'"),
     ("SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'vigencia' AND valorFecha < GETDATE() AND campo = 'domicilio'", "a la vez"),
+    # 2026-12-07: lo mismo con `campo IN (…)`, en el WHERE o fuera de él (como se busca a una persona con el nombre repartido).
+    ("SELECT documento, MAX(CASE WHEN campo = 'rfc' THEN valor END) AS [RFC] FROM consulta.vDatoExtraido WHERE campo IN ('rfc', 'rfc_asegurado') GROUP BY documento HAVING MAX(CASE WHEN campo IN ('nombre_asegurado', 'apellidos') AND valor LIKE '%Sofía%' THEN 1 ELSE 0 END) = 1", "'nombre_asegurado'"),
+    ("SELECT documento, MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo IN (N'curp', N'vigencia') GROUP BY documento", "'nombre'"),
+    ("SELECT documento, MAX(CASE WHEN campo = 'curp' THEN valor END) AS [CURP] FROM consulta.vDatoExtraido WHERE campo = 'curp' GROUP BY documento HAVING MAX(CASE WHEN campo IN ('nombre', 'apellido_paterno') AND valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1", "'apellido_paterno'"),
+    ("SELECT documento FROM consulta.vDatoExtraido WHERE campo IN ('a', 'b') AND campo IN ('c') GROUP BY documento", "no comparten"),
+    # …y con nombreCampo (staging, 2026-12-07: «¿Qué empleados tienen sesiones asistidas menores a 24?» salía con el nombre vacío).
+    ("SELECT documento, archivo AS [Archivo], MAX(CASE WHEN nombreCampo = 'nombre_empleado' THEN valor END) AS [Nombre empleado], MAX(CASE WHEN nombreCampo = 'sesiones_asistidas' THEN valorNumero END) AS [Sesiones asistidas], pagina FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Reporte de asistencia por empleado' AND campo = 'sesiones_asistidas' AND valorNumero < 24 GROUP BY documento, archivo, pagina", "'nombre_empleado'"),
+    ("SELECT documento, MAX(CASE WHEN nombreCampo IN ('nombre', 'apellidos') THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido WHERE campo IN ('rfc', 'curp') GROUP BY documento", "'apellidos'"),
 ):
     try:
         busqueda.revisar(sql)
@@ -498,6 +513,8 @@ conocidas = {
     "¿Qué documentos tienen campos faltantes?": [["ine-juan.pdf", "INE", 1]],
     "Dame la lista de las INE con nombre y CURP": [["ine-ana.pdf", "ANA PRUEBA LOPEZ", "PRLA900101MDFXXX01"], ["ine-juan.pdf", "JUAN PÉREZ", None]],
     "¿Cuál es la CURP de Juan Pérez?": [["ine-juan.pdf", None]],
+    "¿Qué documentos hay de Juan Pérez?": [["ine-juan.pdf", "INE"]],
+    "¿Cuál es el RFC de Juan Pérez?": [],  # A no tiene campo rfc; con datos se prueba en verificar_consulta_acentos_copias.py (3b)
     "¿Cuántos socios tiene cada acta constitutiva?": [["acta-acme.pdf", 2]],
     "¿Qué socios aparecen en las actas constitutivas?": [["acta-acme.pdf", 1, "ANA"], ["acta-acme.pdf", 2, "LUIS"]],
     "¿Cuántos documentos tienen más de una extracción?": [[0]],

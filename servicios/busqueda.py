@@ -60,7 +60,8 @@ JOIN / APPLY dentro de `consulta.vDocumentoExtraido`, `consulta.vDatoExtraido` o
 Desde el 2026-11-30 también frena una consulta que no es peligrosa pero no puede traer lo que pide (`campo_que_no_llega`): la que se queda con un
 campo en el WHERE (`campo = 'vigencia'`) y además pide otro (`CASE WHEN campo = 'domicilio'`). Corre, sale vacía y la persona lee «no hay» de algo
 que sí hay; así contestaba el modelo «credencial para votar vencida de Mexicali». Como va en `revisar`, vale igual para la consulta que escribe el
-modelo (se le pide corregirla) y para la que se iba a reusar de una pregunta anterior (se descarta y se le pregunta de nuevo).
+modelo (se le pide corregirla) y para la que se iba a reusar de una pregunta anterior (se descarta y se le pregunta de nuevo). Desde el 2026-12-07
+entiende también listas (`campo IN (…)`) y `nombreCampo = '…'`.
 
 ## Cuando sale mal
 
@@ -287,6 +288,11 @@ Cómo se pregunta:
 - Para ver un tipo documental como tabla, con una columna por campo, pivotea vDatoExtraido:
   SELECT documento, archivo, MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre], MAX(CASE WHEN campo = 'curp' THEN valor END) AS [CURP]
   FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY documento, archivo.
+- En los datos extraídos, una persona se busca por las palabras de su nombre, cada una con su propio LIKE y todas en el mismo documento: el nombre
+  puede venir repartido en varios campos (nombre, apellido_paterno, apellido_materno, apellidos…: míralo en el catálogo) y la persona puede dar solo
+  una parte o en otro orden. Agrupa por documento y pide cada palabra en los campos del nombre: HAVING MAX(CASE WHEN campo IN ('nombre',
+  'apellido_paterno', 'apellido_materno') AND valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 AND MAX(CASE WHEN campo IN (…) AND valor LIKE '%Pérez%'
+  THEN 1 ELSE 0 END) = 1. Si no sabes en qué tipo o en qué campos está, busca las palabras en cualquier campo (sin el filtro de campo).
 - Devuelve columnas con alias legibles en español entre corchetes ([Tipo documental], [Documentos]). Si la pregunta pide una lista, ordénala y usa
   TOP (200) salvo que pidan más (nunca más de 1000). Un conteo o un total se devuelve como un solo renglón.
 - Cuando la respuesta liste documentos o datos (un renglón por documento o por campo), incluye SIEMPRE la columna documento tal cual, sin alias, y
@@ -315,6 +321,15 @@ Cómo se pregunta:
 #: ella 34. «¿Cuántas sesiones le faltaron a Maria Fernanda Lopez Ruiz?» la buscaba como persona que ejecutó un proceso (ejecutadaPor) y salía vacía,
 #: 3 de 3. En las preguntas de Dorama en dev salió igual con ella y sin ella. Que «Carlos Medina» y el nombre completo den lo mismo ya no depende de
 #: la redacción: depende de las vistas (la 0024 y la 0025 cuentan una vez el archivo repetido).
+#: NEX-626 «BS-01» / NEX-628 «BS-03», 2026-12-07 (Moibe: «si sigue con lo de los nombres»): la regla de arriba sobre los datos extraídos (una
+#: persona por las palabras de su nombre, cada una con su LIKE) va con el ejemplo de la CURP y dos ejemplos al final de EJEMPLOS. En dev las INE de
+#: Dorama traen el nombre repartido (nombre / apellido_paterno / apellido_materno; la cédula, nombre / apellidos) y «¿Qué INE tiene Keysi Morales?»
+#: salía vacía: buscaba '%Keysi%Morales%' en nombre, que solo dice KEYSI. Medido con el modelo real: en dev (12 preguntas de referencia y 14 de
+#: nombres, tres veces cada una) 44 de 78 antes y 78 de 78 ahora; cada pieza sola daba 56, 65 o 66 (Keysi solo salía con regla y ejemplos juntos).
+#: En staging (las 12 del reporte de QA y 6 de nombres, cinco veces) 90 de 90. Una frase más en esta regla («no filtres campo en el WHERE»)
+#: arreglaba el RFC de Sofía Ortega pero descomponía «¿Cuántas sesiones le faltaron a …?» (0 de 3: escribía SUM(MAX(CASE …))) o, dicha más corta,
+#: «¿Qué empleados tienen sesiones asistidas menores a 24?» (0 de 5); por eso eso lo enseña el ejemplo del RFC, que solo llega a las preguntas
+#: que se le parecen.
 
 #: Preguntas de ejemplo con su consulta. Las del juego común usan los tipos y las llaves de una organización de ejemplo (INE con nombre, curp y vigencia;
 #: Acta constitutiva con razon_social y el grupo socios): el modelo las adapta a los del catálogo. Todas corren contra la base (verificar_busqueda.py).
@@ -367,10 +382,14 @@ EJEMPLOS: tuple[tuple[str, str], ...] = (
         "SELECT TOP (200) documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre], "
         "MAX(CASE WHEN campo = 'curp' THEN valor END) AS [CURP] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY documento, archivo ORDER BY archivo",
     ),
+    # El nombre de una persona puede venir repartido en varios campos (nombre, apellido_paterno, apellido_materno): cada palabra con su LIKE.
+    # Ver la regla de los datos extraídos en _COMUN (NEX-626 «BS-01» / NEX-628 «BS-03», 2026-12-07).
     (
         "¿Cuál es la CURP de Juan Pérez?",
         "SELECT TOP (200) documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'curp' THEN valor END) AS [CURP] FROM consulta.vDatoExtraido "
-        "WHERE tipoDocumental = 'INE' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'nombre' THEN valor END) LIKE '%Juan%Pérez%'",
+        "WHERE tipoDocumental = 'INE' GROUP BY documento, archivo "
+        "HAVING MAX(CASE WHEN campo IN ('nombre', 'apellido_paterno', 'apellido_materno') AND valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 "
+        "AND MAX(CASE WHEN campo IN ('nombre', 'apellido_paterno', 'apellido_materno') AND valor LIKE '%Pérez%' THEN 1 ELSE 0 END) = 1",
     ),
     (
         "¿Qué documentos tienen la confianza más baja?",
@@ -497,6 +516,24 @@ EJEMPLOS: tuple[tuple[str, str], ...] = (
         "¿Qué reglas no pasaron en la última ejecución?",
         "SELECT ejecucion, expediente, nombreProceso AS [Proceso], regla AS [Regla], resultadoRegla AS [Cómo salió], explicacion AS [Por qué], comparo AS [Qué comparó] "
         "FROM consulta.vReglaDeEjecucion WHERE esLaUltima = 1 AND estado NOT IN ('pasa', 'listo') ORDER BY nombreProceso, orden",
+    ),
+    # NEX-626 «BS-01» / NEX-628 «BS-03», 2026-12-07: los documentos de una persona sin decir el tipo: sus palabras en cualquier campo. Va al final
+    # para que los ids comun-NN de los demás no cambien.
+    (
+        "¿Qué documentos hay de Juan Pérez?",
+        "SELECT TOP (200) documento, archivo AS [Archivo], tipoDocumental AS [Tipo documental] FROM consulta.vDatoExtraido "
+        "GROUP BY documento, archivo, tipoDocumental HAVING MAX(CASE WHEN valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 "
+        "AND MAX(CASE WHEN valor LIKE '%Pérez%' THEN 1 ELSE 0 END) = 1 ORDER BY archivo",
+    ),
+    # Un dato de una persona sin saber en qué tipo está: el dato en la lista, la persona palabra por palabra en el HAVING, y SIN filtrar campo en
+    # el WHERE (con ese filtro el nombre no llega). Sin este ejemplo, «¿Cuál es el RFC de Sofía Ortega Castillo?» salía vacía en staging 5 de 5
+    # (WHERE campo IN ('rfc_asegurado', …) y el nombre buscado en el HAVING); con él, 5 de 5. Decirlo como regla en _COMUN movía otras preguntas
+    # (ver el comentario que sigue a _COMUN).
+    (
+        "¿Cuál es el RFC de Juan Pérez?",
+        "SELECT TOP (200) documento, archivo AS [Archivo], tipoDocumental AS [Tipo documental], MAX(CASE WHEN campo = 'rfc' THEN valor END) AS [RFC] "
+        "FROM consulta.vDatoExtraido GROUP BY documento, archivo, tipoDocumental HAVING MAX(CASE WHEN campo = 'rfc' THEN 1 ELSE 0 END) = 1 "
+        "AND MAX(CASE WHEN valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1 AND MAX(CASE WHEN valor LIKE '%Pérez%' THEN 1 ELSE 0 END) = 1 ORDER BY archivo",
     ),
 )
 
@@ -835,6 +872,12 @@ def _sin_corchetes(nombre: str) -> str:
 _CAMPO_IGUAL = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*=\s*N?'", re.I)
 #: El mismo, como condición suelta del WHERE: justo después de WHERE o de AND (con paréntesis de por medio o sin ellos).
 _CAMPO_FILTRADO = re.compile(r"\b(?:WHERE|AND)\b\s*\(*\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*=\s*N?'", re.I)
+#: `campo IN ('…', '…')`: en cualquier lugar, y como condición suelta del WHERE (2026-12-07).
+_CAMPO_EN = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s+IN\s*\(", re.I)
+_CAMPO_EN_FILTRADO = re.compile(r"\b(?:WHERE|AND)\b\s*\(*\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s+IN\s*\(", re.I)
+#: `nombreCampo = '…'` y `nombreCampo IN (…)` (2026-12-07): el último tramo de la ruta, sin índices (`socios[2].nombre` → `nombre`).
+_NOMBRE_CAMPO_IGUAL = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?nombreCampo\s*=\s*N?'", re.I)
+_NOMBRE_CAMPO_EN = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?nombreCampo\s+IN\s*\(", re.I)
 _FIN_DEL_WHERE = re.compile(r"\b(?:GROUP\s+BY|HAVING|ORDER\s+BY)\b", re.I)
 CONSEJO_DOS_CAMPOS = (
     "Cuando la pregunta pone condiciones sobre dos o más campos del mismo documento, no filtres campo en el WHERE: agrupa por documento y archivo y pon "
@@ -847,6 +890,13 @@ def campo_que_no_llega(sql: str) -> str | None:
     HAVING o en el ORDER BY), devuelve el motivo, en español, para pedirle al modelo que la corrija; si no, None. Con ese filtro los renglones del otro
     campo no llegan y lo que se pide de él sale siempre vacío: la consulta corre, no trae nada y la persona lee «no hay» de algo que sí hay. Así
     contestaba el modelo «credencial para votar vencida de Mexicali» (2026-11-30). También avisa de dos `campo = …` distintos unidos por AND.
+
+    Desde el 2026-12-07 (NEX-626 «BS-01» / NEX-628 «BS-03») entiende también `campo IN ('rfc', 'curp')` en el WHERE (deja pasar esos) y fuera de él
+    (`CASE WHEN campo IN ('nombre', 'apellido_paterno') AND valor LIKE '%Juan%'`, como se busca a una persona con el nombre repartido): avisa cuando
+    NINGUNO de esa lista llega. Y `nombreCampo = '…'` (o `IN`) fuera del WHERE: es el último tramo de la ruta sin índices, así que llega si alguno
+    de los permitidos termina así (`socios[2].nombre` → `nombre`). Lo que no puede saber es si un `CASE WHEN valor LIKE '%Sofía%'` sin campo busca
+    en los campos que llegan (válido: el domicilio de `campo = 'domicilio'`) o en otros (vacío); eso lo enseña un ejemplo («¿Cuál es el RFC de
+    Juan Pérez?»), no se frena aquí.
 
     Es prudente a propósito: solo opina de una consulta de UN solo SELECT sobre UNA sola vista, con un WHERE sin OR, sin CASE y sin NOT (…). De
     cualquier otra (subconsultas, CTE, uniones, JOIN, donde `campo` puede ser de otra fuente o de otro nivel) no dice nada."""
@@ -878,24 +928,69 @@ def campo_que_no_llega(sql: str) -> str | None:
         cierra = mascara.find("'", abre + 1)
         return sql[abre + 1 : cierra if cierra >= 0 else len(sql)].replace("''", "'").strip()[:80]
 
+    def lista(m: re.Match) -> list[str] | None:
+        """Los textos de `campo IN ( … )`; None si la lista trae algo que no sea un texto (una columna, una función…)."""
+        valores, i = [], m.end()
+        while i < len(mascara):
+            c = mascara[i]
+            if c == "'":
+                cierra = mascara.find("'", i + 1)
+                if cierra < 0:
+                    return None
+                valores.append(sql[i + 1 : cierra].replace("''", "'").strip()[:80])
+                i = cierra + 1
+            elif c == ")":
+                return valores or None
+            elif c.isspace() or c == "," or (c in "Nn" and mascara[i + 1 : i + 2] == "'"):
+                i += 1
+            else:
+                return None
+        return None
+
     filtrados: dict[str, str] = {}
     for m in _CAMPO_FILTRADO.finditer(mascara, donde.start(), fin):
         filtrados.setdefault(literal(m).casefold(), literal(m))
-    if not filtrados:
-        return None
     if len(filtrados) > 1:
         uno, otro = list(filtrados.values())[:2]
         return f"la consulta pide en el WHERE que campo sea '{uno}' y también '{otro}' a la vez: ningún renglón cumple las dos. {CONSEJO_DOS_CAMPOS}"
-    (unico,) = filtrados.values()
+    # Los campos que deja pasar el WHERE: el de `campo = '…'` y los de cada `campo IN (…)`, todo a la vez (el WHERE no lleva OR).
+    permitidos: dict[str, str] | None = dict(filtrados) if filtrados else None
+    for m in _CAMPO_EN_FILTRADO.finditer(mascara, donde.start(), fin):
+        valores = lista(m)
+        if valores is None:
+            return None
+        de_esta = {v.casefold(): v for v in valores}
+        permitidos = de_esta if permitidos is None else {k: v for k, v in permitidos.items() if k in de_esta}
+    if permitidos is None:
+        return None
+    if not permitidos:
+        return f"la consulta pide en el WHERE que campo esté en listas que no comparten ninguno: ningún renglón cumple todas. {CONSEJO_DOS_CAMPOS}"
     otros: dict[str, str] = {}
     for m in _CAMPO_IGUAL.finditer(mascara):
-        if not donde.start() <= m.start() < fin and literal(m).casefold() not in filtrados:
+        if not donde.start() <= m.start() < fin and literal(m).casefold() not in permitidos:
             otros.setdefault(literal(m).casefold(), literal(m))
+    # Un `campo IN (…)` fuera del WHERE solo cuenta si NINGUNO de los suyos llega: si alguno llega, la condición todavía se puede cumplir.
+    for m in _CAMPO_EN.finditer(mascara):
+        valores = lista(m) if not donde.start() <= m.start() < fin else None
+        if valores and not any(v.casefold() in permitidos for v in valores):
+            for v in valores:
+                otros.setdefault(v.casefold(), v)
+    # `nombreCampo` es el último tramo de la ruta sin índices: sus renglones llegan si alguno de los permitidos termina así (así lo escribía el
+    # modelo, `WHERE campo = 'sesiones_asistidas'` con `MAX(CASE WHEN nombreCampo = 'nombre_empleado' …)`, staging 2026-12-07).
+    tramos = {re.sub(r"\[[^\]]*\]", "", p.rsplit(".", 1)[-1]).casefold() for p in permitidos}
+    nombres_fuera = [[literal(m)] for m in _NOMBRE_CAMPO_IGUAL.finditer(mascara) if not donde.start() <= m.start() < fin]
+    nombres_fuera += [lista(m) or [] for m in _NOMBRE_CAMPO_EN.finditer(mascara) if not donde.start() <= m.start() < fin]
+    for valores in nombres_fuera:
+        if valores and not any(v.casefold() in tramos for v in valores):
+            for v in valores:
+                otros.setdefault(v.casefold(), v)
     if not otros:
         return None
     pedidos = ", ".join(f"'{o}'" for o in list(otros.values())[:6])
+    deja = list(permitidos.values())
+    cuales = f"el campo '{deja[0]}'" if len(deja) == 1 else "los campos " + ", ".join(f"'{d}'" for d in deja[:6])
     return (
-        f"la consulta se queda solo con el campo '{unico}' en el WHERE y además pide de otros campos ({pedidos}): con ese filtro sus renglones no "
+        f"la consulta se queda solo con {cuales} en el WHERE y además pide de otros campos ({pedidos}): con ese filtro sus renglones no "
         f"llegan y lo que se pide de ellos sale siempre vacío. {CONSEJO_DOS_CAMPOS}"
     )
 
