@@ -1,5 +1,5 @@
-"""¿La búsqueda en lenguaje natural ya no distingue acentos y cuenta una vez el archivo idéntico? (`migraciones/0024_consulta_sin_acentos_ni_copias.sql`;
-NEX-626 «BS-01», NEX-627 «BS-02», NEX-628 «BS-03», 2026-12-04)
+"""¿La búsqueda en lenguaje natural ya no distingue acentos y cuenta una vez el archivo idéntico? (`migraciones/0024_consulta_sin_acentos_ni_copias.sql`
+y `0025_consulta_copia_con_extraccion.sql`; NEX-626 «BS-01», NEX-627 «BS-02», NEX-628 «BS-03», 2026-12-04 y 2026-12-07)
 
     .venv/Scripts/python verificar_consulta_acentos_copias.py
 
@@ -10,7 +10,9 @@ dos expedientes de capacitación y otro vacío, y la organización Beta, y se mi
 1. BS-01: el dato está guardado SIN acentos («Maria Fernanda Lopez Ruiz») y se encuentra preguntando con ellos, sin ellos y en otras mayúsculas, con `=`, con
    `LIKE` y dentro de un `MAX(CASE …)`; también por archivo, tipo documental y nombre del campo. La intercalación de la columna manda sobre la del literal;
 2. BS-02: el mismo archivo (mismos bytes) subido a dos expedientes cuenta UNA vez: la suma de sesiones de Carlos da 12 y no 24, cada empleado sale una vez en
-   una lista, y `copias` dice cuántas veces se subió; un archivo con el MISMO nombre pero OTROS bytes (otro periodo) no se confunde con el primero;
+   una lista, y `copias` dice cuántas veces se subió; un archivo con el MISMO nombre pero OTROS bytes (otro periodo) no se confunde con el primero.
+   Desde la 0025 (2026-12-07) la copia que se queda es la lectura más reciente CON extracción: una copia nunca extraída, una «no reconocida» o una con
+   error no tapan a las demás, y un archivo leído con dos tipos cuenta una vez, con el tipo de su lectura más reciente (en su propia organización, Gama);
 3. BS-03: la misma pregunta con el nombre completo o parcial da el mismo valor (los dos criterios caen en un solo documento);
 4. desde un expediente: se ve la copia de ESE expediente (no «la primera»), con `copias` = 1; en uno vacío, nada;
 5. el aislamiento no cambia: sin organización nada, con la de Beta solo lo suyo;
@@ -101,8 +103,9 @@ def expediente(bearer: str, tenant: str, nombre: str) -> str:
     return cuerpo.get("id") or cuerpo["expediente"]["id"]
 
 
-def documento(tenant: str, caso: str, archivo: str, nombre_tipo: str, datos: dict, sha: str | None = None) -> str:
-    """Un documento extraído dentro de un expediente; `sha` repetido = los mismos bytes. Devuelve su id público."""
+def documento(tenant: str, caso: str, archivo: str, nombre_tipo: str, datos: dict, sha: str | None = None, estado: str | None = "ok") -> str:
+    """Un documento extraído dentro de un expediente; `sha` repetido = los mismos bytes. `estado` es el de su corrida (`ok`, `no_reconocido` o `error`);
+    None = subido y nunca extraído. Devuelve su id público."""
     with tablas.transaccion() as cur:
         publico = f"documento-{secrets.token_hex(16)}"
         sha = sha or secrets.token_hex(32)
@@ -111,21 +114,24 @@ def documento(tenant: str, caso: str, archivo: str, nombre_tipo: str, datos: dic
             publico, tenant, sha, f"{tenant}/{sha[:2]}/{sha[2:4]}/{sha}", 1234, "application/pdf", archivo, "MANUAL",
         )
         doc = cur.fetchone()[0]
+        cur.execute("SELECT caseId FROM nexus.cases WHERE publicId = ?", caso)
+        cur.execute("INSERT INTO nexus.caseDocuments (caseId, documentId, addedBy) VALUES (?, ?, ?)", cur.fetchone()[0], doc, RITA)
+        if estado is None:
+            return publico
         cur.execute(
             "INSERT INTO nexus.extractionRuns (publicId, documentId, documentTypeId, documentTypePublicId, documentTypeName, documentTypeRevision, engine, processorId, "
             "processorVersion, status, errorDetail, confidenceAverage, confidenceMinimum, pageCount, metadataJson, startedAt, createdBy) "
-            "OUTPUT INSERTED.runId VALUES (?, ?, NULL, ?, ?, 1, 'document_ai_extractor', 'proc123', NULL, 'ok', NULL, 90, 80, 1, NULL, SYSUTCDATETIME(), 'prueba')",
-            f"extraccion-{secrets.token_hex(16)}", doc, "tipo-prueba-" + nombre_tipo[:3].lower(), nombre_tipo,
+            "OUTPUT INSERTED.runId VALUES (?, ?, NULL, ?, ?, 1, 'document_ai_extractor', 'proc123', NULL, ?, ?, 90, 80, 1, NULL, SYSUTCDATETIME(), 'prueba')",
+            f"extraccion-{secrets.token_hex(16)}", doc, "tipo-prueba-" + nombre_tipo[:3].lower(), nombre_tipo, estado,
+            "falló la extracción" if estado == "error" else None,
         )
         corrida = cur.fetchone()[0]
-        for ruta, valor in datos.items():
+        for ruta, valor in (datos if estado == "ok" else {}).items():
             cur.execute(
                 "INSERT INTO nexus.entityFacts (runId, fieldPath, fieldName, recordIndex, valueRaw, valueNormalized, confidence, nullReason, pageNumber) "
                 "VALUES (?, ?, ?, NULL, ?, ?, 95, NULL, 1)",
                 corrida, ruta, ruta, valor, valor,
             )
-        cur.execute("SELECT caseId FROM nexus.cases WHERE publicId = ?", caso)
-        cur.execute("INSERT INTO nexus.caseDocuments (caseId, documentId, addedBy) VALUES (?, ?, ?)", cur.fetchone()[0], doc, RITA)
     return publico
 
 
@@ -185,8 +191,37 @@ nombres = [f[0] for f in ve(ORG_A, "SELECT valor FROM consulta.vDatoExtraido WHE
 rev("en una lista cada persona sale una sola vez por archivo (Carlos 2 por sus dos periodos, María 1)", nombres == ["Carlos Alberto Medina Ortega", "Carlos Alberto Medina Ortega", "Maria Fernanda Lopez Ruiz"], str(nombres))
 rev("`copias` dice 2 para el archivo subido a dos expedientes y 1 para los demás",
     sorted(f[0] for f in ve(ORG_A, "SELECT copias FROM consulta.vDocumentoExtraido")) == [1, 1, 2])
-rev("lo mismo en vDatoExtraido (una fila de nombre con copias = 2)", uno(ORG_A, f"SELECT copias FROM consulta.vDatoExtraido WHERE documento = '{D_CARLOS_1}' AND nombreCampo = 'nombre_empleado'") == 2)
-rev("la que se queda es la más antigua", uno(ORG_A, f"SELECT count(*) FROM consulta.vDocumentoExtraido WHERE documento = '{D_CARLOS_1}'") == 1 and uno(ORG_A, f"SELECT count(*) FROM consulta.vDocumentoExtraido WHERE documento = '{D_CARLOS_2}'") == 0)
+rev("lo mismo en vDatoExtraido (una fila de nombre con copias = 2)", uno(ORG_A, f"SELECT copias FROM consulta.vDatoExtraido WHERE documento = '{D_CARLOS_2}' AND nombreCampo = 'nombre_empleado'") == 2)
+rev("la que se queda es la más reciente (0025)", uno(ORG_A, f"SELECT count(*) FROM consulta.vDocumentoExtraido WHERE documento = '{D_CARLOS_2}'") == 1 and uno(ORG_A, f"SELECT count(*) FROM consulta.vDocumentoExtraido WHERE documento = '{D_CARLOS_1}'") == 0)
+
+titulo("2b · 0025: la copia que se queda tiene extracción, y es la lectura más reciente")
+# Como en staging (2026-12-07): copias nunca extraídas, el mismo archivo leído con dos tipos, corridas `no_reconocido` y `error`. En su propia
+# organización, para no mover los números de arriba.
+ORG_G, g_admin = crear_organizacion(bearer_super, "Gama", "gema@ejemplo.com", "Rumbo-Sereno-Verde-49!")
+E_G = expediente(g_admin, ORG_G, "Capacitación Gama")
+SHA_SIN, SHA_TIPOS, SHA_NR, SHA_ERR = (secrets.token_hex(32) for _ in range(4))
+G_SIN_EXTRAER = documento(ORG_G, E_G, "Asistencia_Persona1.pdf", "Reporte de asistencia", {}, SHA_SIN, estado=None)
+G_EXTRAIDO = documento(ORG_G, E_G, "Asistencia_Persona1.pdf", "Reporte de asistencia", {"nombre_empleado": "Maria Fernanda Lopez Ruiz", "sesiones": "15"}, SHA_SIN)
+G_TIPO_VIEJO = documento(ORG_G, E_G, "Asistencia_Persona2.pdf", "PRUEBA Reporte de asistencia", {"nombre_empleado": "Carlos Alberto Medina Ortega", "sesiones": "12"}, SHA_TIPOS)
+G_TIPO_NUEVO = documento(ORG_G, E_G, "Asistencia_Persona2.pdf", "Reporte de asistencia", {"nombre_empleado": "Carlos Alberto Medina Ortega", "sesiones": "12"}, SHA_TIPOS)
+G_OK = documento(ORG_G, E_G, "Asistencia_Persona3.pdf", "Reporte de asistencia", {"nombre_empleado": "Jorge Luis Ramirez Soto", "sesiones": "8"}, SHA_NR)
+G_NO_RECONOCIDO = documento(ORG_G, E_G, "Asistencia_Persona3.pdf", "Reporte de asistencia", {}, SHA_NR, estado="no_reconocido")
+G_OK_2 = documento(ORG_G, E_G, "Asistencia_Persona4.pdf", "Reporte de asistencia", {"nombre_empleado": "Ana Gabriela Lopez", "sesiones": "3"}, SHA_ERR)
+G_ERROR = documento(ORG_G, E_G, "Asistencia_Persona4.pdf", "Reporte de asistencia", {}, SHA_ERR, estado="error")
+docs_g = {f[0]: f[1] for f in ve(ORG_G, "SELECT documento, copias FROM consulta.vDocumentoExtraido")}
+rev("un documento por archivo (4), con todas sus copias contadas", docs_g == {G_EXTRAIDO: 2, G_TIPO_NUEVO: 2, G_OK: 2, G_OK_2: 2}, str(docs_g))
+rev("la copia más antigua nunca se extrajo y aun así el archivo se ve (con la 0024 desaparecía)",
+    uno(ORG_G, "SELECT MAX(valor) FROM consulta.vDatoExtraido WHERE nombreCampo = 'nombre_empleado' AND valor LIKE N'%María%Fernanda%'") == "Maria Fernanda Lopez Ruiz")
+rev("leído con dos tipos, vale la lectura más reciente: su tipo es el nuevo",
+    uno(ORG_G, f"SELECT tipoDocumental FROM consulta.vDocumentoExtraido WHERE documento = '{G_TIPO_NUEVO}'") == "Reporte de asistencia")
+rev("y las sesiones de Carlos suman 12, no 12 + 12, aunque la consulta no filtre por tipo",
+    uno(ORG_G, "SELECT SUM(s.valorNumero) FROM consulta.vDatoExtraido n JOIN consulta.vDatoExtraido s ON s.documento = n.documento AND s.nombreCampo = 'sesiones' "
+               "WHERE n.nombreCampo = 'nombre_empleado' AND n.valor LIKE N'%Carlos%Medina%'") == 12)
+rev("filtrando por el tipo nuevo también sale", uno(ORG_G, "SELECT count(*) FROM consulta.vDatoExtraido WHERE tipoDocumental = N'Reporte de asistencia' AND valor LIKE N'%Carlos%'") == 1)
+rev("una copia más reciente «no reconocida» no tapa a la que sí trae campos", G_OK in docs_g and G_NO_RECONOCIDO not in docs_g)
+rev("una copia más reciente con error no cuenta", G_OK_2 in docs_g and G_ERROR not in docs_g)
+rev("vDatoExtraido trae los mismos documentos que vDocumentoExtraido",
+    {f[0] for f in ve(ORG_G, "SELECT DISTINCT documento FROM consulta.vDatoExtraido")} == set(docs_g))
 
 titulo("3 · BS-03: el criterio de coincidencia del nombre ya no cambia el valor")
 completo = uno(ORG_A, "SELECT SUM(s.valorNumero) FROM consulta.vDatoExtraido n JOIN consulta.vDatoExtraido s ON s.documento = n.documento AND s.nombreCampo = 'sesiones' "

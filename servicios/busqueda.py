@@ -309,9 +309,12 @@ Cómo se pregunta:
 - «Incumple / no pasó la regla X»: vReglaDeEjecucion con regla LIKE '%X%' y estado = 'no_pasa' en la última ejecución (esLaUltima = 1), salvo que
   pregunten por el historial.
 - Las comparaciones de texto (=, LIKE, IN) sobre archivo, tipoDocumental, campo, nombreCampo y valor NO distinguen mayúsculas NI acentos: «María López» y
-  «Maria Lopez» son lo mismo. Escribe lo que dice la persona, tal cual, sin quitarle ni agregarle acentos. Para «contiene» usa LIKE '%…%'.
-- Una persona por su nombre, en una consulta que se pueda repetir: si dan el nombre completo o solo una parte («Carlos Medina»), usa SIEMPRE el mismo
-  criterio —LIKE con sus palabras en orden, '%Carlos%Medina%'— para que la misma pregunta dé la misma respuesta con cualquier redacción."""
+  «Maria Lopez» son lo mismo. Escribe lo que dice la persona, tal cual, sin quitarle ni agregarle acentos. Para «contiene» usa LIKE '%…%'."""
+#: NEX-628 «BS-03», 2026-12-07: aquí iba una regla más («una persona por su nombre: SIEMPRE LIKE con sus palabras en orden, '%Carlos%Medina%'»). Se
+#: quitó porque, medida con el modelo real sobre las 12 preguntas del reporte de QA (staging, tres veces cada una), estorbaba: con ella 28 de 36 y sin
+#: ella 34. «¿Cuántas sesiones le faltaron a Maria Fernanda Lopez Ruiz?» la buscaba como persona que ejecutó un proceso (ejecutadaPor) y salía vacía,
+#: 3 de 3. En las preguntas de Dorama en dev salió igual con ella y sin ella. Que «Carlos Medina» y el nombre completo den lo mismo ya no depende de
+#: la redacción: depende de las vistas (la 0024 y la 0025 cuentan una vez el archivo repetido).
 
 #: Preguntas de ejemplo con su consulta. Las del juego común usan los tipos y las llaves de una organización de ejemplo (INE con nombre, curp y vigencia;
 #: Acta constitutiva con razon_social y el grupo socios): el modelo las adapta a los del catálogo. Todas corren contra la base (verificar_busqueda.py).
