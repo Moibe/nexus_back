@@ -550,6 +550,38 @@ r = preguntar(a_admin, ORG_A, "INE de Zutano Mengano por apellidos", {"consulta"
 rev("si tampoco así hay nadie, sale vacía con la consulta original", r.status_code == 200 and r.json()["filas"] == [] and "campo IN" in r.json()["consulta"], r.text[:300])
 rev("una consulta que no busca así no se toca", busqueda.en_cualquier_campo("SELECT documento FROM consulta.vDatoExtraido WHERE campo IN ('a') AND valor LIKE '%x%'") is None)
 
+# ── [9] Llaves de campos usadas como columnas ──────────────────────────────────────────────────────────────────────────────────────
+titulo("9 · una llave de campo usada como columna se reescribe sin volver a llamar al modelo")
+# NEX-634 «BS-09», 2026-12-07: el modelo escribe `SELECT curp … WHERE campo = 'nombre'`; la base lo rechaza (207) y antes costaba otra llamada.
+LLAVE = "SELECT TOP (200) documento, archivo AS [Archivo], curp AS [CURP] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'nombre' AND valor LIKE '%Ana%'"
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "la curp de Ana, con la llave como columna", {"consulta": LLAVE, "explicacion": "", "noSePuede": None})
+rev("uniéndose al renglón del campo filtrado: sale la CURP de Ana con UNA llamada al modelo",
+    r.status_code == 200 and [f[-2:] for f in r.json()["filas"]] == [["ine-ana.pdf", "PRLA900101MDFXXX01"]] and len(llamadas) == antes + 1, r.text[:300])
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "nombre y curp de las INE, llaves como columnas",
+              {"consulta": "SELECT documento, archivo AS [Archivo], nombre AS [Nombre], curp AS [CURP] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' ORDER BY archivo", "explicacion": "", "noSePuede": None})
+rev("sin columnas de renglón: lee del pivote, un renglón por documento",
+    r.status_code == 200 and [f[-3:] for f in r.json()["filas"]] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ", "PRLA900101MDFXXX01"], ["ine-juan.pdf", "JUAN PÉREZ", None]] and len(llamadas) == antes + 1, r.text[:400])
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "la curp de Zutano, con la llave como columna", {"consulta": LLAVE.replace("Ana", "Zutano"), "explicacion": "", "noSePuede": None},
+              {"consulta": "SELECT COUNT(*) AS [Documentos] FROM consulta.vDocumentoExtraido", "noSePuede": None})
+rev("si la reescrita sale vacía no se acepta: se le pide la corrección al modelo (dos llamadas)",
+    r.status_code == 200 and r.json()["filas"] == [[3]] and len(llamadas) == antes + 2 and "Invalid column name" in llamadas[-1]["texto"], r.text[:300])
+cat_a = busqueda.catalogo_de(ORG_A)
+for sql, por_que in (
+    ("SELECT d.curp FROM consulta.vDatoExtraido d JOIN consulta.vDatoExtraido n ON n.documento = d.documento WHERE n.campo = 'nombre'", "con JOIN"),
+    ("SELECT curp FROM consulta.vDatoExtraido WHERE campo = 'nombre' OR campo = 'vigencia'", "con OR en el WHERE"),
+    ("SELECT curp, valor FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE'", "con columnas de renglón y sin filtrar un campo"),
+    ("SELECT curp FROM consulta.vDocumentoExtraido", "sobre otra vista"),
+    ("SELECT socios FROM consulta.vDatoExtraido WHERE campo = 'razon_social'", "con un grupo que se repite"),
+):
+    rev(f"no se reescribe {por_que}", busqueda.llaves_como_columnas(sql, "Invalid column name 'curp'. Invalid column name 'socios'.", cat_a) is None)
+rev("ni cuando la columna rechazada no es una llave del catálogo",
+    busqueda.llaves_como_columnas("SELECT recibidoEn FROM consulta.vDatoExtraido WHERE campo = 'nombre'", "Invalid column name 'recibidoEn'.", cat_a) is None)
+rev("la fecha sale de valorFecha", "THEN valorFecha END) AS [vigencia]" in (busqueda.llaves_como_columnas(
+    "SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND vigencia < GETDATE()", "Invalid column name 'vigencia'.", cat_a) or ""))
+
 ARCHIVO_LECTURA.unlink()
 os.rmdir(carpeta)
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

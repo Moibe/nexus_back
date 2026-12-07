@@ -1038,6 +1038,72 @@ def en_cualquier_campo(sql: str) -> str | None:
     return "".join(salida)
 
 
+_COLUMNA_INVALIDA = re.compile(r"Invalid column name '([^']+)'")
+_DE_DATOS = re.compile(r"\bFROM\s+consulta\.vDatoExtraido\b(?:\s+(?:AS\s+)?(?!(?:WHERE|GROUP|ORDER|HAVING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|OUTER|UNION|ON)\b)([A-Za-z_][A-Za-z0-9_]*))?", re.I)
+_COLUMNAS_DE_RENGLON = re.compile(r"\b(?:campo|nombreCampo|valor|valorNumero|valorFecha|fila|pagina|confianza|corregido|motivoSinValor|extraidoEn)\b", re.I)
+PIVOTE = "llaves_como_columnas"
+
+
+def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | None:
+    """La consulta que la base rechazó por usar llaves de campos como columnas (`SELECT SUM(sesiones_asistidas) … WHERE campo = 'nombre_empleado'
+    AND valor LIKE '%Carlos%'`), reescrita para que esas llaves SÍ sean columnas; None si no es ese caso o no es seguro. Sin llamar al modelo
+    (NEX-634 «BS-09», 2026-12-07: era el motivo de 7 de cada 11 correcciones y los ejemplos no se lo quitan a este modelo).
+
+    Se antepone un CTE con una columna por llave (la de cada documento: valorNumero si el campo es número o moneda, valorFecha si es fecha, valor si
+    no) y la consulta se deja tal cual, leyendo de ahí:
+    - si filtra UN campo en el WHERE (`campo = '…'`: un renglón por documento), se une a ese renglón por documento;
+    - si no usa ninguna columna de renglón (campo, valor, pagina…), lee directamente del CTE, que trae documento, archivo y tipo documental.
+    Solo una consulta de UN SELECT sobre consulta.vDatoExtraido, sin JOIN, sin OR en el WHERE, y con TODAS las columnas rechazadas siendo llaves de
+    campos del catálogo (no de grupos que se repiten). De cualquier otra no dice nada y se le pide la corrección al modelo, como siempre."""
+    llaves = list(dict.fromkeys(_COLUMNA_INVALIDA.findall(mensaje or "")))
+    if not llaves:
+        return None
+    tipos: dict[str, set[str]] = {}
+    for t in catalogo:
+        for c in t["campos"]:
+            if not c.get("repetido") and not c.get("subcampos"):
+                tipos.setdefault(c["llave"].casefold(), set()).add(c["tipoDato"])
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ll) or ll.casefold() not in tipos for ll in llaves):
+        return None
+    mascara = _enmascarar(sql)
+    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(r"\b(?:JOIN|APPLY|WITH|UNION|EXCEPT|INTERSECT)\b", mascara, re.I):
+        return None
+    # La base no siempre nombra todas las columnas que rechaza: van también las demás llaves del catálogo que la consulta use como nombre.
+    propias = {"documento", "archivo", "tipodocumentalid", "tipodocumental", "copias"} | {m.casefold() for m in _COLUMNAS_DE_RENGLON.pattern[5:-3].split("|")}
+    for palabra in dict.fromkeys(re.findall(r"(?<![.\w])[A-Za-z_][A-Za-z0-9_]*(?![\w(])", mascara)):
+        if palabra.casefold() in tipos and palabra.casefold() not in propias and palabra.casefold() not in {ll.casefold() for ll in llaves}:
+            llaves.append(palabra)
+    de = list(_DE_DATOS.finditer(mascara))
+    if len(de) != 1:
+        return None
+    sigue = re.search(r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b", mascara[de[0].end() :], re.I)
+    if "," in mascara[de[0].end() : de[0].end() + sigue.start() if sigue else len(mascara)]:
+        return None
+    if re.search(r"\b" + PIVOTE + r"\b|\b_doc\b", mascara, re.I):
+        return None
+
+    def columna(llave: str) -> str:
+        de_que = tipos[llave.casefold()]
+        valor = "valorNumero" if de_que <= {"numero", "moneda"} else "valorFecha" if de_que == {"fecha"} else "valor"
+        return f"MAX(CASE WHEN campo = '{llave}' THEN {valor} END) AS [{llave}]"
+
+    pivote = ", ".join(columna(ll) for ll in llaves)
+    alias = de[0].group(1)
+    if not _COLUMNAS_DE_RENGLON.search(mascara):
+        cte = f"WITH {PIVOTE} AS (SELECT documento, archivo, tipoDocumentalId, tipoDocumental, {pivote} FROM consulta.vDatoExtraido GROUP BY documento, archivo, tipoDocumentalId, tipoDocumental) "
+        return cte + sql[: de[0].start()] + f"FROM {PIVOTE}" + (f" {alias}" if alias else "") + sql[de[0].end() :]
+    donde = re.search(r"\bWHERE\b", mascara, re.I)
+    if not donde:
+        return None
+    fin = _FIN_DEL_WHERE.search(mascara, donde.end())
+    trozo = mascara[donde.start() : fin.start() if fin else len(mascara)]
+    if re.search(r"\b(?:OR|CASE|IIF|NOT)\b", trozo, re.I) or len(_CAMPO_FILTRADO.findall(trozo)) != 1:
+        return None
+    cte = f"WITH {PIVOTE} AS (SELECT documento AS _doc, {pivote} FROM consulta.vDatoExtraido GROUP BY documento) "
+    quien = alias or "consulta.vDatoExtraido"
+    return cte + sql[: de[0].end()] + f" JOIN {PIVOTE} ON {PIVOTE}._doc = {quien}.documento" + sql[de[0].end() :]
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -1522,8 +1588,29 @@ async def _responder(
             ultimo = exc
             motivo = str(exc) if isinstance(exc, ConsultaInvalida) else f"la base la rechazó: {exc.mensaje}"
             logger.info("Búsqueda: intento %s no pasó (%s).", intento, motivo[:200])
-            correccion, consulta_anterior = motivo, escrito["consulta"]
-            continue
+            # Llaves de campos usadas como columnas: se reescribe aquí, sin otra llamada al modelo. Si la reescrita no corre, se le pide la corrección.
+            r = None
+            if isinstance(exc, consulta.ConsultaRechazada):
+                try:
+                    arreglada = llaves_como_columnas(escrito["consulta"].strip().rstrip(";"), exc.mensaje, catalogo)
+                    if arreglada:
+                        arreglada = revisar(arreglada)
+                        t_base = time.monotonic()
+                        r = await asyncio.to_thread(lambda: consulta.consultar(tenant, arreglada, expediente=fijado))
+                        tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
+                        if r.filas:
+                            sql = arreglada
+                            logger.info("Búsqueda: llaves usadas como columnas; la consulta se reescribió sin el modelo.")
+                        else:
+                            # Vacía: puede que la consulta estuviera mal pensada además de mal escrita («Quien tomo el taller…» buscaba el
+                            # curso en el campo del empleado, staging 2026-12-07). El modelo la rehace con el motivo, como siempre.
+                            r = None
+                except Exception as exc2:  # noqa: BLE001  (es una ayuda: si falla, sigue el camino de siempre)
+                    r = None
+                    logger.info("Búsqueda: la consulta reescrita no corrió (%s); se le pide la corrección al modelo.", str(exc2)[:200])
+            if r is None:
+                correccion, consulta_anterior = motivo, escrito["consulta"]
+                continue
         # Vacía y buscaba a una persona en ciertos campos: la misma consulta con sus palabras en cualquier campo. Si así sí trae, esa es la respuesta.
         if not r.filas:
             try:
