@@ -251,8 +251,13 @@ try:
     n["nodos"].append({"id": "constante-1", "type": "constante", "position": {"x": 0, "y": 0}, "data": {"familia": "numero", "valor": "2"}})
     n["nodos"][-1]["data"]["familia"] = "marciano"
     rechaza("con un valor fijo de una clase que no existe", n, texto="clase")
-    n["nodos"][-1]["data"] = {"familia": "numero", "valor": 2}
-    rechaza("con un valor fijo que no es texto", n)
+    # NEX-641 «BS-16»: un sí/no o un número de JSON ya se acepta (se guarda como texto, más abajo); una lista o un objeto no, y el mensaje dice el formato.
+    n["nodos"][-1]["data"] = {"familia": "numero", "valor": [2]}
+    rechaza("con un valor fijo que es una lista", n, texto="va como texto")
+    n["nodos"][-1]["data"] = {"familia": "booleano", "valor": {"si": True}}
+    rechaza("con un valor fijo que es un objeto", n, texto="va como texto")
+    n["nodos"][-1]["data"] = {"familia": "numero", "valor": None}
+    rechaza("con un valor fijo nulo", n, texto="va como texto")
     n["nodos"][-1]["data"] = {"valor": "2"}
     rechaza("con un valor fijo sin su clase", n)
     n["nodos"][-1]["data"] = {"familia": "texto", "valor": "x" * 501}
@@ -351,6 +356,14 @@ try:
     fijo = next(n for n in d["nodos"] if n["id"] == "constante-1")
     rev("la muestra de varios renglones (unos 3 KB) se conserva entera", cant["data"]["a"] == muestra_larga and len(muestra_larga) > 2500, str(len(cant["data"]["a"])))
     rev("el valor fijo guarda solo su clase y su valor", fijo["data"] == {"familia": "numero", "valor": "2"} and set(fijo) == {"id", "type", "position", "data"}, str(fijo))
+    # NEX-641 «BS-16» (reporte de Alexis, 2026-12-07): por API, `true` sin comillas daba 400 «Un valor fijo no es válido».
+    for i, (familia, valor, texto) in enumerate((("booleano", True, "true"), ("booleano", False, "false"), ("numero", 150000, "150000"),
+                                                 ("numero", 2.0, "2"), ("numero", 0.5, "0.5"), ("numero", -3, "-3"))):
+        con_json = proceso(f"Valor fijo de JSON {i}")
+        con_json["nodos"].append({"id": "constante-1", "type": "constante", "position": {"x": 0, "y": 0}, "data": {"familia": familia, "valor": valor}})
+        r = guardar(a_admin, org_a, nuevo_id(), con_json, 0)
+        guardado = next((n["data"] for n in r.json()["datos"]["nodos"] if n["id"] == "constante-1"), None) if r.status_code == 200 else r.text[:200]
+        rev(f"un valor fijo {valor!r} de JSON se guarda como «{texto}»", guardado == {"familia": familia, "valor": texto}, str(guardado))
     rev("de un operador solo se guardan cuál es y sus dos muestras (lo que calculó, no)", set(cant["data"]) == {"operador", "a", "b"}, str(cant["data"]))
     rev("un operador sin muestras en sus datos las guarda vacías", next(n for n in d["nodos"] if n["id"] == "operador-3")["data"] == {"operador": "mayor", "a": "", "b": ""})
     datos_de = lambda nodo_id: next(n for n in d["nodos"] if n["id"] == nodo_id)["data"]

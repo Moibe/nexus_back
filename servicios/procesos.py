@@ -165,6 +165,21 @@ def _numero(valor: object, que: str) -> float:
     return valor
 
 
+def _valor_fijo(valor: object) -> str:
+    """El valor de un valor fijo se guarda como texto, como lo escribe el lienzo («true», «150000», «2026-01-31»). NEX-641 «BS-16» (reporte de
+    Alexis, 2026-12-07): por API llegaba `true` sin comillas y respondía «Un valor fijo no es válido». Un sí/no o un número de JSON se guarda como su
+    texto («true» / «false», «150000», «0.5»); cualquier otra cosa se rechaza diciendo el formato."""
+    if isinstance(valor, bool):
+        return "true" if valor else "false"
+    if isinstance(valor, (int, float)) and math.isfinite(valor):
+        return str(int(valor)) if float(valor).is_integer() and abs(valor) < 1e15 else repr(float(valor))
+    if not isinstance(valor, str):
+        raise ProcesoInvalido('El valor de un valor fijo va como texto (por ejemplo "true", "150000" o "2026-01-31").')
+    if len(valor) > MAX_TEXTO:
+        raise ProcesoInvalido(f"El valor de un valor fijo no puede pasar de {MAX_TEXTO} caracteres.")
+    return valor
+
+
 def _nodo(n: object) -> dict:
     if not isinstance(n, dict):
         raise ProcesoInvalido("Un nodo del proceso no es válido.")
@@ -190,7 +205,7 @@ def _nodo(n: object) -> dict:
         if datos.get("familia") not in FAMILIAS:
             raise ProcesoInvalido("La clase de un valor fijo no es válida.")
         limpio_datos["familia"] = datos["familia"]
-        limpio_datos["valor"] = _texto(datos.get("valor", ""), "Un valor fijo", obligatorio=False)
+        limpio_datos["valor"] = _valor_fijo(datos.get("valor", ""))
     elif n["type"] == "valor-final":
         # Lo que el proceso entrega al terminar, con el nombre que lleva en la lista de la corrida (vacío = el que el lienzo le da por su número) y,
         # como un operador, el valor de EJEMPLO con que se probó mientras el lienzo no corre sobre un expediente de verdad.
