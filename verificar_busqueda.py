@@ -582,6 +582,43 @@ rev("ni cuando la columna rechazada no es una llave del catálogo",
 rev("la fecha sale de valorFecha", "THEN valorFecha END) AS [vigencia]" in (busqueda.llaves_como_columnas(
     "SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND vigencia < GETDATE()", "Invalid column name 'vigencia'.", cat_a) or ""))
 
+# ── [10] El corchete de un grupo en LIKE ────────────────────────────────────────────────────────────────────────────────────────────────
+titulo("10 · el índice de un grupo en un LIKE se escapa (NEX-638 «BS-13»)")
+# Staging, 2026-12-07: «¿Quiénes son los beneficiarios y qué porcentaje le corresponde a cada uno?» daba un renglón por beneficiario con «--». En LIKE,
+# 'beneficiarios[%].nombre' busca un «%» literal; así lo decían las instrucciones ('<grupo>[%].<subcampo>').
+rev("las instrucciones ya no enseñan '<grupo>[%]' sino '<grupo>[[]%]'", "<grupo>[%]" not in busqueda._COMUN and "<grupo>[[]%]" in busqueda._COMUN)
+for antes_, despues in (
+    ("SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[%].nombre'", "SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[[]%].nombre'"),
+    ("SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE N'socios[2].%'", "SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE N'socios[[]2].%'"),
+    ("SELECT valor FROM consulta.vDatoExtraido WHERE campo like 'socios[_]%'", "SELECT valor FROM consulta.vDatoExtraido WHERE campo like 'socios[[]_]%'"),
+    ("SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[%]'", "SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[[]%]'"),
+    ("SELECT valor FROM consulta.vDatoExtraido d WHERE d.campo NOT LIKE 'socios[%].nombre'", "SELECT valor FROM consulta.vDatoExtraido d WHERE d.campo NOT LIKE 'socios[[]%].nombre'"),
+):
+    rev(f"se escapa: {antes_[47:]}", busqueda.corchetes_de_grupo(antes_) == despues, busqueda.corchetes_de_grupo(antes_))
+for igual in (
+    "SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[[]%].nombre'",  # ya escapado
+    "SELECT valor FROM consulta.vDatoExtraido WHERE campo = 'socios[2].nombre'",  # en un = el corchete es literal
+    "SELECT valor FROM consulta.vDatoExtraido WHERE campo IN ('socios[1].nombre', 'socios[2].nombre')",
+    "SELECT valor FROM consulta.vDatoExtraido WHERE valor LIKE '%Mar[ií]a%'",  # una lista de letras de verdad
+    "SELECT valor FROM consulta.vDatoExtraido WHERE valor LIKE '%100[%]%'",  # un «%» de verdad, sobre otra columna
+    "SELECT valor FROM consulta.vDatoExtraido WHERE nombreCampo LIKE 'porcentaje[%]'",
+    "SELECT valor FROM consulta.vDatoExtraido WHERE valor LIKE 'socios[%].nombre'",
+    "SELECT valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios![%].nombre' ESCAPE '!'",
+    "SELECT valor AS [socios[%].nombre] FROM consulta.vDatoExtraido WHERE archivo LIKE '%x%'",
+):
+    rev(f"no se toca: {igual[33:]}", busqueda.corchetes_de_grupo(igual) == igual, busqueda.corchetes_de_grupo(igual))
+TABLA_SOCIOS = ("SELECT documento, archivo AS [Archivo], fila AS [Fila], MAX(CASE WHEN campo LIKE 'socios[%].nombre' THEN valor END) AS [Socio], "
+                "MAX(CASE WHEN campo LIKE 'socios[%].acciones' THEN valorNumero END) AS [Acciones] FROM consulta.vDatoExtraido "
+                "WHERE tipoDocumental = 'Acta constitutiva' AND fila IS NOT NULL GROUP BY documento, archivo, fila ORDER BY fila")
+crudo = consulta.consultar(ORG_A, TABLA_SOCIOS)
+rev("sin escapar (como estaba): dos renglones con el socio y las acciones vacíos", [[f[3], f[4]] for f in crudo.filas] == [[None, None], [None, None]], str(crudo.filas))
+r = preguntar(a_admin, ORG_A, "¿Quiénes son los socios y cuántas acciones tiene cada uno?", {"consulta": TABLA_SOCIOS, "explicacion": "", "noSePuede": None})
+cuerpo = r.json() if r.status_code == 200 else {}
+cols = cuerpo.get("columnas") or []
+tabla = [[f[cols.index("Socio")], f[cols.index("Acciones")]] for f in cuerpo.get("filas") or []] if "Socio" in cols and "Acciones" in cols else None
+rev("por la ruta: ANA 60 y LUIS 40, y la consulta que se enseña es la escapada",
+    tabla == [["ANA", 60], ["LUIS", 40]] and "socios[[]%].nombre" in cuerpo.get("consulta", ""), f"{r.status_code} {tabla} {str(cuerpo)[:300]}")
+
 ARCHIVO_LECTURA.unlink()
 os.rmdir(carpeta)
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

@@ -280,7 +280,7 @@ une con vDocumentoDeExpediente por documento.
 Cómo se pregunta:
 - Para contar documentos usa vDocumentoExtraido (o COUNT(DISTINCT documento) sobre vDatoExtraido).
 - Un tipo documental se filtra por tipoDocumental = '<nombre exacto del catálogo>'. Un campo, por campo = '<llave del catálogo>' (en lo que se
-  repite, por nombreCampo = '<llave del subcampo>' o campo LIKE '<grupo>[%].<subcampo>').
+  repite, por nombreCampo = '<llave del subcampo>' o campo LIKE '<grupo>[[]%].<subcampo>'; en LIKE el corchete se escribe [[]).
 - Fechas: compara con valorFecha (YEAR(valorFecha), valorFecha >= '2026-01-01'…); «este año» es YEAR(GETDATE()), «hoy» CAST(GETDATE() AS date).
   Números y montos: valorNumero. Nunca compares valor (texto) como fecha o número.
 - Un campo «falta» cuando valor IS NULL (motivoSinValor lo dice); un documento con campos corregidos tiene camposCorregidos > 0 (o corregido = 1
@@ -1104,6 +1104,31 @@ def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | 
     return cte + sql[: de[0].end()] + f" JOIN {PIVOTE} ON {PIVOTE}._doc = {quien}.documento" + sql[de[0].end() :]
 
 
+#: `campo LIKE '…'` (con alias, NOT o N, o sin ellos) en el SQL enmascarado: el texto del literal queda en blanco y se lee del original. Solo `campo`
+#: lleva índices de grupo; en `valor LIKE '%75[%]%'` el `[%]` es un «%» de verdad.
+_LIKE_LITERAL = re.compile(r"(?<![A-Za-z0-9_\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s+(?:NOT\s+)?LIKE\s+N?'", re.I)
+#: El índice de un grupo pegado a su llave dentro de un patrón de LIKE: `beneficiarios[%]`, `socios[_]`, `socios[2]`, seguido de `.`, `%` o el final.
+_INDICE_DE_GRUPO = re.compile(r"(?<=[A-Za-z0-9_])\[(%|_|\d+)\](?=[.%]|$)")
+
+
+def corchetes_de_grupo(sql: str) -> str:
+    """NEX-638 «BS-13»: en LIKE, `[` abre una lista de caracteres, así que `campo LIKE 'beneficiarios[%].nombre'` busca un «%» literal y no coincide
+    con `beneficiarios[1].nombre`: la consulta corre, trae un renglón por beneficiario y el nombre y el porcentaje salen vacíos. Así lo decían hasta
+    el 2026-12-08 las instrucciones (`'<grupo>[%].<subcampo>'`), aunque los ejemplos ya lo escribían bien (`'socios[[]%].nombre'`). Aquí se escapa
+    el corchete de un índice pegado a una llave (`[[]%]`, `[[]2]`) en cada `campo LIKE '…'`. No toca `campo = 'socios[2].nombre'` (en un = el
+    corchete es literal), ni lo ya escapado, ni un LIKE sobre otra columna (`valor LIKE '%75[%]%'` busca «75%»), ni un `ESCAPE`."""
+    mascara = _enmascarar(sql)
+    partes, desde = [], 0
+    for m in _LIKE_LITERAL.finditer(mascara):
+        abre = m.end()
+        cierra = mascara.find("'", abre)
+        if cierra < 0:
+            break
+        partes += [sql[desde:abre], _INDICE_DE_GRUPO.sub(r"[[]\1]", sql[abre:cierra])]
+        desde = cierra
+    return "".join(partes) + sql[desde:]
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -1158,7 +1183,7 @@ def revisar(sql: object) -> str:
         sin_sentido = None
     if sin_sentido:
         raise ConsultaInvalida(sin_sentido)
-    return limpia
+    return corchetes_de_grupo(limpia)
 
 
 # ── El modelo ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
