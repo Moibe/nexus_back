@@ -19,6 +19,10 @@ que estas rutas exijan en un encabezado (y que Monitor pida tecleada), o apagar 
 Crear (`USER_CREATED`), regenerar la contraseña (`INVITATION_REISSUED`), restablecerla (`PASSWORD_RESET_BY_ADMIN`) y retirar
 (`USER_DELETED`) dejan rastro con `actor: "monitor"` y qué pasó con el correo. Nunca la contraseña.
 
+Crear el administrador de una organización (`POST /cuentas`, 2026-12-08, Moibe: «desde aquí quiero también poder crear admins normales
+(no superadmins)»): en una organización que ya existe o en una nueva, que se crea con él. Eligió que el alta quede A NOMBRE de un
+superadmin (para que salga bajo su fila); la bitácora lo dice con `via: "monitor"`, para que se sepa que no fue desde la plataforma.
+
 Restablecer (`POST /{guid}/restablecer-contrasena` y `/cuentas/{guid}/restablecer-contrasena`, 2026-11-26, Moibe: «podría poder ver
 los passwords de las cuentas con un ojito por si ya las olvidé?»): verla no se puede, se guarda como hash argon2id. Se reemplaza por
 una temporal, aunque la cuenta ya haya hecho su primer acceso, y la cuenta vuelve a él.
@@ -65,6 +69,18 @@ class NuevoAdmin(BaseModel):
     nombre: str = Field(..., max_length=100)
     apellidos: str = Field(..., max_length=100)
     enviarCorreo: bool = Field(True, description="Mandar la bienvenida con los accesos. `false` equivale a `--sin-correo`.")
+
+
+class NuevaCuenta(BaseModel):
+    """El administrador de una organización, creado desde Monitor (ver `crear_cuenta`)."""
+
+    email: str = Field(..., max_length=200)
+    nombre: str = Field(..., max_length=100)
+    apellidos: str = Field(..., max_length=100)
+    organizacion: str | None = Field(None, max_length=64, description="El guid de una organización ACTIVA que ya existe.")
+    organizacionNueva: str | None = Field(None, max_length=200, description="El nombre de una organización nueva, que se crea con esta cuenta.")
+    aNombreDe: str = Field(..., max_length=64, description="El guid del administrador de plataforma ACTIVO a cuyo nombre queda el alta.")
+    enviarCorreo: bool = Field(True, description="Mandar la bienvenida con los accesos.")
 
 
 def _estado(u: dict) -> str:
@@ -119,7 +135,15 @@ def _creados_por_actor() -> dict[str, list[dict]]:
             r = retiros.get(guid, {})
             cuenta = {"email": r.get("email") or r.get("correo"), "nombre": None, "apellidos": None, "estado": "retirado"}
         salida.setdefault(e["actor"], []).append(
-            {"guid": guid, **cuenta, "rol": e.get("rol"), "organizacion": organizacion, "creadoEn": e.get("en")}
+            {
+                "guid": guid,
+                **cuenta,
+                "rol": e.get("rol"),
+                "organizacion": organizacion,
+                "creadoEn": e.get("en"),
+                # Se dio de alta desde Monitor a nombre de este superadmin (ver `crear_cuenta`), no desde la plataforma.
+                "desdeMonitor": e.get("via") == ACTOR,
+            }
         )
     return salida
 
@@ -342,6 +366,106 @@ def cuenta(guid: str):
         "estado": _estado(u),
         "membresias": membresias,
         "organizacionesSinAdmin": sin_admin,
+    }
+
+
+@router.get(
+    "/organizaciones",
+    tags=["Administradores de plataforma"],
+    summary="Las organizaciones activas, para darles un administrador",
+    description="`guid`, `nombre` y `codigo` de cada organización ACTIVA, por nombre. Las suspendidas o cerradas no salen.",
+)
+def organizaciones():
+    try:
+        todas = tenants_registro.listar()
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    activas = [{"guid": t["guid"], "nombre": t["nombre"], "codigo": t["codigo"]} for t in todas if t["estado"] == "ACTIVE"]
+    return {"organizaciones": sorted(activas, key=lambda t: (t["nombre"].casefold(), t["codigo"] or ""))}
+
+
+def _error(codigo_http: int, codigo: str, mensaje: str) -> HTTPException:
+    return HTTPException(status_code=codigo_http, detail={"codigo": codigo, "mensaje": mensaje})
+
+
+@router.post(
+    "/cuentas",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Administradores de plataforma"],
+    summary="Crear el administrador de una organización (existente o nueva)",
+    description=(
+        "Con `organizacion` (guid de una ACTIVA) le agrega un administrador; con `organizacionNueva` (nombre) crea la organización con "
+        "esta cuenta como su administrador, igual que la plataforma. Uno de los dos, no ambos. Contraseña temporal (se cambia al "
+        "entrar), bienvenida por correo si `enviarCorreo`, y la contraseña se devuelve SIEMPRE. El alta queda en la bitácora "
+        "(`USER_CREATED`) a nombre de `aNombreDe`, un administrador de plataforma activo, con `via: \"monitor\"` para que se sepa que "
+        "no la hizo desde la plataforma. 409 `ya_existe` si el correo ya está registrado; no crea nada."
+    ),
+)
+def crear_cuenta(entrada: NuevaCuenta):
+    existente = (entrada.organizacion or "").strip()
+    nueva = " ".join((entrada.organizacionNueva or "").split())
+    if bool(existente) == bool(nueva):
+        raise _error(status.HTTP_400_BAD_REQUEST, "organizacion_requerida", "Elige una organización existente o escribe el nombre de una nueva (solo una).")
+    try:
+        try:
+            autor = usuarios.por_guid(entrada.aNombreDe)
+        except usuarios.NoEncontrado:
+            autor = None
+        if autor is None or not autor["esAdminPlataforma"] or not autor["activo"]:
+            raise _error(status.HTTP_400_BAD_REQUEST, "a_nombre_de_invalido", "El alta tiene que quedar a nombre de un superadmin activo.")
+        organizacion = None
+        if existente:
+            try:
+                organizacion = tenants_registro.por_guid(existente)
+            except tenants_registro.NoEncontrado as exc:
+                raise _error(status.HTTP_404_NOT_FOUND, "organizacion_no_existe", "Esa organización no existe.") from exc
+            if organizacion["estado"] != "ACTIVE":
+                raise _error(status.HTTP_409_CONFLICT, "organizacion_inactiva", f"«{organizacion['nombre']}» no está activa: no se le pueden dar administradores.")
+
+        temporal = auth.contrasena_temporal()
+        # Primero la cuenta: si el correo ya existe, no se crea la organización nueva a medias (como `organizaciones.crear`).
+        cuenta = usuarios.crear_usuario(
+            entrada.email,
+            entrada.nombre,
+            entrada.apellidos,
+            auth.hash_de(temporal),
+            tenant_guid=organizacion["guid"] if organizacion else None,
+            rol=roles.ADMIN,
+        )
+        if organizacion is None:
+            organizacion = tenants_registro.crear(nueva, admin_guid=cuenta["guid"])
+            usuarios.agregar_membresia(cuenta["guid"], organizacion["guid"], roles.ADMIN)
+            logger.info("Organización creada desde Monitor (slug=%s, admin=%s)", organizacion["slug"], cuenta["guid"])
+    except usuarios.YaExiste as exc:
+        raise _error(status.HTTP_409_CONFLICT, "ya_existe", str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+
+    correo = (
+        invitaciones.enviar_bienvenida(cuenta["email"], cuenta["nombre"], temporal, "admin_organizacion", organizacion["nombre"])
+        if entrada.enviarCorreo
+        else "omitido"
+    )
+    try:
+        auditoria.registrar(
+            auditoria.USER_CREATED,
+            usuario_guid=cuenta["guid"],
+            rol=roles.ADMIN,
+            tenantGuid=organizacion["guid"],
+            actor=autor["guid"],
+            correo=correo,
+            via=ACTOR,
+            organizacionNueva=bool(nueva),
+        )
+    except (ErrorAlmacen, OSError) as exc:
+        logger.warning("No se pudo registrar USER_CREATED en la bitácora de auditoría: %s", exc)
+    return {
+        "cuenta": {"guid": cuenta["guid"], "email": cuenta["email"], "nombre": cuenta["nombre"], "apellidos": cuenta["apellidos"], "estado": _estado(cuenta)},
+        "organizacion": {"guid": organizacion["guid"], "nombre": organizacion["nombre"], "nueva": bool(nueva)},
+        "correo": correo,
+        "contrasenaTemporal": temporal,
     }
 
 
