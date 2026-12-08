@@ -37,6 +37,7 @@ Toda pregunta con organización y texto válidos queda en la bitácora, salga co
 import asyncio
 import logging
 from datetime import date
+from typing import Literal
 
 import pyodbc
 from fastapi import APIRouter, Header, HTTPException, Query, status
@@ -54,6 +55,7 @@ MENSAJE_TARDO = "La consulta tardó demasiado y se canceló. Intenta una pregunt
 MENSAJE_FALLO_CONSULTA = "No se pudo correr la consulta. Intenta preguntar de otra forma."
 _NO_EXISTE = {"codigo": "pregunta_no_existe", "mensaje": "Esa pregunta no existe."}
 _EJEMPLO_NO_EXISTE = {"codigo": "ejemplo_no_existe", "mensaje": "Ese ejemplo no existe."}
+_MOTIVO_SIN_NO = {"codigo": "motivo_sin_no", "mensaje": "El motivo solo va con «No me sirvió»."}
 _NO_VALORABLE = {"codigo": "no_valorable", "mensaje": "Solo se puede valorar o aprobar una respuesta que salió bien."}
 _DEPENDE = {
     "codigo": "depende_de_la_conversacion",
@@ -71,6 +73,9 @@ class Pregunta(BaseModel):
 class Valoracion(BaseModel):
     tenant: str = Field(..., description="La organización")
     util: bool = Field(..., description="¿Te sirvió? true sí, false no")
+    motivo: Literal["no_entendio", "dato_incorrecto", "faltan_datos", "otro"] | None = Field(
+        None, description="NEX-636: por qué no sirvió (opcional, solo con util false): no_entendio, dato_incorrecto, faltan_datos u otro"
+    )
 
 
 class SoloTenant(BaseModel):
@@ -193,17 +198,23 @@ def recientes(
     "/preguntas/{pregunta_id}/valoracion",
     tags=["Búsqueda"],
     summary="«¿Te sirvió?» sobre una respuesta propia",
-    description="Solo quien preguntó, y solo una respuesta que salió bien; se puede cambiar. 404 si no existe o no es suya; 409 `no_valorable` si no salió bien.",
+    description=(
+        "Solo quien preguntó, y solo una respuesta que salió bien; se puede cambiar. Con «No» puede venir `motivo` (NEX-636, opcional): no_entendio, "
+        "dato_incorrecto, faltan_datos u otro; cada valoración lo reemplaza. 404 si no existe o no es suya; 409 `no_valorable` si no salió bien; 422 "
+        "`motivo_sin_no` si trae motivo con «Sí»."
+    ),
 )
 def valorar(pregunta_id: str, entrada: Valoracion, authorization: str | None = Header(default=None)):
     actor = aislamiento.exigir(authorization, entrada.tenant, "busqueda")
+    if entrada.motivo is not None and entrada.util:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=_MOTIVO_SIN_NO)
     try:
-        bitacora.valorar(entrada.tenant, actor.guid, pregunta_id, entrada.util)
+        bitacora.valorar(entrada.tenant, actor.guid, pregunta_id, entrada.util, entrada.motivo)
     except bitacora.NoEncontrada as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE) from exc
     except bitacora.NoValorable as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_NO_VALORABLE) from exc
-    return {"preguntaId": pregunta_id, "util": entrada.util}
+    return {"preguntaId": pregunta_id, "util": entrada.util, "motivo": entrada.motivo}
 
 
 @router.get(
