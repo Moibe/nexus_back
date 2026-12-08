@@ -655,3 +655,135 @@ def tipos_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
                     if f["tipoId"]:
                         resultado[f["publicId"]] = {"id": f["tipoId"], "nombre": f["tipoNombre"], "origen": "clasificacion", "estado": None, "confianza": _numero(f["confianza"])}
     return resultado
+
+
+# ── Verificación de documentos (0027; Moibe, 2026-12-08) ─────────────────────────────────────────────────────────────────────────────────
+
+#: El umbral de un campo que no trae el suyo: el mismo que usa la pantalla de corrección (`umbralDe` del front).
+UMBRAL_POR_OMISION = 75.0
+
+#: Lo que puede decir la columna «Verificación». `None` (no está aquí) = el documento no tiene datos extraídos todavía.
+REQUIERE = "requiere_verificacion"
+VERIFICADO = "verificado"
+VERIFICADO_SIN_SOLICITUD = "verificado_sin_solicitud"
+SIN_PENDIENTES = "sin_pendientes"
+
+
+class SinExtraccion(LookupError):
+    """El documento no tiene una extracción vigente: no hay nada que verificar."""
+
+
+def _pide_revision(valor: Any, confianza: Any, umbral: float | None) -> bool:
+    """¿Un campo pide revisión? Sin valor, o con confianza menor a su umbral (75 si no tiene). Igual que `revisionDeCampos` del front."""
+    if valor is None or valor == "":
+        return True
+    return confianza is not None and float(confianza) < (umbral if umbral is not None else UMBRAL_POR_OMISION)
+
+
+def _nombre_sql(alias: str) -> str:
+    return f"COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF({alias}.firstName, N''), NULLIF({alias}.lastName, N''), NULLIF({alias}.secondLastName, N'')), N''), {alias}.email)"
+
+
+def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
+    """El estado de verificación de varios documentos (ids públicos ya validados), con el cursor abierto."""
+    if not ids:
+        return {}
+    marcas = ", ".join("?" * len(ids))
+    cur.execute(
+        "SELECT d.publicId, v.runId, v.fieldPath, v.valueNormalized, v.valueExtracted, v.confidence, v.isCorrected, v.correctedAt, v.correctedBy "
+        f"FROM nexus.vEntityFactCurrent v JOIN nexus.documents d ON d.documentId = v.documentId WHERE d.tenant = ? AND d.publicId IN ({marcas})",
+        tenant, *ids,
+    )
+    campos = tablas.filas(cur)
+    if not campos:
+        return {}
+    corridas = sorted({c["runId"] for c in campos})
+    cur.execute(
+        "SELECT r.runId, t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId "
+        f"WHERE r.runId IN ({', '.join('?' * len(corridas))})",
+        *corridas,
+    )
+    umbrales = {fila[0]: umbrales_de(fila[1]) for fila in cur.fetchall()}
+    cur.execute(
+        "SELECT d.publicId, x.runId, x.requested, x.verifiedAt, x.verifiedBy, x.nombre FROM nexus.documents d "
+        "CROSS APPLY (SELECT TOP (1) dv.runId, dv.requested, dv.verifiedAt, dv.verifiedBy, " + _nombre_sql("u") + " AS nombre "
+        "FROM nexus.documentVerifications dv LEFT JOIN nexus.users u ON u.guid = dv.verifiedBy WHERE dv.documentId = d.documentId ORDER BY dv.verificationId DESC) x "
+        f"WHERE d.tenant = ? AND d.publicId IN ({marcas})",
+        tenant, *ids,
+    )
+    verificaciones = {f["publicId"]: f for f in tablas.filas(cur)}
+
+    por_documento: dict[str, list[dict]] = {}
+    for c in campos:
+        por_documento.setdefault(c["publicId"], []).append(c)
+    resultado: dict[str, dict] = {}
+    correctores: set[str] = set()
+    for doc, suyos in por_documento.items():
+        corrida = suyos[0]["runId"]
+        u = umbrales.get(corrida, {})
+        umbral = lambda c: u.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0])  # noqa: E731
+        abiertos = [c for c in suyos if not c["isCorrected"] and _pide_revision(c["valueNormalized"], c["confidence"], umbral(c))]
+        resueltos = [c for c in suyos if c["isCorrected"] and _pide_revision(c["valueExtracted"], c["confidence"], umbral(c))]
+        v = verificaciones.get(doc)
+        # Cuántos campos pidieron revisión en esta extracción: los que la siguen pidiendo y los que ya se corrigieron.
+        solicitados = len(abiertos) + len(resueltos)
+        if v and v["runId"] == corrida:
+            resultado[doc] = {"estado": VERIFICADO if v["requested"] else VERIFICADO_SIN_SOLICITUD, "pendientes": len(abiertos),
+                              "verificadoEn": momento(v["verifiedAt"]), "verificadoPor": v["verifiedBy"], "verificadoPorNombre": v["nombre"], "porCorrecciones": False, "solicitados": solicitados}
+        elif abiertos:
+            resultado[doc] = {"estado": REQUIERE, "pendientes": len(abiertos), "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": solicitados}
+        elif resueltos:
+            # Pedía revisión y alguien corrigió TODO lo que la pedía: también está verificado (HU 3: «resolví todos los campos en duda → Revisado»).
+            ultimo = max(resueltos, key=lambda c: c["correctedAt"])
+            correctores.add(ultimo["correctedBy"])
+            resultado[doc] = {"estado": VERIFICADO, "pendientes": 0, "verificadoEn": momento(ultimo["correctedAt"]), "verificadoPor": ultimo["correctedBy"],
+                              "verificadoPorNombre": None, "porCorrecciones": True, "solicitados": solicitados}
+        else:
+            resultado[doc] = {"estado": SIN_PENDIENTES, "pendientes": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": 0}
+    if correctores:
+        lista = sorted(correctores)
+        cur.execute(f"SELECT u.guid, {_nombre_sql('u')} AS nombre FROM nexus.users u WHERE u.guid IN ({', '.join('?' * len(lista))})", *lista)
+        nombres = {str(f[0]).lower(): f[1] for f in cur.fetchall()}
+        for r in resultado.values():
+            if r["porCorrecciones"]:
+                r["verificadoPorNombre"] = nombres.get(str(r["verificadoPor"]).lower())
+    return resultado
+
+
+def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
+    """Para la columna «Verificación» del expediente: por documento, `estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`
+    o `sin_pendientes`), cuántos campos siguen pidiendo revisión (`pendientes`), cuántos la pidieron en esta extracción (`solicitados`, abiertos
+    o ya corregidos) y, si está verificado, cuándo y quién (`verificadoEn`,
+    `verificadoPor`, `verificadoPorNombre`; `porCorrecciones` si quedó verificado porque se corrigió todo lo que pedía revisión, sin «Marcar como
+    verificado»). Un documento sin datos extraídos no aparece. Sin base: `{}`."""
+    ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]
+    if not SQLSERVER_HOST or not ids:
+        return {}
+    tablas = _tablas()
+    resultado: dict[str, dict] = {}
+    with tablas.lectura() as cur:
+        for i in range(0, len(ids), 500):
+            resultado |= _leer_verificacion(tablas, cur, tenant, ids[i : i + 500])
+    return resultado
+
+
+def verificar(tenant: str, documento_id: object, por: str) -> dict:
+    """Da por verificado el documento en su extracción VIGENTE: un renglón nuevo en `documentVerifications` con si se pedía verificación y cuántos
+    campos la pedían. Devuelve el estado como queda. Sin extracción vigente: `SinExtraccion`."""
+    tablas = _tablas()
+    with tablas.transaccion() as cur:
+        documento = _documento(cur, tenant, documento_id)
+        cur.execute("SELECT publicId FROM nexus.documents WHERE documentId = ?", documento)
+        publico = cur.fetchone()[0]
+        antes = _leer_verificacion(tablas, cur, tenant, [publico]).get(publico)
+        if antes is None:
+            raise SinExtraccion(publico)
+        cur.execute("SELECT TOP (1) runId FROM nexus.vEntityFactCurrent WHERE documentId = ?", documento)
+        corrida = cur.fetchone()[0]
+        # «Pedía verificación» si algún campo de esta extracción la pidió, aunque ya se haya corregido: corregir es atender la petición.
+        solicitados = antes["solicitados"]
+        cur.execute(
+            "INSERT INTO nexus.documentVerifications (documentId, runId, requested, pendingFields, verifiedBy) VALUES (?, ?, ?, ?, ?)",
+            documento, corrida, 1 if solicitados else 0, solicitados, por,
+        )
+        return _leer_verificacion(tablas, cur, tenant, [publico])[publico]
