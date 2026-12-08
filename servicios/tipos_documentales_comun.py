@@ -9,6 +9,8 @@ import json
 import re
 from datetime import datetime, timezone
 
+from servicios.esquema import esquema_desde_campos
+
 ESTADOS = ("borrador", "activo", "archivado")
 
 # El id lo usa el clasificador (`normalizar_nombre`, hasta 64 caracteres, [a-z0-9_-]) y Google nombra procesadores con él:
@@ -47,6 +49,14 @@ class NombreRepetido(Exception):
 
     def __init__(self):
         super().__init__("nombre repetido")
+
+
+class TipoActivo(Exception):
+    """Se quiso cambiar la DEFINICIÓN de un tipo que está activo y sigue activo. Ver `exigir_definicion_intacta`. `partes` dice qué cambió."""
+
+    def __init__(self, partes: list[str]):
+        super().__init__("tipo activo")
+        self.partes = partes
 
 
 def clave_de_nombre(nombre: object) -> str:
@@ -93,6 +103,111 @@ def entra_a_un_nombre(nuevo: dict, actual: dict | None) -> bool:
     if actual is None or actual.get("estado") == "archivado":
         return True
     return clave_de_nombre(actual.get("nombre", "")) != clave_de_nombre(nuevo.get("nombre", ""))
+
+
+# ── Un tipo activo no se edita (NEX-640 «BS-15», Moibe, 2026-12-08: «que la API rechace editar un tipo activo») ─────────────────────────
+#
+# La pantalla ya no deja «Editar» un tipo activo: para cambiarlo se desactiva (vuelve a borrador) o se crea una versión nueva, y al volver
+# a activarlo `/procesadores/activar` publica el esquema en Google. La API sí aceptaba un PUT que le cambiara los campos y lo dejara activo,
+# y entonces lo guardado dejaba de ser lo que usan el clasificador y el extractor, sin que nadie lo notara (OBS-02 del reporte del 7-dic).
+#
+# Lo que se protege es la DEFINICIÓN, lo que esos dos usan: el nombre y la descripción (las categorías del clasificador), el esquema que se
+# manda al extractor (`esquema.esquema_desde_campos`: campos, tipos de dato, obligatorio, cardinalidad, valores de lista, subcampos,
+# descripciones y ejemplos), los nombres de los campos (con ellos se guardan los datos extraídos) y qué procesador y versión tiene.
+#
+# Lo demás de un tipo activo se sigue guardando: sus documentos y recortes de ejemplo, la marca «ejemplo documental», el orden, las
+# instrucciones (desde el 2026-11-10 ya no viajan al extractor y la pantalla ya no las ofrece) y el cambio de estado (desactivarlo o crear
+# versión nueva lo regresan a borrador, y AHÍ sí se edita). También quedan fuera, por ahora, el umbral de confianza y la regla de
+# normalización de cada campo: no cambian lo que lee el extractor, y la pantalla, al leer un tipo creado por API, reescribe a su manera los
+# valores que no conoce, así que compararlos rechazaría guardados legítimos (subir un ejemplo).
+#
+# Por esa misma razón los campos se comparan COMO LOS LEE LA PANTALLA (`leerCampo` y `leerSubcampo` de `configuracion.svelte.ts`): sin sus
+# ids, que regenera en cada lectura; sin lo que es solo de captura; y con un tipo de dato que no conoce leído como vacío, que el esquema
+# trata como texto igual que a uno que falte. Así un PUT de la pantalla sobre un tipo activo que solo agrega un ejemplo no cuenta como edición.
+
+_TIPOS_DE_CAMPO = ("texto", "numero", "fecha", "moneda", "booleano", "lista", "grupo")
+_TIPOS_DE_SUBCAMPO = ("texto", "numero", "fecha", "moneda", "booleano")
+
+
+def _texto(valor: object) -> str:
+    return " ".join(valor.split()) if isinstance(valor, str) else ""
+
+
+def _campos_como_los_lee_la_pantalla(campos: object) -> list[dict]:
+    if not isinstance(campos, list):
+        return []
+    salida = []
+    for c in campos:
+        if not isinstance(c, dict):
+            continue
+        tipo = c.get("tipoDato")
+        salida.append(
+            {
+                "nombre": c.get("nombre") if isinstance(c.get("nombre"), str) else "",
+                "tipoDato": tipo if tipo in _TIPOS_DE_CAMPO else "",
+                "valorEstructura": c.get("valorEstructura") if isinstance(c.get("valorEstructura"), str) else "",
+                "descripcion": c.get("descripcion") if isinstance(c.get("descripcion"), str) else "",
+                "obligatorio": c.get("obligatorio") is True,
+                "cardinalidad": "multiple" if c.get("cardinalidad") == "multiple" else "unico",
+                "valoresLista": [v for v in c.get("valoresLista") or [] if isinstance(v, str)] if isinstance(c.get("valoresLista"), list) else [],
+                "subcampos": [
+                    {
+                        "nombre": s.get("nombre") if isinstance(s.get("nombre"), str) else "",
+                        "tipoDato": s.get("tipoDato") if s.get("tipoDato") in _TIPOS_DE_SUBCAMPO else "",
+                        "descripcion": s.get("descripcion") if isinstance(s.get("descripcion"), str) else "",
+                        "obligatorio": s.get("obligatorio") is True,
+                    }
+                    for s in (c.get("subcampos") if isinstance(c.get("subcampos"), list) else [])
+                    if isinstance(s, dict)
+                ],
+            }
+        )
+    return salida
+
+
+def _version(datos: dict) -> int:
+    v = datos.get("version")
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 1
+
+
+def _definicion(datos: dict) -> dict[str, object]:
+    """Las partes de la definición de un tipo, cada una lista para compararse (ver el bloque de arriba)."""
+    nombre, descripcion = _texto(datos.get("nombre")), _texto(datos.get("descripcion"))
+    campos = _campos_como_los_lee_la_pantalla(datos.get("campos"))
+    try:
+        # Sin el nombre ni la descripción del tipo (el esquema los lleva como `displayName` y `description`): esos se comparan aparte, y así
+        # renombrarlo no se reporta también como «los campos».
+        esquema = json.dumps(esquema_desde_campos("", "", campos), sort_keys=True, ensure_ascii=False)
+    except Exception:  # noqa: BLE001 — un esquema que no se arma se compara por sus campos tal cual
+        esquema = json.dumps(campos, sort_keys=True, ensure_ascii=False)
+    return {
+        "el nombre": nombre,
+        "la descripción": descripcion,
+        "los campos": (esquema, [(c["nombre"].strip(), [s["nombre"].strip() for s in c["subcampos"]]) for c in campos]),
+        "el procesador o la versión": (_texto(datos.get("procesadorId")), _texto(datos.get("procesadorVersion")), _version(datos)),
+    }
+
+
+def exigir_definicion_intacta(nuevo: dict, actual: dict | None) -> None:
+    """`TipoActivo` si el tipo ESTÁ activo, se guarda activo y le cambia la definición. `nuevo` y `actual` son los `datos`.
+
+    Crear, guardar un borrador, activarlo (borrador → activo), desactivarlo o archivarlo (activo → otra cosa) no pasan por aquí.
+    """
+    if actual is None or actual.get("estado") != "activo" or nuevo.get("estado") != "activo":
+        return
+    antes, ahora_ = _definicion(actual), _definicion(nuevo)
+    partes = [parte for parte in antes if antes[parte] != ahora_[parte]]
+    if partes:
+        raise TipoActivo(partes)
+
+
+def texto_de_tipo_activo(partes: list[str]) -> str:
+    """El mensaje del 409 `tipo_activo`."""
+    cambio = partes[0] if len(partes) == 1 else ", ".join(partes[:-1]) + " y " + partes[-1]
+    return (
+        f"Este tipo documental está activo y su definición no se puede editar (cambiaba {cambio}). Para cambiarla, desactívalo o crea una "
+        "versión nueva (guárdalo en estado «borrador»), edítalo y vuelve a activarlo."
+    )
 
 
 def ahora() -> str:

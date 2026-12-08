@@ -191,7 +191,10 @@ async def sugerir_descripcion_con_documentos(
         "antes, responde 409 `conflicto` con `revisionActual`: hay que volver a leerlo y no se pisa nada. El nombre es único en la "
         "organización (sin distinguir mayúsculas ni espacios de más; los archivados no cuentan): crear, renombrar o desarchivar un "
         "tipo con el nombre de otro responde 409 `ya_existe`. Guardar sin tocar el nombre no choca, aunque ya hubiera un duplicado "
-        "de antes de esta regla. Devuelve el tipo con su revisión nueva."
+        "de antes de esta regla. Un tipo `activo` que se guarda `activo` no puede cambiar su definición (nombre, descripción, campos, "
+        "procesador o versión): responde 409 `tipo_activo` con `partes` (qué cambiaba). Para editarlo, guárdalo antes en "
+        "`borrador` (desactivarlo o crear versión nueva), edítalo y vuelve a activarlo con `/procesadores/activar`; sus ejemplos, recortes "
+        "y estado sí se guardan estando activo. Devuelve el tipo con su revisión nueva."
     ),
 )
 def guardar(tipo_id: str, entrada: Guardado, authorization: str | None = Header(default=None)):
@@ -215,6 +218,11 @@ def guardar(tipo_id: str, entrada: Guardado, authorization: str | None = Header(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"codigo": "ya_existe", "mensaje": "Ya hay un tipo documental con ese nombre."},
+        ) from exc
+    except registro_tipos.TipoActivo as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"codigo": "tipo_activo", "mensaje": registro_tipos.texto_de_tipo_activo(exc.partes), "partes": exc.partes},
         ) from exc
     except ErrorAlmacen as exc:
         raise almacen_no_disponible(exc) from exc

@@ -27,6 +27,14 @@ puede reusar), y solo se revisa cuando un tipo entra a un nombre —crearse, ren
 la regla se siguen pudiendo guardar sin tocar su nombre (activar, editar la descripción…), y se resuelven renombrando uno. Detalle en
 `tipos_documentales_comun.exigir_nombre_libre`.
 
+## Un tipo activo no se edita (2026-12-08, NEX-640 «BS-15»)
+
+Guardar un tipo que está `activo` y dejarlo `activo` con otra DEFINICIÓN (nombre, descripción, campos, procesador o
+versión) se rechaza con `TipoActivo` (el router contesta 409 `tipo_activo`), igual que la pantalla, que no deja «Editar» un tipo activo.
+Para cambiarlo se guarda en `borrador` (desactivarlo o crear versión nueva), se edita y se vuelve a activar con `/procesadores/activar`.
+Lo demás de un tipo activo se sigue guardando: ejemplos, recortes, «ejemplo documental» y el cambio de estado. Detalle y razones en
+`tipos_documentales_comun.exigir_definicion_intacta`.
+
 ## Ids
 
 Los inventa el cliente (`tipo-` + 32 hexadecimales de un UUID) y el servidor exige que no se repitan EN NINGUNA organización:
@@ -51,7 +59,9 @@ from servicios.tipos_documentales_comun import (  # noqa: F401
     Conflicto,
     NoEncontrado,
     NombreRepetido,
+    TipoActivo,
     TipoInvalido,
+    texto_de_tipo_activo,
 )
 
 
@@ -73,8 +83,8 @@ def guardar(tenant: str, tipo_id: str, datos: object, revision: int, por: str) -
     """Crea (`revision == 0`) o actualiza (`revision` = la que se editó) un tipo.
 
     Devuelve `(el tipo como quedó, el tipo ANTERIOR o None)`; el anterior es para que quien llama anote el cambio de estado.
-    Levanta `TipoInvalido`, `NoEncontrado` (actualizar uno que no es de esta organización), `Conflicto` o `NombreRepetido` (otro
-    tipo de la organización ya se llama así; ver «Nombre único» arriba).
+    Levanta `TipoInvalido`, `NoEncontrado` (actualizar uno que no es de esta organización), `Conflicto`, `NombreRepetido` (otro
+    tipo de la organización ya se llama así; ver «Nombre único» arriba) o `TipoActivo` (ver «Un tipo activo no se edita» arriba).
     """
     return _almacenamiento().guardar(tenant, tipo_id, datos, revision, por)
 
