@@ -18,7 +18,9 @@ llama a Google. Lo que se prueba:
   el modelo no puede responder se dice sin inventar;
 - los fallos: pregunta vacía o larga 400; modelo 429 → 429, 500 → 502, sin JSON → 502; sin credenciales de lectura 503; tiempo máximo → 422 `tardo`; tope de
   renglones → `hayMas`;
-- todas las preguntas de EJEMPLO corren contra la base y las que tienen respuesta conocida la dan.
+- todas las preguntas de EJEMPLO corren contra la base y las que tienen respuesta conocida la dan;
+- NEX-638 «BS-13»: el índice de un grupo en un LIKE se escapa y, al agrupar por fila los subcampos de un grupo, no sale el renglón vacío de lo que no se
+  repite (`solo_filas_del_grupo`, 2026-12-09).
 """
 
 import asyncio
@@ -618,6 +620,67 @@ cols = cuerpo.get("columnas") or []
 tabla = [[f[cols.index("Socio")], f[cols.index("Acciones")]] for f in cuerpo.get("filas") or []] if "Socio" in cols and "Acciones" in cols else None
 rev("por la ruta: ANA 60 y LUIS 40, y la consulta que se enseña es la escapada",
     tabla == [["ANA", 60], ["LUIS", 40]] and "socios[[]%].nombre" in cuerpo.get("consulta", ""), f"{r.status_code} {tabla} {str(cuerpo)[:300]}")
+
+# ── [11] Agrupar por fila sin quitar lo que no se repite ───────────────────────────────────────────────────────────────────────────────
+titulo("11 · al agrupar por fila los subcampos de un grupo, no sale el renglón vacío de lo que no se repite (NEX-638 «BS-13»)")
+# Dev, 2026-12-09: la misma pregunta daba los 4 beneficiarios y 2 renglones vacíos, 3 de 3 veces. El modelo pivoteaba bien los subcampos con
+# `GROUP BY documento, fila`, pero sin quitar lo que no se repite: su fila es NULL y cada documento traía un renglón en el que ningún CASE encontraba nada.
+SIN_FILTRO = ("SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo LIKE 'socios[%].nombre' THEN valor END) AS [Socio], "
+              "MAX(CASE WHEN campo LIKE 'socios[%].acciones' THEN valorNumero END) AS [Acciones] FROM consulta.vDatoExtraido "
+              "WHERE tipoDocumental = 'Acta constitutiva' GROUP BY documento, archivo, fila")
+crudo = consulta.consultar(ORG_A, busqueda.corchetes_de_grupo(SIN_FILTRO))
+rev("sin el ajuste (como estaba): ANA, LUIS y un renglón vacío (el de la razón social)",
+    sorted([[f[2], f[3]] for f in crudo.filas], key=str) == sorted([["ANA", 60], ["LUIS", 40], [None, None]], key=str), str(crudo.filas))
+revisada = busqueda.revisar(SIN_FILTRO)
+rev("revisar le agrega el HAVING con lo que pide",
+    revisada.endswith("GROUP BY documento, archivo, fila HAVING COUNT(CASE WHEN campo LIKE 'socios[[]%].nombre' OR campo LIKE 'socios[[]%].acciones' THEN 1 END) > 0"),
+    revisada)
+ajustada = consulta.consultar(ORG_A, revisada)
+rev("y corre: solo ANA 60 y LUIS 40", sorted([[f[2], f[3]] for f in ajustada.filas]) == [["ANA", 60], ["LUIS", 40]], str(ajustada.filas))
+rev("pasar dos veces por revisar no agrega nada", busqueda.revisar(revisada) == revisada, busqueda.revisar(revisada))
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "¿Quiénes son los socios y cuántas acciones tiene cada uno?", {"consulta": SIN_FILTRO, "explicacion": "", "noSePuede": None})
+cuerpo = r.json() if r.status_code == 200 else {}
+cols = cuerpo.get("columnas") or []
+tabla = sorted([f[cols.index("Socio")], f[cols.index("Acciones")]] for f in cuerpo.get("filas") or []) if "Socio" in cols and "Acciones" in cols else None
+rev("por la ruta: dos renglones, sin el vacío, con una sola llamada al modelo",
+    tabla == [["ANA", 60], ["LUIS", 40]] and "HAVING COUNT(CASE WHEN campo LIKE 'socios[[]%]" in cuerpo.get("consulta", "") and len(llamadas) == antes + 1,
+    f"{r.status_code} {tabla} {len(llamadas) - antes} llamada(s) {str(cuerpo)[:300]}")
+for antes_, despues in (
+    (SIN_FILTRO + " ORDER BY archivo, fila",
+     SIN_FILTRO.replace("[%]", "[[]%]") + " HAVING COUNT(CASE WHEN campo LIKE 'socios[[]%].nombre' OR campo LIKE 'socios[[]%].acciones' THEN 1 END) > 0 ORDER BY archivo, fila"),
+    (SIN_FILTRO + " HAVING MAX(CASE WHEN campo LIKE 'socios[%].acciones' THEN valorNumero END) > 50 ORDER BY fila",
+     SIN_FILTRO.replace("[%]", "[[]%]") + " HAVING (MAX(CASE WHEN campo LIKE 'socios[[]%].acciones' THEN valorNumero END) > 50) AND COUNT(CASE WHEN campo LIKE "
+     "'socios[[]%].nombre' OR campo LIKE 'socios[[]%].acciones' THEN 1 END) > 0 ORDER BY fila"),
+    ("SELECT d.documento, d.fila, MAX(CASE WHEN d.campo LIKE 'socios[[]%].nombre' THEN d.valor END) AS [Socio] FROM consulta.vDatoExtraido d GROUP BY d.documento, d.fila",
+     "SELECT d.documento, d.fila, MAX(CASE WHEN d.campo LIKE 'socios[[]%].nombre' THEN d.valor END) AS [Socio] FROM consulta.vDatoExtraido d GROUP BY d.documento, d.fila "
+     "HAVING COUNT(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN 1 END) > 0"),
+):
+    rev(f"se ajusta: …{antes_[-60:]}", busqueda.revisar(antes_) == despues, busqueda.revisar(antes_))
+    try:
+        corre, detalle = len(consulta.consultar(ORG_A, despues).filas) == (1 if "> 50" in despues else 2), ""
+    except Exception as exc:  # noqa: BLE001
+        corre, detalle = False, str(exc)[:300]
+    rev("  y corre, sin renglones vacíos", corre, detalle)
+ESCAPADA = busqueda.corchetes_de_grupo(SIN_FILTRO)
+for igual, por_que in (
+    (ESCAPADA.replace("GROUP BY", "AND fila IS NOT NULL GROUP BY"), "si el WHERE ya quita lo que no se repite (fila)"),
+    (ESCAPADA.replace("GROUP BY", "AND campo LIKE 'socios[[]%' GROUP BY"), "si el WHERE ya se queda con el grupo (campo)"),
+    (ESCAPADA.replace("GROUP BY documento, archivo, fila", "GROUP BY documento, archivo"), "si no agrupa por fila"),
+    (ESCAPADA.replace("SELECT documento,", "SELECT documento, MAX(CASE WHEN campo = 'razon_social' THEN valor END) AS [Razón social],"),
+     "si también pide un campo que no se repite (vive en el renglón con fila NULL)"),
+    (ESCAPADA.replace("campo LIKE 'socios[[]%].acciones'", "nombreCampo = 'acciones'"), "con nombreCampo (no se sabe si es de un grupo)"),
+    (ESCAPADA.replace("socios[[]%].acciones", "acciones%"), "con un LIKE que no es de un grupo"),
+    (ESCAPADA.replace("campo LIKE 'socios[[]%].acciones'", "campo NOT LIKE 'socios[[]%].acciones'"), "con NOT LIKE"),
+    (ESCAPADA.replace("GROUP BY documento, archivo, fila", "GROUP BY documento, archivo, fila, campo"), "si agrupa también por campo"),
+    ("SELECT v.documento, MAX(CASE WHEN v.campo LIKE 'socios[[]%].nombre' THEN v.valor END) AS [Socio] FROM consulta.vDatoExtraido v "
+     "JOIN consulta.vDocumentoExtraido d ON d.documento = v.documento GROUP BY v.documento, v.fila", "con JOIN"),
+    ("WITH x AS (SELECT * FROM consulta.vDatoExtraido) SELECT documento, MAX(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN valor END) AS [Socio] "
+     "FROM x GROUP BY documento, fila", "con CTE"),
+    ("SELECT documento, MAX(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN valorCorregido END) AS [Socio] FROM consulta.vCorreccion GROUP BY documento, fila",
+     "sobre otra vista"),
+):
+    rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
 
 ARCHIVO_LECTURA.unlink()
 os.rmdir(carpeta)

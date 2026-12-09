@@ -1129,6 +1129,91 @@ def corchetes_de_grupo(sql: str) -> str:
     return "".join(partes) + sql[desde:]
 
 
+#: `campo LIKE '…'` sin NOT, desde la palabra `campo` (el alias, si lo hay, queda antes): el texto del literal se lee del original.
+_CAMPO_LIKE = re.compile(r"campo\s+LIKE\s+N?'", re.I)
+#: El índice de un grupo ya escapado, pegado a su llave: `beneficiario[[]%]`, `socios[[]2]`.
+_INDICE_ESCAPADO = re.compile(r"[A-Za-z0-9_]\[\[\]")
+
+
+def _al_nivel(mascara: str, patron: re.Pattern, desde: int) -> re.Match | None:
+    """La primera coincidencia de `patron` a partir de `desde` que no esté dentro de un paréntesis abierto después de `desde`."""
+    hondo = 0
+    for i in range(desde, len(mascara)):
+        c = mascara[i]
+        if c == "(":
+            hondo += 1
+        elif c == ")":
+            hondo -= 1
+        elif hondo == 0:
+            m = patron.match(mascara, i)
+            if m:
+                return m
+    return None
+
+
+def solo_filas_del_grupo(sql: str) -> str:
+    """NEX-638 «BS-13», los dos renglones vacíos (2026-12-09). «¿Quiénes son los beneficiarios y qué porcentaje le corresponde a cada uno?» se escribe
+    pivoteando los subcampos del grupo por renglón: `MAX(CASE WHEN campo LIKE 'beneficiario[[]%].nombre_completo' THEN valor END)`, lo mismo con
+    `.porcentaje`, y `GROUP BY documento, fila`. En la vista, `fila` es NULL en todo lo que no se repite (el número de póliza, el asegurado…), así que
+    cada documento trae además un renglón con fila NULL en el que ningún CASE encuentra nada, y sale vacío. En dev salían 4 beneficiarios y 2 renglones
+    vacíos, 3 de 3 veces. Aquí se le agrega `HAVING COUNT(CASE WHEN campo LIKE '<lo que pide>' … THEN 1 END) > 0`, para quedarse solo con los renglones
+    en los que hay algo de lo que se pide. Va en el HAVING y no en el WHERE, para no cambiar ningún otro agregado (un COUNT(*) sigue contando lo mismo).
+
+    Es prudente, como las demás: solo toca una consulta de UN SELECT sobre consulta.vDatoExtraido, sin JOIN, sin CTE y sin uniones, que agrupe por `fila`.
+    Su WHERE no debe decir nada de `fila` ni de `campo`: si ya los filtra, no hay renglón de más. Y TODO lo que pide fuera del WHERE tiene que ser
+    `campo LIKE '<grupo>[[]…'`, el subcampo de un grupo. Si pide además un campo que no se repite (`campo = 'numero_poliza'`), ese vive en el renglón con
+    fila NULL y quitarlo perdería el dato; con `nombreCampo` no se sabe si es de un grupo. Cualquier otra consulta la deja como está. Se puede pasar dos
+    veces por aquí: la segunda no agrega nada."""
+    mascara = _enmascarar(sql)
+    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(
+        r"\b(?:JOIN|APPLY|WITH|UNION|EXCEPT|INTERSECT|OPTION|FOR|ROLLUP|CUBE|GROUPING)\b", mascara, re.I
+    ):
+        return sql
+    de = list(_DE_DATOS.finditer(mascara))
+    agrupa = list(re.finditer(r"\bGROUP\s+BY\b", mascara, re.I))
+    if len(de) != 1 or len(agrupa) != 1 or agrupa[0].start() < de[0].end():
+        return sql
+    de, agrupa = de[0], agrupa[0]
+    donde = re.search(r"\bWHERE\b", mascara, re.I)
+    if donde and not de.end() <= donde.start() < agrupa.start():
+        return sql
+    # Una sola fuente: nada de comas entre la vista y lo que sigue.
+    if "," in mascara[de.end() : donde.start() if donde else agrupa.start()]:
+        return sql
+    cierre = _al_nivel(mascara, re.compile(r"\b(?:HAVING|ORDER\s+BY)\b", re.I), agrupa.end())
+    fin = cierre.start() if cierre else len(mascara)
+    if not re.search(r"\bfila\b", mascara[agrupa.end() : fin], re.I) and not re.search(r"\[\s*fila\s*\]", sql[agrupa.end() : fin], re.I):
+        return sql
+    if donde:
+        en_el_where = slice(donde.end(), agrupa.start())
+        if re.search(r"\b(?:fila|campo|nombreCampo)\b", mascara[en_el_where], re.I) or re.search(r"\[\s*(?:fila|campo|nombreCampo)\s*\]", sql[en_el_where], re.I):
+            return sql
+    # Un `[campo]` entre corchetes no se ve en la máscara: con él no se opina.
+    if re.search(r"\[\s*(?:campo|nombreCampo)\s*\]", sql, re.I):
+        return sql
+    patrones: list[str] = []
+    for m in re.finditer(r"\b(?:campo|nombreCampo)\b", mascara, re.I):
+        como = _CAMPO_LIKE.match(mascara, m.start()) if m.group(0).lower() == "campo" else None
+        if not como:
+            return sql
+        abre = como.end() - 1
+        cierra = mascara.find("'", abre + 1)
+        patron = sql[abre + 1 : cierra] if cierra > abre else ""
+        if not _INDICE_ESCAPADO.search(patron):
+            return sql
+        patrones.append(patron)
+    if not patrones:
+        return sql
+    condicion = "COUNT(CASE WHEN " + " OR ".join(f"campo LIKE '{p}'" for p in dict.fromkeys(patrones)) + " THEN 1 END) > 0"
+    if condicion in sql:
+        return sql
+    if cierre and cierre.group(0).upper() == "HAVING":
+        orden = _al_nivel(mascara, re.compile(r"\bORDER\s+BY\b", re.I), cierre.end())
+        hasta = orden.start() if orden else len(sql)
+        return f"{sql[: cierre.end()]} ({sql[cierre.end() : hasta].strip()}) AND {condicion}" + (f" {sql[hasta:]}" if orden else "")
+    return f"{sql[:fin].rstrip()} HAVING {condicion}" + (f" {sql[fin:]}" if fin < len(sql) else "")
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -1183,7 +1268,12 @@ def revisar(sql: object) -> str:
         sin_sentido = None
     if sin_sentido:
         raise ConsultaInvalida(sin_sentido)
-    return corchetes_de_grupo(limpia)
+    limpia = corchetes_de_grupo(limpia)
+    try:
+        return solo_filas_del_grupo(limpia)
+    except Exception:  # noqa: BLE001
+        logger.exception("Búsqueda: solo_filas_del_grupo falló; la consulta sigue sin ese ajuste.")
+        return limpia
 
 
 # ── El modelo ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
