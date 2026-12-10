@@ -6,7 +6,8 @@ Un proceso es un conjunto de reglas y corre sobre un EXPEDIENTE (un conjunto de 
 documentales de la organización son sus entradas (nodos de tipo `tipo-documental`: lo que se dibuja ahí es la declaración de qué documentos
 necesita el proceso del expediente), las reglas son operadores (nodos de tipo
 `operador`: igual (con su casilla `ignorarEscritura`, NEX-579, que solo se guarda si está activada), distinto, contiene, parecido (con su `minimo`, en %), mayor, mayor_igual, menor, menor_igual, entre (el único con TRES entradas:
-valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
+valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
+entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
 pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; y, o, no, implica),
 un `constante` es un valor fijo que se escribe en el lienzo (por ejemplo el «2» de «más de 2 socios») y los cables llevan un campo,
 el documento entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o el resultado de una regla a la entrada

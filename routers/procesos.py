@@ -3,7 +3,7 @@
 Un proceso es un conjunto de reglas que corre sobre un EXPEDIENTE, cualquiera de la organización (Moibe, 2026-11-05: se quitó la liga con un tipo de
 expediente virtual, `datos.tipoExpedienteVirtualId`; si un cliente viejo todavía la manda se IGNORA, no se guarda ni falla, y nunca se devuelve): se arma
 en el lienzo del front con los tipos documentales de la organización como entradas —lo que se dibuja ahí declara qué documentos necesita el proceso del
-expediente— y operadores (igual, distinto, contiene, mayor, menor, listas, existe, tiene_valor, y, o, no, implica) como reglas. Aquí solo se GUARDA ese dibujo:
+expediente— y operadores (igual, distinto, contiene, mayor, menor, fechas (antiguedad, dias_entre), listas, existe, tiene_valor, y, o, no, implica) como reglas. Aquí solo se GUARDA ese dibujo:
 correrlo sobre un expediente con datos reales es de `/ejecuciones`. Desde la `0005`, donde hay base, se guardan en `nexus.processes`.
 
 Todas las rutas van detrás de la llave de servicio y exigen TAMBIÉN el JWT de la persona (HU11): el tenant lo manda la petición y se
