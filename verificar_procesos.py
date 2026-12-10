@@ -346,6 +346,13 @@ try:
         {"id": "operador-10", "type": "operador", "position": {"x": 3100, "y": 10}, "data": {"operador": "igual", "a": "ABC-123-D", "b": "abc123d", "ignorarEscritura": True}},
         {"id": "operador-11", "type": "operador", "position": {"x": 3400, "y": 10}, "data": {"operador": "igual", "a": "x", "b": "y", "ignorarEscritura": False}},
         {"id": "operador-12", "type": "operador", "position": {"x": 3700, "y": 10}, "data": {"operador": "distinto", "a": "x", "b": "y", "ignorarEscritura": True}},
+        # «Fechas con tolerancia» (NEX-646, 2026-12-10): guarda su `tolerancia` en días (0 si no trae); otro operador que la mande no la guarda.
+        {"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3, "c": "no va", "maximo": 5, "hoy": "2026-11-04"}},
+        {"id": "operador-14", "type": "operador", "position": {"x": 4300, "y": 10}, "data": {"operador": "fechas_tolerancia"}},
+        {"id": "operador-15", "type": "operador", "position": {"x": 4600, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 0}},
+        {"id": "operador-16", "type": "operador", "position": {"x": 4900, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 9999}},
+        {"id": "operador-17", "type": "operador", "position": {"x": 5200, "y": 10}, "data": {"operador": "igual", "a": "x", "b": "y", "tolerancia": 3}},
+        {"id": "operador-18", "type": "operador", "position": {"x": 5500, "y": 10}, "data": {"operador": "dias_entre", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3}},
     ]
     listas["aristas"] += [cable("operador-2", "resultado", "operador-3", "a"), cable("constante-1", "valor", "operador-3", "b")]
     p5 = nuevo_id()
@@ -386,6 +393,16 @@ try:
         mal["nodos"] = mal["nodos"] + [{"id": "operador-10", "type": "operador", "position": {"x": 3100, "y": 10}, "data": {"operador": "igual", "ignorarEscritura": malo}}]
         r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
         rev(f"«Igual a» con la casilla en {que}: 400", r.status_code == 400 and "Igual a" in r.text, f"{r.status_code} {r.text[:160]}")
+    rev("«Fechas con tolerancia» guarda su tolerancia, y nada de lo que no es suyo (`c`, máximo, hoy)", datos_de("operador-13") == {"operador": "fechas_tolerancia", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3}, str(datos_de("operador-13")))
+    rev("«Fechas con tolerancia» sin tolerancia guarda 0 (el mismo día)", datos_de("operador-14") == {"operador": "fechas_tolerancia", "a": "", "b": "", "tolerancia": 0}, str(datos_de("operador-14")))
+    rev("«Fechas con tolerancia» acepta los dos extremos: 0 y 9999", datos_de("operador-15")["tolerancia"] == 0 and datos_de("operador-16")["tolerancia"] == 9999, f"{datos_de('operador-15')} {datos_de('operador-16')}")
+    rev("la tolerancia se guarda como número entero, no como texto ni sí/no", type(datos_de("operador-13")["tolerancia"]) is int and type(datos_de("operador-14")["tolerancia"]) is int)
+    rev("otro operador que mande tolerancia no la guarda («Igual a», «Días entre fechas»)", datos_de("operador-17") == {"operador": "igual", "a": "x", "b": "y"} and datos_de("operador-18") == {"operador": "dias_entre", "a": "2026-09-19", "b": "2026-09-21"}, f"{datos_de('operador-17')} {datos_de('operador-18')}")
+    for que, malo in (("-1", -1), ("10000", 10000), ("decimales", 2.5), ("2.0 (número con punto)", 2.0), ("texto", "3"), ("true", True), ("false", False), ("null", None), ("una lista", [3])):
+        mal = proceso("Tolerancia mala")
+        mal["nodos"] = mal["nodos"] + [{"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": malo}}]
+        r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
+        rev(f"«Fechas con tolerancia» con tolerancia {que}: 400", r.status_code == 400 and "Fechas con tolerancia" in r.text and "0 a 9999" in r.text, f"{r.status_code} {r.text[:160]}")
     rev("los cables del valor fijo y del resultado se guardan", {(a["source"], a["sourceHandle"]) for a in d["aristas"]} >= {("operador-2", "resultado"), ("constante-1", "valor")})
     n = proceso("x")
     n["nodos"][2]["data"]["a"] = "x" * 5000

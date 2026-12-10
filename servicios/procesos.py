@@ -7,7 +7,8 @@ documentales de la organización son sus entradas (nodos de tipo `tipo-documenta
 necesita el proceso del expediente), las reglas son operadores (nodos de tipo
 `operador`: igual (con su casilla `ignorarEscritura`, NEX-579, que solo se guarda si está activada), distinto, contiene, parecido (con su `minimo`, en %), mayor, mayor_igual, menor, menor_igual, entre (el único con TRES entradas:
 valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
-entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
+entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; fechas_tolerancia (NEX-646, 2026-12-10), que pasa si
+dos fechas (`a` y `b`) coinciden o se llevan, como máximo, los días de su `tolerancia` (0 si no trae: el mismo día); cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
 pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; y, o, no, implica),
 un `constante` es un valor fijo que se escribe en el lienzo (por ejemplo el «2» de «más de 2 socios») y los cables llevan un campo,
 el documento entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o el resultado de una regla a la entrada
@@ -105,6 +106,10 @@ MAXIMO_ANTIGUEDAD = 3
 TOPE_MAXIMO_ANTIGUEDAD = 9999
 UNIDAD_ANTIGUEDAD = "meses"
 UNIDADES_DE_TIEMPO = ("dias", "meses", "anios")
+#: «Fechas con tolerancia» (NEX-646 «BS-21», 2026-12-10): pasa si las dos fechas coinciden o se llevan, como máximo, `tolerancia` días, sin importar
+#: cuál va primero. Sin ella, 0 (el mismo día, lo más estricto), como el lienzo (`TOLERANCIA_FECHAS` y `TOPE_TOLERANCIA_FECHAS` en reglas.ts).
+TOLERANCIA_FECHAS = 0
+TOPE_TOLERANCIA_FECHAS = 9999
 
 #: Lo que NO se acepta dentro de `datos`: lo pone el servidor.
 _RESERVADAS = frozenset({"revision", "creadoPor", "creadoEn", "modificadoPor", "modificadoEn", "tenant", "meta"})
@@ -252,6 +257,13 @@ def _nodo(n: object) -> dict:
                 raise ProcesoInvalido("La unidad de «Antigüedad contra hoy» debe ser días, meses o años.")
             limpio_datos["maximo"] = maximo
             limpio_datos["unidad"] = unidad
+        if limpio_datos["operador"] == "fechas_tolerancia":
+            # «Fechas con tolerancia» (NEX-646): los días que pueden llevarse las dos fechas. Es parte de la regla, así que se guarda siempre (0 si no
+            # trae); sin esto el servidor la descartaría, como hace con lo demás que no conoce, y la regla volvería a exigir el mismo día al reabrirla.
+            tolerancia = datos.get("tolerancia", TOLERANCIA_FECHAS)
+            if isinstance(tolerancia, bool) or not isinstance(tolerancia, int) or not 0 <= tolerancia <= TOPE_TOLERANCIA_FECHAS:
+                raise ProcesoInvalido(f"La tolerancia de «Fechas con tolerancia» debe ser un número entero de 0 a {TOPE_TOLERANCIA_FECHAS} días.")
+            limpio_datos["tolerancia"] = tolerancia
     return {
         "id": nodo_id,
         "type": n["type"],
