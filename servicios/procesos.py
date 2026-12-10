@@ -8,7 +8,9 @@ necesita el proceso del expediente), las reglas son operadores (nodos de tipo
 `operador`: igual (con su casilla `ignorarEscritura`, NEX-579, que solo se guarda si está activada), distinto, contiene, parecido (con su `minimo`, en %), mayor, mayor_igual, menor, menor_igual, entre (el único con TRES entradas:
 valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
 entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; fechas_tolerancia (NEX-646, 2026-12-10), que pasa si
-dos fechas (`a` y `b`) coinciden o se llevan, como máximo, los días de su `tolerancia` (0 si no trae: el mismo día); cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
+dos fechas (`a` y `b`) coinciden o se llevan, como máximo, los días de su `tolerancia` (0 si no trae: el mismo día); sumar, restar, multiplicar, dividir y
+porcentaje (NEX-647, 2026-12-10), las CUENTAS: operan dos números (`a` y `b`; en porcentaje, `a` es el porcentaje y `b` el valor del que se saca) y entregan
+un número, para compararlo después o encadenarlo a otra cuenta; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
 pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; y, o, no, implica),
 un `constante` es un valor fijo que se escribe en el lienzo (por ejemplo el «2» de «más de 2 socios») y los cables llevan un campo,
 el documento entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o el resultado de una regla a la entrada

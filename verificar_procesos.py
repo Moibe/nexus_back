@@ -353,6 +353,13 @@ try:
         {"id": "operador-16", "type": "operador", "position": {"x": 4900, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 9999}},
         {"id": "operador-17", "type": "operador", "position": {"x": 5200, "y": 10}, "data": {"operador": "igual", "a": "x", "b": "y", "tolerancia": 3}},
         {"id": "operador-18", "type": "operador", "position": {"x": 5500, "y": 10}, "data": {"operador": "dias_entre", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3}},
+        # Las cuentas (NEX-647, 2026-12-10): sumar, restar, multiplicar, dividir y porcentaje. Se guardan como cualquier operador de dos entradas:
+        # sus dos muestras y nada más (ni el número que calcularon, ni `c`, ni la tolerancia, ni el máximo).
+        {"id": "operador-19", "type": "operador", "position": {"x": 5800, "y": 10}, "data": {"operador": "sumar", "a": "$1,000.10", "b": "2,000.20", "resultado": "3000.3", "c": "no va"}},
+        {"id": "operador-20", "type": "operador", "position": {"x": 6100, "y": 10}, "data": {"operador": "restar", "a": "12500000.50", "b": "8250000.25", "tolerancia": 3}},
+        {"id": "operador-21", "type": "operador", "position": {"x": 6400, "y": 10}, "data": {"operador": "multiplicar", "a": "3000.3", "b": "1.16", "maximo": 5, "unidad": "dias"}},
+        {"id": "operador-22", "type": "operador", "position": {"x": 6700, "y": 10}, "data": {"operador": "dividir", "a": "8250000.25", "b": "0", "ignorarEscritura": False}},
+        {"id": "operador-23", "type": "operador", "position": {"x": 7000, "y": 10}, "data": {"operador": "porcentaje", "nombre": "  10 % del contrato  "}},
     ]
     listas["aristas"] += [cable("operador-2", "resultado", "operador-3", "a"), cable("constante-1", "valor", "operador-3", "b")]
     p5 = nuevo_id()
@@ -398,6 +405,12 @@ try:
     rev("«Fechas con tolerancia» acepta los dos extremos: 0 y 9999", datos_de("operador-15")["tolerancia"] == 0 and datos_de("operador-16")["tolerancia"] == 9999, f"{datos_de('operador-15')} {datos_de('operador-16')}")
     rev("la tolerancia se guarda como número entero, no como texto ni sí/no", type(datos_de("operador-13")["tolerancia"]) is int and type(datos_de("operador-14")["tolerancia"]) is int)
     rev("otro operador que mande tolerancia no la guarda («Igual a», «Días entre fechas»)", datos_de("operador-17") == {"operador": "igual", "a": "x", "b": "y"} and datos_de("operador-18") == {"operador": "dias_entre", "a": "2026-09-19", "b": "2026-09-21"}, f"{datos_de('operador-17')} {datos_de('operador-18')}")
+    rev("las cuentas (NEX-647) se guardan con sus dos muestras y nada más: ni lo que calcularon, ni `c`, ni tolerancia, ni máximo, ni la casilla",
+        [datos_de(f"operador-{i}") for i in (19, 20, 21, 22)] == [
+            {"operador": "sumar", "a": "$1,000.10", "b": "2,000.20"}, {"operador": "restar", "a": "12500000.50", "b": "8250000.25"},
+            {"operador": "multiplicar", "a": "3000.3", "b": "1.16"}, {"operador": "dividir", "a": "8250000.25", "b": "0"}],
+        str([datos_de(f"operador-{i}") for i in (19, 20, 21, 22)]))
+    rev("«Porcentaje de» sin muestras las guarda vacías, con su nombre propio (NEX-613) limpio", datos_de("operador-23") == {"operador": "porcentaje", "nombre": "10 % del contrato", "a": "", "b": ""}, str(datos_de("operador-23")))
     for que, malo in (("-1", -1), ("10000", 10000), ("decimales", 2.5), ("2.0 (número con punto)", 2.0), ("texto", "3"), ("true", True), ("false", False), ("null", None), ("una lista", [3])):
         mal = proceso("Tolerancia mala")
         mal["nodos"] = mal["nodos"] + [{"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": malo}}]
