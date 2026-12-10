@@ -1790,12 +1790,17 @@ def _ms(desde: float) -> int:
 #: NEX-644 «BS-19», el resumen (Moibe, 2026-12-10: «construye la ruta fija para resumen»). «Dame un resumen ejecutivo del expediente» devolvía el
 #: renglón general del expediente (nombre, cuántos documentos, último proceso) y no sus datos. Cuatro cambios a las instrucciones del modelo, medidos
 #: con el modelo real, arreglaban el resumen y descomponían otra pregunta. Así que desde un expediente, una pregunta que pide un resumen NO se le hace
-#: al modelo: se contesta con esta consulta, los datos extraídos de sus documentos (los que tienen valor), por tipo documental.
+#: al modelo: se contesta con esta consulta, los datos extraídos de sus documentos (los que tienen valor y no son filas de un grupo), por tipo documental.
 CONSULTA_RESUMEN = (
     "SELECT TOP (200) documento, tipoDocumental AS [Tipo documental], archivo AS [Documento], campo AS [Dato], valor AS [Valor], pagina "
-    "FROM consulta.vDatoExtraido WHERE valor IS NOT NULL ORDER BY tipoDocumental, archivo, fila, campo"
+    "FROM consulta.vDatoExtraido WHERE valor IS NOT NULL AND fila IS NULL ORDER BY tipoDocumental, archivo, campo"
 )
-EXPLICACION_RESUMEN = "Estos son los datos extraídos de los documentos de este expediente, por tipo documental."
+#: Moibe, 2026-12-10 («si, acótalo»): con las filas de los grupos (beneficiarios, coberturas, partidas…) el resumen de EV-A (16 documentos) pasaba del
+#: tope de 200 renglones y salía cortado. Va solo lo que no se repite; lo demás se pregunta aparte, y la explicación lo dice.
+EXPLICACION_RESUMEN = (
+    "Estos son los datos principales extraídos de los documentos de este expediente, por tipo documental. "
+    "Las listas que se repiten dentro de un documento (como beneficiarios o coberturas) no van aquí: pregunta por ellas aparte."
+)
 _PIDE_RESUMEN = re.compile(r"\bresum(?:en|e|eme|ir|ido|a|ame)\b")
 #: Un resumen de otra cosa (de las ejecuciones, de un proceso, de las correcciones) sí se le pregunta al modelo.
 _RESUMEN_DE_OTRA_COSA = re.compile(r"\b(?:ejecuci|ejecut(?!iv)|proces|regla|resultado|correcci|corrig|corregid|falta|historial)")

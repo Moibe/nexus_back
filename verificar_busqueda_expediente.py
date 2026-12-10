@@ -587,6 +587,7 @@ rev("en el de Ana, la CURP sin valor no sale", ra.get("filas") and not any(f[4] 
 cat = [{"nombre": "Carátula", "campos": [{"llave": "numero_de_poliza", "nombre": "Número de póliza"}, {"llave": "cobertura", "nombre": "Cobertura", "subcampos": [{"llave": "suma_asegurada", "nombre": "Suma asegurada"}]}]}]
 con_nombre = busqueda._datos_con_nombre([["d", "Carátula", "a.pdf", "numero_de_poliza", "1", 1], ["d", "Carátula", "a.pdf", "cobertura[2].suma_asegurada", "2", 1], ["d", "Otro", "b.pdf", "rfc", "X", 1]], cat)
 rev("el dato dice el nombre del campo, no su llave (y la fila del grupo)", [f[3] for f in con_nombre] == ["Número de póliza", "Cobertura 2 · Suma asegurada", "rfc"], str(con_nombre))
+rev("solo lo que no se repite: las filas de los grupos quedan fuera (si no, un expediente grande pasa del tope)", "fila IS NULL" in busqueda.CONSULTA_RESUMEN and not any("[" in str(f[3]) or " · " in str(f[3]) for f in filas))
 rev("la explicación lo dice y no hay sugerencias", cuerpo.get("explicacion") == busqueda.EXPLICACION_RESUMEN and cuerpo.get("sugerencias") == [], str(cuerpo.get("explicacion")))
 fila_b = k.execute("SELECT TOP (1) outcome, origin, attempts, sqlText, caseId, inputTokens FROM nexus.searchQuestions ORDER BY questionId DESC").fetchone()
 rev("la bitácora: ok, 0 intentos, la consulta fija, el expediente y 0 tokens", fila_b[0] == "ok" and fila_b[1] == "modelo" and fila_b[2] == 0
