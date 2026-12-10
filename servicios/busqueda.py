@@ -1304,6 +1304,42 @@ def agrupar_por_fila(sql: str) -> str:
     return f"{sql[:fin].rstrip()}, {alias + '.' if alias else ''}fila" + (f" {sql[fin:]}" if fin < len(sql) else "")
 
 
+def pagina_del_pivote(sql: str) -> str:
+    """NEX-644 «BS-19», el renglón de más (2026-12-09, visto en dev ya con `agrupar_por_fila`). La misma pregunta de la cobertura se escribió
+    `SELECT documento, pagina, MAX(CASE …) … GROUP BY documento, pagina, fila`. Los subcampos de una misma fila no siempre traen la misma página
+    (un subcampo sin valor no tiene página), así que agrupar por `pagina` parte la fila en dos renglones: uno con la suma y otro vacío. Aquí la
+    página deja de agrupar: `MAX(pagina) AS pagina` en el SELECT y fuera del GROUP BY; sigue saliendo, que la pantalla la usa para abrir el documento.
+
+    Solo en un pivote (`MAX(CASE WHEN`) de UN SELECT sobre consulta.vDatoExtraido que agrupa por `fila` y por `pagina`, con `pagina` como columna
+    suelta y sin usarla en nada más (ni WHERE ni ORDER BY)."""
+    mascara = _enmascarar(sql)
+    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(r"\b(?:JOIN|APPLY|WITH|UNION|EXCEPT|INTERSECT|DISTINCT)\b", mascara, re.I):
+        return sql
+    de = list(_DE_DATOS.finditer(mascara))
+    agrupa = list(re.finditer(r"\bGROUP\s+BY\b", mascara, re.I))
+    if len(de) != 1 or len(agrupa) != 1 or agrupa[0].start() < de[0].end():
+        return sql
+    de, agrupa = de[0], agrupa[0]
+    if not re.search(r"\bMAX\s*\(\s*CASE\s+WHEN\b", mascara[: de.start()], re.I):
+        return sql
+    cierre = _al_nivel(mascara, re.compile(r"\bHAVING\b|\bORDER\s+BY\b", re.I), agrupa.end())
+    fin = cierre.start() if cierre else len(mascara)
+    lista = mascara[agrupa.end() : fin]
+    if "(" in lista:
+        return sql
+    partes = [x.strip() for x in lista.split(",")]
+    sueltas = [x.split(".")[-1].strip().lower() for x in partes]
+    if "fila" not in sueltas or sueltas.count("pagina") != 1:
+        return sql
+    usos = list(re.finditer(r"\bpagina\b", mascara, re.I))
+    en_select = re.search(r",\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?pagina)\s*(?=,|\s+FROM\b)", mascara[: de.start() + 5], re.I)
+    if len(usos) != 2 or not en_select or usos[0].start() > de.start():
+        return sql
+    resto = ", ".join(x for x, suelta in zip(partes, sueltas) if suelta != "pagina")
+    cola = f"{sql[: agrupa.end()]} {resto}" + (f" {sql[fin:]}" if fin < len(sql) else "")
+    return f"{cola[: en_select.start(1)]}MAX({sql[en_select.start(1) : en_select.end(1)]}) AS pagina{cola[en_select.end(1) :]}"
+
+
 #: `campo = '<grupo>[<índice que no existe>].<subcampo>'`: el índice es una letra (`[n]`, `[i]`), un asterisco o un cero. Las filas empiezan en 1.
 _INDICE_QUE_NO_EXISTE = re.compile(r"^([A-Za-z0-9_.]+)\[(?:[A-Za-z]|\*|0)\](\.[A-Za-z0-9_.]+)$")
 
@@ -1393,6 +1429,10 @@ def revisar(sql: object) -> str:
         limpia = agrupar_por_fila(limpia)
     except Exception:  # noqa: BLE001
         logger.exception("Búsqueda: agrupar_por_fila falló; la consulta sigue sin ese ajuste.")
+    try:
+        limpia = pagina_del_pivote(limpia)
+    except Exception:  # noqa: BLE001
+        logger.exception("Búsqueda: pagina_del_pivote falló; la consulta sigue sin ese ajuste.")
     try:
         return solo_filas_del_grupo(limpia)
     except Exception:  # noqa: BLE001

@@ -735,7 +735,8 @@ for igual, por_que in (
 # La otra forma en que lo escribe el modelo: la columna por nombreCampo y el grupo en el WHERE.
 POR_NOMBRE = ("SELECT documento, pagina, MAX(CASE WHEN nombreCampo = 'nombre' THEN valor END) AS [Socio], MAX(CASE WHEN nombreCampo = 'acciones' THEN valorNumero END) "
               "AS [Acciones] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Acta constitutiva' AND campo LIKE 'socios[[]%].%' GROUP BY documento, pagina")
-rev("con nombreCampo y el grupo en el WHERE: también agrega fila", busqueda.revisar(POR_NOMBRE) == POR_NOMBRE + ", fila", busqueda.revisar(POR_NOMBRE))
+# Desde `pagina_del_pivote` (apartado 14), la página deja de agrupar en el mismo paso.
+rev("con nombreCampo y el grupo en el WHERE: también agrega fila", busqueda.revisar(POR_NOMBRE) == POR_NOMBRE.replace("documento, pagina, MAX", "documento, MAX(pagina) AS pagina, MAX").replace("GROUP BY documento, pagina", "GROUP BY documento, fila"), busqueda.revisar(POR_NOMBRE))
 try:
     fs = consulta.consultar(ORG_A, busqueda.revisar(POR_NOMBRE)).filas
     corre, detalle = sorted([[f[2], f[3]] for f in fs]) == [["ANA", 60], ["LUIS", 40]], str(fs)
@@ -743,7 +744,7 @@ except Exception as exc:  # noqa: BLE001
     corre, detalle = False, str(exc)[:300]
 rev("  y corre: ANA 60 y LUIS 40", corre, detalle)
 VARIOS_LIKE = POR_NOMBRE.replace("campo LIKE 'socios[[]%].%'", "(campo LIKE 'socios[[]%].nombre' OR campo LIKE 'socios[[]%].acciones')")
-rev("con un OR de varios LIKE del mismo grupo en el WHERE: también", busqueda.revisar(VARIOS_LIKE) == VARIOS_LIKE + ", fila", busqueda.revisar(VARIOS_LIKE))
+rev("con un OR de varios LIKE del mismo grupo en el WHERE: también", busqueda.revisar(VARIOS_LIKE) == VARIOS_LIKE.replace("documento, pagina, MAX", "documento, MAX(pagina) AS pagina, MAX").replace("GROUP BY documento, pagina", "GROUP BY documento, fila"), busqueda.revisar(VARIOS_LIKE))
 for igual, por_que in (
     (POR_NOMBRE.replace(" AND campo LIKE 'socios[[]%].%'", ""), "con nombreCampo sin el grupo en el WHERE (no se sabe de qué grupo es)"),
     (POR_NOMBRE.replace("campo LIKE 'socios[[]%].%'", "(campo LIKE 'socios[[]%].%' OR campo = 'razon_social')"), "si el WHERE deja pasar un campo que no es del grupo"),
@@ -775,6 +776,27 @@ for igual, por_que in (
     ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo = 'socios[2].nombre'", "un índice de verdad"),
     ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE valor = 'socios[n].nombre'", "otra columna"),
     ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo = 'razon_social'", "un campo que no se repite"),
+):
+    rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
+
+titulo("14 · en un pivote por fila, la página no agrupa (NEX-644 «BS-19»)")
+# Visto en dev: GROUP BY documento, pagina, fila parte en dos la fila cuyo subcampo sin valor no trae página (un renglón con la suma y otro vacío).
+CON_PAGINA = ("SELECT TOP (200) documento, pagina, MAX(CASE WHEN nombreCampo = 'nombre' THEN valor END) AS [Socio], MAX(CASE WHEN nombreCampo = 'acciones' THEN valor END) AS [Acciones] "
+              "FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Acta constitutiva' AND campo LIKE 'socios[[]%].%' GROUP BY documento, pagina, fila")
+SIN_PAGINA = CON_PAGINA.replace("documento, pagina, MAX(CASE WHEN nombreCampo = 'nombre'", "documento, MAX(pagina) AS pagina, MAX(CASE WHEN nombreCampo = 'nombre'").replace("GROUP BY documento, pagina, fila", "GROUP BY documento, fila")
+rev("la página pasa a MAX(pagina) y sale del GROUP BY", busqueda.revisar(CON_PAGINA) == SIN_PAGINA, busqueda.revisar(CON_PAGINA))
+fs = consulta.consultar(ORG_A, SIN_PAGINA)
+rev("y corre: un renglón por socio, con su columna pagina", sorted(f[2] for f in fs.filas) == ["ANA", "LUIS"] and "pagina" in fs.columnas, f"{fs.columnas} {fs.filas}")
+rev("pasar dos veces no cambia nada", busqueda.revisar(SIN_PAGINA) == SIN_PAGINA, busqueda.revisar(SIN_PAGINA))
+SIN_FILA = CON_PAGINA.replace("GROUP BY documento, pagina, fila", "GROUP BY documento, pagina")
+rev("si faltaba la fila, primero se agrega y luego sale la página", busqueda.revisar(SIN_FILA) == SIN_PAGINA, busqueda.revisar(SIN_FILA))
+CON_ORDEN = CON_PAGINA + " ORDER BY documento"
+rev("respeta el ORDER BY", busqueda.revisar(CON_ORDEN) == SIN_PAGINA + " ORDER BY documento", busqueda.revisar(CON_ORDEN))
+for igual, por_que in (
+    (CON_PAGINA + " ORDER BY pagina", "si la página también ordena"),
+    (CON_PAGINA.replace(" AND campo LIKE", " AND pagina = 2 AND campo LIKE"), "si la página filtra"),
+    ("SELECT documento, pagina, COUNT(*) AS [Datos] FROM consulta.vDatoExtraido GROUP BY documento, pagina, fila", "si no es un pivote"),
+    ("SELECT documento, pagina, MAX(CASE WHEN campo = 'rfc' THEN valor END) AS [RFC] FROM consulta.vDatoExtraido GROUP BY documento, pagina", "si no agrupa por fila"),
 ):
     rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
 
