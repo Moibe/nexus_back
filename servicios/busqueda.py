@@ -81,6 +81,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -1786,6 +1787,51 @@ def _ms(desde: float) -> int:
     return int((time.monotonic() - desde) * 1000)
 
 
+#: NEX-644 «BS-19», el resumen (Moibe, 2026-12-10: «construye la ruta fija para resumen»). «Dame un resumen ejecutivo del expediente» devolvía el
+#: renglón general del expediente (nombre, cuántos documentos, último proceso) y no sus datos. Cuatro cambios a las instrucciones del modelo, medidos
+#: con el modelo real, arreglaban el resumen y descomponían otra pregunta. Así que desde un expediente, una pregunta que pide un resumen NO se le hace
+#: al modelo: se contesta con esta consulta, los datos extraídos de sus documentos (los que tienen valor), por tipo documental.
+CONSULTA_RESUMEN = (
+    "SELECT TOP (200) documento, tipoDocumental AS [Tipo documental], archivo AS [Documento], campo AS [Dato], valor AS [Valor], pagina "
+    "FROM consulta.vDatoExtraido WHERE valor IS NOT NULL ORDER BY tipoDocumental, archivo, fila, campo"
+)
+EXPLICACION_RESUMEN = "Estos son los datos extraídos de los documentos de este expediente, por tipo documental."
+_PIDE_RESUMEN = re.compile(r"\bresum(?:en|e|eme|ir|ido|a|ame)\b")
+#: Un resumen de otra cosa (de las ejecuciones, de un proceso, de las correcciones) sí se le pregunta al modelo.
+_RESUMEN_DE_OTRA_COSA = re.compile(r"\b(?:ejecuci|ejecut(?!iv)|proces|regla|resultado|correcci|corrig|corregid|falta|historial)")
+_FILA_DE_GRUPO = re.compile(r"^(.+)\[(\d+)\]\.(.+)$")
+
+
+def pide_resumen(pregunta: str) -> bool:
+    """¿La pregunta pide un resumen del expediente (de sus datos)? Sin acentos ni mayúsculas: «Dame un resumen ejecutivo», «Resúmeme el expediente»."""
+    plano = "".join(c for c in unicodedata.normalize("NFD", pregunta.lower()) if unicodedata.category(c) != "Mn")
+    return bool(_PIDE_RESUMEN.search(plano)) and not _RESUMEN_DE_OTRA_COSA.search(plano)
+
+
+def _datos_con_nombre(filas: list[list], catalogo: list[dict]) -> list[list]:
+    """En las filas de CONSULTA_RESUMEN, la llave del campo (columna 3) por el nombre que ve la gente: `suma_asegurada` → «Suma asegurada»,
+    `cobertura[2].suma_asegurada` → «Cobertura 2 · Suma asegurada». El tipo documental (columna 1) dice de qué catálogo es. Sin nombre, queda la llave."""
+    nombres: dict[tuple[str, str], str] = {}
+    for t in catalogo:
+        for c in t.get("campos") or []:
+            nombres[(t.get("nombre") or "", str(c.get("llave") or ""))] = str(c.get("nombre") or "")
+            for s in c.get("subcampos") or []:
+                nombres[(t.get("nombre") or "", f"{c.get('llave')}.{s.get('llave')}")] = str(s.get("nombre") or "")
+    salida = []
+    for fila in filas:
+        fila = list(fila)
+        tipo, llave = str(fila[1] or ""), str(fila[3] or "")
+        grupo = _FILA_DE_GRUPO.match(llave)
+        if grupo:
+            del_grupo = nombres.get((tipo, grupo.group(1))) or grupo.group(1)
+            sub = nombres.get((tipo, f"{grupo.group(1)}.{grupo.group(3)}")) or nombres.get((tipo, f"{grupo.group(1)}.{grupo.group(1)}.{grupo.group(3)}")) or grupo.group(3)
+            fila[3] = f"{del_grupo} {grupo.group(2)} · {sub}"
+        else:
+            fila[3] = nombres.get((tipo, llave)) or llave
+        salida.append(fila)
+    return salida
+
+
 async def _responder(
     tenant: str, pregunta: str, clave: str, registro: dict, historial: list[dict] | None = None, expediente: dict | None = None
 ) -> Respuesta:
@@ -1801,6 +1847,21 @@ async def _responder(
     registro["huella"] = hashlib.sha256(texto_catalogo.encode("utf-8")).hexdigest()
     # NEX-612: desde un expediente, la conexión lo fija (todas las vistas solo traen lo suyo).
     fijado = expediente["id"] if expediente else None
+
+    # NEX-644: el resumen del expediente no se le pregunta al modelo (ver CONSULTA_RESUMEN). En la bitácora queda como origen «modelo» con 0 intentos:
+    # el CHECK de la columna solo admite modelo, ejemplo y anterior, y esto no reusa nada.
+    if fijado is not None and pide_resumen(pregunta):
+        tiempos["preparar"] = _ms(t_preparar)
+        t_base = time.monotonic()
+        r = await asyncio.to_thread(lambda: consulta.consultar(tenant, CONSULTA_RESUMEN, expediente=fijado))
+        tiempos["base"] = _ms(t_base)
+        registro.update(origen="modelo", consulta=CONSULTA_RESUMEN, explicacion=EXPLICACION_RESUMEN, renglones=len(r.filas), hayMas=r.hay_mas,
+                        msBase=r.milisegundos, sugerencias=[])
+        respuesta = _respuesta_de(r, CONSULTA_RESUMEN, EXPLICACION_RESUMEN, 0, "modelo", None, [])
+        respuesta.filas = _datos_con_nombre(respuesta.filas, catalogo)
+        respuesta.aviso = aviso_sin_renglones(CONSULTA_RESUMEN, expediente) if not r.filas else None
+        logger.info("Búsqueda: resumen del expediente por la ruta fija, sin el modelo (%s renglones).", len(r.filas))
+        return respuesta
 
     # La misma pregunta: la misma consulta, sin preguntarle al modelo. Si ya no corre (el esquema cambió), se le pregunta. NEX-611: solo sin preguntas
     # anteriores en la conversación: con ellas, la misma frase puede querer decir otra cosa («¿cuántas tienen campos corregidos?» de las INE de antes).

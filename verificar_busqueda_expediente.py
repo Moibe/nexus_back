@@ -567,6 +567,38 @@ rev("el prompt explica cómo se busca una regla por su nombre", "«Incumple / no
 r = preguntar("¿Qué reglas hay?", None, None, sql("SELECT 1 AS x"), tenant=ORG_B, bearer=b_admin)
 rev("…y otra organización nunca ve esos nombres", "Vigencia de la INE" not in llamadas[-1] and "RFC del cliente" not in llamadas[-1])
 
+titulo("9 · el resumen del expediente va por la ruta fija, sin el modelo (NEX-644 «BS-19»)")
+for frase, pide in (
+    ("Dame un resumen ejecutivo del expediente", True), ("Resúmeme el expediente", True), ("RESUMEN", True), ("¿Me puedes resumir los datos?", True),
+    ("Dame un resumen de las ejecuciones", False), ("Resumen del último proceso", False), ("¿Qué reglas no pasaron? Resume", False),
+    ("¿Cuántos documentos tiene?", False), ("¿Quién presume de algo?", False),
+):
+    rev(f"pide_resumen({frase!r}) = {pide}", busqueda.pide_resumen(frase) is pide)
+n_llamadas, antes = len(llamadas), cuantas_preguntas()
+r = preguntar("Dame un resumen ejecutivo del expediente", E_JUAN)
+cuerpo = r.json() if r.status_code == 200 else {}
+rev("desde el expediente de Juan: 200, sin llamar al modelo, y se anota", r.status_code == 200 and len(llamadas) == n_llamadas and cuantas_preguntas() == antes + 1, r.text[:300])
+rev("las columnas son las de los datos, no las del expediente", cuerpo.get("columnas") == ["documento", "Tipo documental", "Documento", "Dato", "Valor", "pagina"], str(cuerpo.get("columnas")))
+filas = cuerpo.get("filas") or []
+rev("trae datos, todos con valor y todos de documentos de Juan", bool(filas) and all(f[4] is not None for f in filas) and {f[0] for f in filas} == {D_INE_JUAN}, str(filas)[:400])
+rev("los dos datos de su INE, con su valor", "PEJJ900101HDFXXX01" in [f[4] for f in filas] and len(filas) == 2, str(filas)[:400])
+ra = preguntar("Resúmeme el expediente", E_ANA).json()
+rev("en el de Ana, la CURP sin valor no sale", ra.get("filas") and not any(f[4] is None for f in ra["filas"]) and "ANA LOPEZ" in [f[4] for f in ra["filas"]], str(ra.get("filas"))[:400])
+cat = [{"nombre": "Carátula", "campos": [{"llave": "numero_de_poliza", "nombre": "Número de póliza"}, {"llave": "cobertura", "nombre": "Cobertura", "subcampos": [{"llave": "suma_asegurada", "nombre": "Suma asegurada"}]}]}]
+con_nombre = busqueda._datos_con_nombre([["d", "Carátula", "a.pdf", "numero_de_poliza", "1", 1], ["d", "Carátula", "a.pdf", "cobertura[2].suma_asegurada", "2", 1], ["d", "Otro", "b.pdf", "rfc", "X", 1]], cat)
+rev("el dato dice el nombre del campo, no su llave (y la fila del grupo)", [f[3] for f in con_nombre] == ["Número de póliza", "Cobertura 2 · Suma asegurada", "rfc"], str(con_nombre))
+rev("la explicación lo dice y no hay sugerencias", cuerpo.get("explicacion") == busqueda.EXPLICACION_RESUMEN and cuerpo.get("sugerencias") == [], str(cuerpo.get("explicacion")))
+fila_b = k.execute("SELECT TOP (1) outcome, origin, attempts, sqlText, caseId, inputTokens FROM nexus.searchQuestions ORDER BY questionId DESC").fetchone()
+rev("la bitácora: ok, 0 intentos, la consulta fija, el expediente y 0 tokens", fila_b[0] == "ok" and fila_b[1] == "modelo" and fila_b[2] == 0
+    and fila_b[3] == busqueda.CONSULTA_RESUMEN and fila_b[4] == E_ANA and not fila_b[5], str(tuple(fila_b)))
+r = preguntar("Dame un resumen", E_VACIO)
+rev("un expediente sin documentos: 0 renglones y el aviso", r.status_code == 200 and r.json().get("filas") == [] and r.json().get("aviso") == busqueda.AVISO_SIN_DOCUMENTOS, r.text[:300])
+r = preguntar("Dame un resumen de las ejecuciones", E_JUAN, None, sql("SELECT proceso FROM consulta.vEjecucion"))
+rev("un resumen de las ejecuciones sí se le pregunta al modelo", r.status_code == 200 and len(llamadas) == n_llamadas + 1, r.text[:200])
+n_llamadas = len(llamadas)
+r = preguntar("Dame un resumen ejecutivo", None, None, sql("SELECT COUNT(*) AS [Documentos] FROM consulta.vDocumentoExtraido"))
+rev("desde el Módulo de uso (sin expediente) también se le pregunta al modelo", r.status_code == 200 and len(llamadas) == n_llamadas + 1, r.text[:200])
+
 print()
 print("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)")
 sys.exit(1 if fallos else 0)
