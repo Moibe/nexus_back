@@ -21,6 +21,8 @@ llama a Google. Lo que se prueba:
 - todas las preguntas de EJEMPLO corren contra la base y las que tienen respuesta conocida la dan;
 - NEX-638 «BS-13»: el índice de un grupo en un LIKE se escapa y, al agrupar por fila los subcampos de un grupo, no sale el renglón vacío de lo que no se
   repite (`solo_filas_del_grupo`, 2026-12-09).
+- NEX-644 «BS-19»: dos subcampos de un grupo pivoteados sin agrupar por fila salen un renglón por fila (`agrupar_por_fila`), y un índice que no existe
+  (`[n]`, `[0]`) se entiende como cualquier fila (`indice_que_no_existe`) (2026-12-09).
 """
 
 import asyncio
@@ -666,7 +668,6 @@ ESCAPADA = busqueda.corchetes_de_grupo(SIN_FILTRO)
 for igual, por_que in (
     (ESCAPADA.replace("GROUP BY", "AND fila IS NOT NULL GROUP BY"), "si el WHERE ya quita lo que no se repite (fila)"),
     (ESCAPADA.replace("GROUP BY", "AND campo LIKE 'socios[[]%' GROUP BY"), "si el WHERE ya se queda con el grupo (campo)"),
-    (ESCAPADA.replace("GROUP BY documento, archivo, fila", "GROUP BY documento, archivo"), "si no agrupa por fila"),
     (ESCAPADA.replace("SELECT documento,", "SELECT documento, MAX(CASE WHEN campo = 'razon_social' THEN valor END) AS [Razón social],"),
      "si también pide un campo que no se repite (vive en el renglón con fila NULL)"),
     (ESCAPADA.replace("campo LIKE 'socios[[]%].acciones'", "nombreCampo = 'acciones'"), "con nombreCampo (no se sabe si es de un grupo)"),
@@ -679,6 +680,101 @@ for igual, por_que in (
      "FROM x GROUP BY documento, fila", "con CTE"),
     ("SELECT documento, MAX(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN valorCorregido END) AS [Socio] FROM consulta.vCorreccion GROUP BY documento, fila",
      "sobre otra vista"),
+):
+    rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
+
+titulo("12 · dos subcampos del mismo grupo pivoteados sin agrupar por fila: sale un renglón por fila, no todas aplastadas (NEX-644 «BS-19»)")
+# Dev, 2026-12-09: «¿Cuál es la cobertura y la suma asegurada?» agrupaba solo por documento; la carátula trae dos coberturas y salía un renglón con el
+# MAX de cada columna (el nombre de una y la suma que fuera).
+APLASTADA = SIN_FILTRO.replace("GROUP BY documento, archivo, fila", "GROUP BY documento, archivo")
+crudo = consulta.consultar(ORG_A, busqueda.corchetes_de_grupo(APLASTADA))
+rev("sin el ajuste (como estaba): un solo renglón con el MAX de cada columna", [[f[2], f[3]] for f in crudo.filas] == [["LUIS", 60]], str(crudo.filas))
+revisada = busqueda.revisar(APLASTADA)
+rev("revisar agrega fila al GROUP BY (y el HAVING del apartado 11)",
+    revisada.endswith("GROUP BY documento, archivo, fila HAVING COUNT(CASE WHEN campo LIKE 'socios[[]%].nombre' OR campo LIKE 'socios[[]%].acciones' THEN 1 END) > 0"),
+    revisada)
+ajustada = consulta.consultar(ORG_A, revisada)
+rev("y corre: ANA 60 y LUIS 40, cada uno en su renglón", sorted([[f[2], f[3]] for f in ajustada.filas]) == [["ANA", 60], ["LUIS", 40]], str(ajustada.filas))
+rev("pasar dos veces por revisar no agrega nada", busqueda.revisar(revisada) == revisada, busqueda.revisar(revisada))
+con_orden = busqueda.revisar(APLASTADA + " ORDER BY archivo")
+rev("con ORDER BY: fila entra antes del ORDER BY", " GROUP BY documento, archivo, fila HAVING " in con_orden and con_orden.endswith(" ORDER BY archivo"), con_orden)
+con_alias = busqueda.revisar("SELECT d.documento, MAX(CASE WHEN d.campo LIKE 'socios[[]%].nombre' THEN d.valor END) AS [Socio], "
+                             "MAX(CASE WHEN d.campo LIKE 'socios[[]%].acciones' THEN d.valorNumero END) AS [Acciones] FROM consulta.vDatoExtraido d GROUP BY d.documento")
+rev("con alias: agrupa por d.fila", " GROUP BY d.documento, d.fila HAVING " in con_alias, con_alias)
+try:
+    corre, detalle = len(consulta.consultar(ORG_A, con_alias).filas) == 2, ""
+except Exception as exc:  # noqa: BLE001
+    corre, detalle = False, str(exc)[:300]
+rev("  y corre: dos renglones", corre, detalle)
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "¿Cuáles son los socios y sus acciones?", {"consulta": APLASTADA, "explicacion": "", "noSePuede": None})
+cuerpo = r.json() if r.status_code == 200 else {}
+cols = cuerpo.get("columnas") or []
+tabla = sorted([f[cols.index("Socio")], f[cols.index("Acciones")]] for f in cuerpo.get("filas") or []) if "Socio" in cols and "Acciones" in cols else None
+rev("por la ruta: dos renglones, con una sola llamada al modelo", tabla == [["ANA", 60], ["LUIS", 40]] and len(llamadas) == antes + 1,
+    f"{r.status_code} {tabla} {len(llamadas) - antes} llamada(s) {str(cuerpo)[:300]}")
+APL = busqueda.corchetes_de_grupo(APLASTADA)
+UNA = "MAX(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN valor END) AS [Socio], "
+for igual, por_que in (
+    (APL.replace(UNA, ""), "con un solo subcampo (puede querer el mayor)"),
+    (APL.replace("MAX(CASE WHEN campo LIKE 'socios[[]%].acciones' THEN valorNumero END)", "SUM(CASE WHEN campo LIKE 'socios[[]%].acciones' THEN valorNumero END)"),
+     "con un SUM sobre el grupo (ese sí junta las filas)"),
+    (APL.replace("SELECT documento,", "SELECT documento, COUNT(*) AS [Campos],"), "si hay otro agregado"),
+    (APL.replace("SELECT documento,", "SELECT documento, MAX(CASE WHEN campo = 'razon_social' THEN valor END) AS [Razón social],"),
+     "si también pide un campo que no se repite"),
+    (APL.replace("socios[[]%].acciones", "apoderados[[]%].nombre"), "con subcampos de grupos distintos"),
+    (APL.replace("socios[[]%].acciones", "socios[[]2].acciones"), "si pide una fila en particular"),
+    (APL.replace("campo LIKE 'socios[[]%].acciones'", "nombreCampo = 'acciones'"), "con nombreCampo"),
+    (APL + " HAVING MAX(CASE WHEN campo LIKE 'socios[[]%].acciones' THEN valorNumero END) > 50", "si ya trae HAVING"),
+    (APL.replace("GROUP BY", "AND campo LIKE 'socios[[]%' GROUP BY"), "si el WHERE filtra campo"),
+    (APL.replace("MAX(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN valor END)", "MAX(CASE WHEN campo LIKE 'socios[[]%].nombre' THEN UPPER(valor) END)"),
+     "si la columna no es el valor tal cual"),
+):
+    rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
+
+# La otra forma en que lo escribe el modelo: la columna por nombreCampo y el grupo en el WHERE.
+POR_NOMBRE = ("SELECT documento, pagina, MAX(CASE WHEN nombreCampo = 'nombre' THEN valor END) AS [Socio], MAX(CASE WHEN nombreCampo = 'acciones' THEN valorNumero END) "
+              "AS [Acciones] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Acta constitutiva' AND campo LIKE 'socios[[]%].%' GROUP BY documento, pagina")
+rev("con nombreCampo y el grupo en el WHERE: también agrega fila", busqueda.revisar(POR_NOMBRE) == POR_NOMBRE + ", fila", busqueda.revisar(POR_NOMBRE))
+try:
+    fs = consulta.consultar(ORG_A, busqueda.revisar(POR_NOMBRE)).filas
+    corre, detalle = sorted([[f[2], f[3]] for f in fs]) == [["ANA", 60], ["LUIS", 40]], str(fs)
+except Exception as exc:  # noqa: BLE001
+    corre, detalle = False, str(exc)[:300]
+rev("  y corre: ANA 60 y LUIS 40", corre, detalle)
+VARIOS_LIKE = POR_NOMBRE.replace("campo LIKE 'socios[[]%].%'", "(campo LIKE 'socios[[]%].nombre' OR campo LIKE 'socios[[]%].acciones')")
+rev("con un OR de varios LIKE del mismo grupo en el WHERE: también", busqueda.revisar(VARIOS_LIKE) == VARIOS_LIKE + ", fila", busqueda.revisar(VARIOS_LIKE))
+for igual, por_que in (
+    (POR_NOMBRE.replace(" AND campo LIKE 'socios[[]%].%'", ""), "con nombreCampo sin el grupo en el WHERE (no se sabe de qué grupo es)"),
+    (POR_NOMBRE.replace("campo LIKE 'socios[[]%].%'", "(campo LIKE 'socios[[]%].%' OR campo = 'razon_social')"), "si el WHERE deja pasar un campo que no es del grupo"),
+    (POR_NOMBRE.replace("campo LIKE 'socios[[]%].%'", "(campo LIKE 'socios[[]%].%' OR tipoDocumental = 'INE')"), "si el WHERE abre otra puerta con un OR"),
+    (POR_NOMBRE.replace("campo LIKE 'socios[[]%].%'", "(campo LIKE 'socios[[]%].%' OR campo LIKE 'apoderados[[]%].%')"), "si el WHERE junta dos grupos"),
+):
+    rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
+
+titulo("13 · un índice de grupo que no existe ([n], [0]) se entiende como cualquier fila (NEX-644 «BS-19»)")
+# El catálogo dice `campo = '<grupo>[n].<subcampo>'` y el modelo a veces lo copia tal cual, o pone [0]: las filas empiezan en 1 y la columna salía vacía.
+# El catálogo se queda así: medido con el modelo real, decirlo como `campo LIKE '<grupo>[[]%].<subcampo>'` no mejoró (2 de 3 contra 3 de 3).
+CON_CERO = ("SELECT documento, MAX(CASE WHEN campo = 'socios[0].nombre' THEN valor END) AS [Socio], MAX(CASE WHEN campo = 'razon_social' THEN valor END) AS [Razón social] "
+            "FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Acta constitutiva' GROUP BY documento")
+crudo = consulta.consultar(ORG_A, CON_CERO)
+rev("sin el ajuste (como estaba): el socio sale vacío", [f[1] for f in crudo.filas] == [None], str(crudo.filas))
+revisada = busqueda.revisar(CON_CERO)
+rev("revisar lo cambia por cualquier fila del grupo", revisada == CON_CERO.replace("campo = 'socios[0].nombre'", "campo LIKE 'socios[[]%].nombre'"), revisada)
+fs = consulta.consultar(ORG_A, revisada).filas
+rev("y corre: trae un socio y la razón social", len(fs) == 1 and fs[0][1] in ("ANA", "LUIS") and fs[0][2], str(fs))
+rev("pasar dos veces no cambia nada", busqueda.revisar(revisada) == revisada, busqueda.revisar(revisada))
+for antes_, despues in (
+    ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo = 'socios[n].nombre'", "SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[[]%].nombre'"),
+    ("SELECT d.documento, d.valor FROM consulta.vDatoExtraido d WHERE d.campo = N'socios[i].nombre'", "SELECT d.documento, d.valor FROM consulta.vDatoExtraido d WHERE d.campo LIKE N'socios[[]%].nombre'"),
+    ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo='socios[*].nombre'", "SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo LIKE 'socios[[]%].nombre'"),
+):
+    rev(f"se cambia: …{antes_[-40:]}", busqueda.revisar(antes_) == despues, busqueda.revisar(antes_))
+    rev("  y corre: ANA y LUIS", sorted(f[1] for f in consulta.consultar(ORG_A, despues).filas) == ["ANA", "LUIS"])
+for igual, por_que in (
+    ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo = 'socios[2].nombre'", "un índice de verdad"),
+    ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE valor = 'socios[n].nombre'", "otra columna"),
+    ("SELECT documento, valor FROM consulta.vDatoExtraido WHERE campo = 'razon_social'", "un campo que no se repite"),
 ):
     rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
 

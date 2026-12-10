@@ -1214,6 +1214,122 @@ def solo_filas_del_grupo(sql: str) -> str:
     return f"{sql[:fin].rstrip()} HAVING {condicion}" + (f" {sql[fin:]}" if fin < len(sql) else "")
 
 
+#: Lo que va antes y después de la condición de una columna de pivote: MAX(CASE WHEN <condición> THEN valor END).
+_ANTES_DEL_PIVOTE = re.compile(r"\bMAX\s*\(\s*CASE\s+WHEN\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?$", re.I)
+_DESPUES_DEL_PIVOTE = re.compile(r"'\s*THEN\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:valor|valorNumero|valorFecha)\s+END\s*\)", re.I)
+#: `nombreCampo = '…'`, desde la palabra `nombreCampo`.
+_NOMBRE_CAMPO_ES = re.compile(r"nombreCampo\s*=\s*N?'", re.I)
+#: Un grupo pedido en todas sus filas: `cobertura[[]%].suma_asegurada`, `cobertura[[]%].%`. El primer grupo es la llave del grupo.
+_SUBCAMPO_DE_GRUPO = re.compile(r"^([A-Za-z0-9_.]+)\[\[\]%\]\.[A-Za-z0-9_.\[\]%]+$")
+
+
+def agrupar_por_fila(sql: str) -> str:
+    """NEX-644 «BS-19», la cobertura y su suma asegurada (2026-12-09). «¿Cuál es la cobertura y la suma asegurada?» se escribía pivoteando dos
+    subcampos del mismo grupo pero agrupando solo por `documento`: las filas del grupo se aplastan en un renglón y cada columna enseña el MAX de
+    TODAS (la carátula de EV-A trae dos coberturas y salía una, con el nombre de una y quizá la suma de otra). Aquí se agrega `fila` al GROUP BY,
+    para que salga un renglón por fila del grupo; después `solo_filas_del_grupo` quita, si hace falta, el renglón de fila NULL.
+
+    Las dos formas en que el modelo lo escribe (medidas con el modelo real):
+    - `MAX(CASE WHEN campo LIKE 'cobertura[[]%].nombre_de_cobertura' THEN valor END)`, una por columna, sin decir nada de `campo` en el WHERE;
+    - `MAX(CASE WHEN nombreCampo = 'nombre_de_cobertura' THEN valor END)` con el grupo en el WHERE (`campo LIKE 'cobertura[[]%].%'`, o un OR de
+      varios `campo LIKE` del mismo grupo).
+
+    Es prudente: UN SELECT sobre consulta.vDatoExtraido, sin JOIN, CTE, uniones ni HAVING, que no agrupe ya por `fila`. Todo lo que diga de `campo`
+    o `nombreCampo` tiene que ser del MISMO grupo, pedir al menos dos subcampos distintos, cada uno como columna de un pivote, y no puede haber
+    ningún otro agregado: un SUM o un COUNT sobre el grupo SÍ quiere juntar sus filas, y un campo que no se repite vive en la fila NULL. Con un
+    solo subcampo no se opina (puede querer el mayor)."""
+    mascara = _enmascarar(sql)
+    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(
+        r"\b(?:JOIN|APPLY|WITH|UNION|EXCEPT|INTERSECT|OPTION|FOR|ROLLUP|CUBE|GROUPING|HAVING|DISTINCT)\b", mascara, re.I
+    ):
+        return sql
+    de = list(_DE_DATOS.finditer(mascara))
+    agrupa = list(re.finditer(r"\bGROUP\s+BY\b", mascara, re.I))
+    if len(de) != 1 or len(agrupa) != 1 or agrupa[0].start() < de[0].end():
+        return sql
+    de, agrupa = de[0], agrupa[0]
+    donde = re.search(r"\bWHERE\b", mascara, re.I)
+    if donde and not de.end() <= donde.start() < agrupa.start():
+        return sql
+    if "," in mascara[de.end() : donde.start() if donde else agrupa.start()]:
+        return sql
+    cierre = _al_nivel(mascara, re.compile(r"\bORDER\s+BY\b", re.I), agrupa.end())
+    fin = cierre.start() if cierre else len(mascara)
+    if re.search(r"\b(?:fila|campo|nombreCampo)\b", mascara[agrupa.end() : fin], re.I) or "(" in mascara[agrupa.end() : fin]:
+        return sql
+    if re.search(r"\[\s*(?:fila|campo|nombreCampo)\s*\]", sql, re.I):
+        return sql
+    columnas: list[str] = []  # lo que pide cada columna del pivote
+    grupos: set[str | None] = set()
+    en_el_where = 0
+    for m in re.finditer(r"\b(?:fila|campo|nombreCampo)\b", mascara, re.I):
+        palabra = m.group(0).lower()
+        if palabra == "fila" or m.start() > agrupa.start() or de.start() < m.start() < (donde.start() if donde else agrupa.start()):
+            return sql
+        como = (_CAMPO_LIKE if palabra == "campo" else _NOMBRE_CAMPO_ES).match(mascara, m.start())
+        if not como:
+            return sql
+        abre = como.end() - 1
+        cierra = mascara.find("'", abre + 1)
+        if cierra < 0:
+            return sql
+        texto = sql[abre + 1 : cierra]
+        if donde and m.start() > donde.start():
+            # En el WHERE solo vale quedarse con el grupo: campo LIKE '<grupo>[[]%].…'.
+            de_grupo = _SUBCAMPO_DE_GRUPO.match(texto) if palabra == "campo" else None
+            if not de_grupo:
+                return sql
+            grupos.add(de_grupo.group(1).lower())
+            en_el_where += 1
+            continue
+        if not _ANTES_DEL_PIVOTE.search(mascara[: m.start()]) or not _DESPUES_DEL_PIVOTE.match(mascara, cierra):
+            return sql
+        if palabra == "campo":
+            de_grupo = _SUBCAMPO_DE_GRUPO.match(texto)
+            grupos.add(de_grupo.group(1).lower() if de_grupo else None)
+            columnas.append(texto.lower())
+        else:
+            columnas.append("nombreCampo=" + texto.lower())
+    if len(set(columnas)) < 2 or len(grupos) != 1 or None in grupos:
+        return sql
+    # Una columna por nombreCampo solo es del grupo si el WHERE se queda con él; y el WHERE no puede abrir la puerta a otra cosa con un OR.
+    if any(c.startswith("nombreCampo=") for c in columnas) and not en_el_where:
+        return sql
+    if en_el_where and len(re.findall(r"\bOR\b", mascara[donde.end() : agrupa.start()], re.I)) != en_el_where - 1:
+        return sql
+    # Ningún otro agregado: cada función de agregación de la consulta es una de las columnas del pivote.
+    if len(re.findall(r"\b(?:MAX|MIN|SUM|AVG|COUNT|COUNT_BIG|STRING_AGG|STDEV|VAR)\s*\(", mascara, re.I)) != len(columnas):
+        return sql
+    alias = de.group(1)
+    return f"{sql[:fin].rstrip()}, {alias + '.' if alias else ''}fila" + (f" {sql[fin:]}" if fin < len(sql) else "")
+
+
+#: `campo = '<grupo>[<índice que no existe>].<subcampo>'`: el índice es una letra (`[n]`, `[i]`), un asterisco o un cero. Las filas empiezan en 1.
+_INDICE_QUE_NO_EXISTE = re.compile(r"^([A-Za-z0-9_.]+)\[(?:[A-Za-z]|\*|0)\](\.[A-Za-z0-9_.]+)$")
+
+
+def indice_que_no_existe(sql: str) -> str:
+    """NEX-644 «BS-19», la suma asegurada vacía (2026-12-09). El catálogo le dice al modelo que un grupo que se repite es
+    `campo = '<grupo>[n].<subcampo>'`, y el modelo a veces lo copia tal cual o con `[0]`: `campo = 'cobertura[0].suma_asegurada'`. Las filas se
+    guardan desde 1 (`cobertura[1]…`), así que esa comparación no encuentra nada y la columna sale vacía. Aquí se cambia por lo que quiso decir,
+    cualquier fila del grupo: `campo LIKE 'cobertura[[]%].suma_asegurada'`. No toca un índice de verdad (`socios[2].nombre`) ni un `campo IN (…)`.
+    El texto del catálogo se queda igual: medido con el modelo real, cambiarlo a la forma con LIKE no mejoró y movía otras preguntas."""
+    mascara = _enmascarar(sql)
+    partes, desde = [], 0
+    for m in _CAMPO_IGUAL.finditer(mascara):
+        abre = m.end()
+        cierra = mascara.find("'", abre)
+        if cierra < 0:
+            break
+        falso = _INDICE_QUE_NO_EXISTE.match(sql[abre:cierra])
+        if not falso:
+            continue
+        igual = sql.rfind("=", m.start(), abre)
+        partes += [sql[desde:igual].rstrip(), " LIKE ", sql[igual + 1 : abre].lstrip(), f"{falso.group(1)}[[]%]{falso.group(2)}"]
+        desde = cierra
+    return "".join(partes) + sql[desde:]
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -1269,6 +1385,14 @@ def revisar(sql: object) -> str:
     if sin_sentido:
         raise ConsultaInvalida(sin_sentido)
     limpia = corchetes_de_grupo(limpia)
+    try:
+        limpia = indice_que_no_existe(limpia)
+    except Exception:  # noqa: BLE001
+        logger.exception("Búsqueda: indice_que_no_existe falló; la consulta sigue sin ese ajuste.")
+    try:
+        limpia = agrupar_por_fila(limpia)
+    except Exception:  # noqa: BLE001
+        logger.exception("Búsqueda: agrupar_por_fila falló; la consulta sigue sin ese ajuste.")
     try:
         return solo_filas_del_grupo(limpia)
     except Exception:  # noqa: BLE001
