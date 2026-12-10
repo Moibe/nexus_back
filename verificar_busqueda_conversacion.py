@@ -444,6 +444,84 @@ rev("con muchas, solo van las últimas cinco, de la más vieja a la más recient
 titulo("8 · los CHECK de la 0019 muerden")
 
 
+# ── [5] NEX-629 «BS-04»: no afirmar un contexto que no existe, ni repetir la frase ──────────────────────────────────────────
+print("\n[5] Lo que el modelo dice que tomó de antes (BS-04)")
+rev("la frase «de la pregunta anterior» que el modelo mete en lo tomado se quita (el código ya antepone «de tu pregunta anterior»)",
+    busqueda._tomado_de("el curso de la pregunta anterior") == "el curso" and busqueda._tomado_de("las INE de este año de tu pregunta anterior") == "las INE de este año"
+    and busqueda._tomado_de("de antes") is None and busqueda._tomado_de("nada") is None)
+rev("…y la explicación ya no sale con «de la pregunta anterior de tu pregunta anterior»",
+    busqueda.explicacion_con_lo_tomado("Conté los documentos.", busqueda._tomado_de("el curso de la pregunta anterior")) == "Tomé el curso de tu pregunta anterior. Conté los documentos.")
+historial_ine = [{"pregunta": "¿Cuántas INE llegaron este año?", "consulta": INE_ANO, "explicacion": "Conté las INE que llegaron este año."}]
+rev("lo tomado se respalda si alguna palabra suya está en la conversación; si no, se descarta",
+    busqueda.tomado_verificado("las INE de este año", historial_ine) == "las INE de este año" and busqueda.tomado_verificado("el curso de análisis de datos", historial_ine) is None
+    and busqueda.tomado_verificado("los pasaportes de este año", historial_ine) is None and busqueda.tomado_verificado("las INE", None) is None)
+rev("sin respaldo, se quita de la explicación la frase que lo afirma y se conserva lo demás",
+    busqueda.explicacion_con_lo_tomado("Tomé el curso de la pregunta anterior de tu pregunta anterior. Listé quién tomó el taller.", None, sin_respaldo=True) == "Listé quién tomó el taller."
+    and busqueda.explicacion_con_lo_tomado("Tomé el curso de tu pregunta anterior.", None, sin_respaldo=True) == "Respondí solo con lo que preguntaste ahora."
+    and busqueda.explicacion_con_lo_tomado("Conté por tipo.", None, sin_respaldo=True) == "Conté por tipo.")
+r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay por tipo documental?", None, sql(INE_ANO, "Conté las INE.", None))
+cid = r.json().get("conversacion") if r.status_code == 200 else None
+r = preguntar(a_admin, ORG_A, "¿Quién tomó el taller de análisis de datos para auditoría?", cid,
+              sql(CORREGIDOS_TODOS, "Tomé el curso de la pregunta anterior de tu pregunta anterior. Conté los corregidos.", "el curso de análisis de datos de la pregunta anterior"))
+falso = r.json() if r.status_code == 200 else {}
+rev("de punta a punta: el modelo dice que tomó «el curso» de una pregunta que era de INE → no se afirma: usaAnteriores false y sin la frase falsa",
+    r.status_code == 200 and falso.get("usaAnteriores") is False and "anterior" not in falso.get("explicacion", "").lower() and falso.get("explicacion") == "Conté los corregidos.",
+    str({x: falso.get(x) for x in ("usaAnteriores", "explicacion")}))
+rev("…y en la bitácora «tomó de antes» queda en 0", renglon(falso.get("preguntaId") or "").get("usesContext") is False)
+
+# ── [6] NEX-634 «BS-09»: la respuesta dice en qué se fue el tiempo, y la primera pregunta no paga los vectores del juego común ──────
+print("\n[6] Tiempos y calentamiento (BS-09)")
+import asyncio  # noqa: E402
+from servicios import embeddings  # noqa: E402
+
+busqueda._VECTORES_COMUNES.clear()
+n_antes = len(vectorizados)
+sacados = asyncio.run(busqueda.precalentar())
+comunes_texto = [e.pregunta for e in busqueda.comunes()]
+lotes = -(-len(comunes_texto) // embeddings.LOTE)
+pedidos = [x for lote in vectorizados[n_antes:] for x in lote]
+rev("precalentar saca los vectores de TODO el juego común (en lotes de Google, ni uno más)", sacados == len(comunes_texto) and len(vectorizados) == n_antes + lotes and pedidos == comunes_texto,
+    f"{sacados} de {len(comunes_texto)}, llamadas nuevas {len(vectorizados) - n_antes}")
+rev("…y una segunda vez no vuelve a pedir nada", asyncio.run(busqueda.precalentar()) == 0 and len(vectorizados) == n_antes + lotes)
+r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay de cada tipo este mes?", None,
+              sql("SELECT tipoDocumental AS [Tipo documental], COUNT(*) AS [Documentos] FROM consulta.vDocumentoExtraido GROUP BY tipoDocumental", "Conté por tipo.", None))
+caliente = r.json() if r.status_code == 200 else {}
+rev("la primera pregunta después de calentar pide el vector de la pregunta y NINGUNO del juego común",
+    r.status_code == 200 and len(vectorizados) == n_antes + lotes + 1 and vectorizados[-1][0] == "¿Cuántos documentos hay de cada tipo este mes?" and not (set(vectorizados[-1]) & set(comunes_texto)),
+    str([t[:40] for t in vectorizados[-1]][:3]))
+t = caliente.get("tiempos") or {}
+rev("la respuesta trae `tiempos` (ms): preparar, ejemplos, modelo, base y total, enteros", set(t) == {"preparar", "ejemplos", "modelo", "base", "total"} and all(isinstance(v, int) and v >= 0 for v in t.values()), str(t))
+rev("…y las etapas suman menos que el total (el total llega hasta guardar en la bitácora)", t and t["preparar"] + t["ejemplos"] + t["modelo"] + t["base"] <= t["total"], str(t))
+r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay de cada tipo este mes?", None, sql("SELECT 1", "no debe llamarse", None))
+mismo = r.json() if r.status_code == 200 else {}
+rev("una pregunta que se reusa (sin modelo ni ejemplos) trae `tiempos` con preparar y base, y sin modelo", mismo.get("origen") == "anterior" and set(mismo.get("tiempos", {})) == {"preparar", "base", "total"}, str(mismo.get("tiempos")))
+
+# ── [7] NEX-633 «BS-08»: lo que lee la persona, sin llaves de campos ni razonamiento interno ──────────────────────────────────────────
+print("\n[7] Textos en lenguaje de la persona (BS-08)")
+CAT = [{"campos": [{"llave": "nombre_del_empleado", "nombre": "Nombre del empleado"}, {"llave": "curp", "nombre": "CURP"},
+                   {"llave": "socios", "nombre": "Socios", "subcampos": [{"llave": "nombre_socio", "nombre": "Nombre del socio"}]}]}]
+rev("se quita la frase que cuenta la corrección y nombra el catálogo, y se queda lo que sí explica",
+    busqueda.legible("Corregí la consulta anterior utilizando los nombres de campo correctos del catálogo ('nombre_del_empleado'). Busqué convocatorias del sábado.", CAT)
+    == "Busqué convocatorias del sábado.")
+rev("una llave de campo (también de un subcampo) se cambia por su nombre en pantalla",
+    busqueda.legible("Sumé las sesiones donde nombre_del_empleado coincide con Carlos y nombre_socio con Ana.", CAT)
+    == "Sumé las sesiones donde «Nombre del empleado» coincide con Carlos y «Nombre del socio» con Ana.")
+rev("una columna en camello se separa en palabras", busqueda.legible("Busqué por tipoDocumental y camposCorregidos mayor a 0.", CAT) == "Busqué por tipo documental y campos corregidos mayor a 0.")
+rev("lo que nombra vistas o SQL se quita; si no queda nada, vacío", busqueda.legible("No existe el campo en la vista vDatoExtraido.", CAT) == "" and busqueda.legible("Escribí un SELECT en SQL.", CAT) == "")
+rev("lo que ya está en lenguaje de la persona no cambia (ni «vigencia», ni «campos corregidos», ni «curp»)",
+    all(busqueda.legible(t, CAT) == t for t in ("Conté las INE cuya vigencia termina en 2026.", "Tomé las INE de este año de tu pregunta anterior y conté las que tienen campos corregidos.",
+                                                 "Listé los documentos con la curp vacía.")))
+llave_razon = next(c["llave"] for t in busqueda.catalogo_de(ORG_A) for c in t["campos"] if c["nombre"] == "Razón social")
+r = preguntar(a_admin, ORG_A, "¿Qué razones sociales tienen las actas de este mes?", None,
+              sql(CORREGIDOS_TODOS, f"Corregí la consulta anterior con el nombre correcto del catálogo. Listé la {llave_razon} de las actas de este mes.", None))
+limpia = r.json() if r.status_code == 200 else {}
+rev("de punta a punta: la explicación llega sin la corrección y con el nombre del campo como lo ve la persona",
+    r.status_code == 200 and limpia.get("explicacion") == "Listé la «Razón social» de las actas de este mes.", str(limpia.get("explicacion")))
+r = preguntar(a_admin, ORG_A, "receta de mole poblano con chocolate", None,
+              {"consulta": None, "explicacion": "", "noSePuede": "No hay una vista con recetas; la columna valor no las trae. No se puede responder con los datos extraídos de tus documentos.", "tomadoDeAntes": None, "sugerencias": []})
+rev("…y por qué no se puede, también sin vistas ni columnas", r.status_code == 422 and r.json().get("detail", {}).get("mensaje") == "No se puede responder con los datos extraídos de tus documentos.",
+    r.text[:300])
+
 def choca(set_sql: str, *params) -> bool:
     try:
         k.execute(f"UPDATE nexus.searchQuestions SET {set_sql} WHERE publicId = ?", *params, uno.get("preguntaId"))

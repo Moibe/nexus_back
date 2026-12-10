@@ -249,6 +249,35 @@ def corregir_dato(documento_id: str, entrada: Correccion, authorization: str | N
     return campo
 
 
+class Verificacion(BaseModel):
+    tenant: str = Field(..., description="La organización")
+
+
+@router.post(
+    "/documentos/{documento_id}/datos/verificacion",
+    tags=["Expedientes"],
+    summary="Dar por verificado un documento",
+    description=(
+        "Da por verificados los datos de la extracción VIGENTE del documento, se hayan corregido campos o no (0027). Queda quién y cuándo, si la extracción "
+        "pedía verificación (algún campo sin valor o con confianza menor a su umbral, 75 si no tiene; corregido o no) y cuántos campos la pidieron. Si el "
+        "documento se vuelve a extraer, lo nuevo ya no está verificado. Devuelve el estado como queda (`estado`: `verificado` o `verificado_sin_solicitud`, "
+        "`pendientes`, `solicitados`, `verificadoEn`, `verificadoPor`, `verificadoPorNombre`). Sin datos extraídos: 409. Solo vive en SQL: sin base responde 503."
+    ),
+)
+def verificar_documento(documento_id: str, entrada: Verificacion, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "documento")
+    try:
+        estado = datos_extraidos.verificar(entrada.tenant, documento_id, actor.guid)
+    except datos_extraidos.SinBase as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except datos_extraidos.DocumentoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_EXISTE) from exc
+    except datos_extraidos.SinExtraccion as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ese documento todavía no tiene datos extraídos: no hay nada que verificar.") from exc
+    _anotar(auditoria.DOCUMENT_VERIFIED, actor, entrada.tenant, documentoId=documento_id, solicitada=estado["estado"] == datos_extraidos.VERIFICADO, campos=estado["solicitados"])
+    return estado
+
+
 @router.post(
     "/documentos",
     status_code=status.HTTP_201_CREATED,
@@ -291,7 +320,9 @@ def registrar_documento_manual(
         "El expediente y sus documentos completos, en el orden en que se agregaron. Cada documento trae su `tipoDocumental` (el de su última extracción "
         "o, si no se ha extraído, el de su última clasificación; `null` si no se sabe) y `duplicado`: hay OTRO documento del mismo tipo en ESTE expediente. "
         "El expediente trae `duplicados`: los tipos que tienen dos o más documentos, con cuáles son (`[{tipoId, tipoNombre, documentos: [{id, nombre}]}]`). "
-        "Son marcas informativas que se calculan al leer: no se guardan y sacar un documento las quita."
+        "Son marcas informativas que se calculan al leer: no se guardan y sacar un documento las quita. Cada documento trae también `verificacion` (0027): "
+        "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud` o `sin_pendientes`), `pendientes`, `solicitados`, `verificadoEn`, "
+        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si no tiene datos extraídos."
     ),
 )
 def ver(expediente_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
@@ -309,7 +340,17 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
     # Cada documento dice si es uno de ellos y el expediente dice cuáles tipos tiene repetidos. Se calcula al leer: no se guarda nada.
     repetidos = expedientes.duplicados(docs)
     marcados = {d["id"] for grupo in repetidos for d in grupo["documentos"]}
-    return {**detalle, "documentos": [{**d, "duplicado": d["id"] in marcados} for d in docs], "duplicados": repetidos}
+    # Verificación (0027, Moibe, 2026-12-08): la columna del expediente. Si la lectura falla, los documentos se entregan igual, sin ella.
+    try:
+        verificacion = datos_extraidos.verificaciones_de(tenant, [d["id"] for d in docs])
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la verificación de los documentos")
+        verificacion = {}
+    return {
+        **detalle,
+        "documentos": [{**d, "duplicado": d["id"] in marcados, "verificacion": verificacion.get(d["id"])} for d in docs],
+        "duplicados": repetidos,
+    }
 
 
 @router.put(

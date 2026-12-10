@@ -13,7 +13,7 @@ Los vectores del doble son de juguete (cuántas veces sale cada palabra): dos pr
 2. la misma pregunta usa la misma consulta sin llamar al modelo (aunque cambien mayúsculas, acentos y signos), también para otra persona de la
    organización, con los datos de hoy; NO entre organizaciones, ni si el catálogo cambió, ni si la última respuesta «no sirvió»; si ya no corre, se le
    pregunta al modelo;
-3. «¿Te sirvió?»: solo lo propio, solo lo que salió bien, se puede cambiar;
+3. «¿Te sirvió?»: solo lo propio, solo lo que salió bien, se puede cambiar; con «No», el motivo opcional de cuatro opciones fijas (NEX-636);
 4. los ejemplos: «Por revisar», aprobar (Administrador y Supervisor sí; Operador y Viewer no; otra organización no), la misma pregunta usa el ejemplo, una
    parecida lo recibe marcado como aprobado, la otra organización nunca lo ve, descartar, quitar, la auditoría;
 5. los topes: por persona por hora y por organización por día, con cuándo se puede volver a preguntar, sin llegar al modelo, y que el tope no cuente;
@@ -365,14 +365,37 @@ r = preguntar(a_admin, ORG_A, "¿Cuántos documentos hay por tipo?", sql(POR_TIP
 P_TIPO = r.json()["preguntaId"]
 
 
-def valorar(bearer: str, tenant: str, pregunta_id: str, util):
-    return c.post(f"/busqueda/preguntas/{pregunta_id}/valoracion", json={"tenant": tenant, "util": util}, headers=cab(bearer))
+def valorar(bearer: str, tenant: str, pregunta_id: str, util, motivo=None):
+    cuerpo = {"tenant": tenant, "util": util, **({"motivo": motivo} if motivo is not None else {})}
+    return c.post(f"/busqueda/preguntas/{pregunta_id}/valoracion", json=cuerpo, headers=cab(bearer))
 
 
 rv = valorar(a_admin, ORG_A, P_TIPO, True)
-rev("la propia: 200 y queda marcada como útil", rv.status_code == 200 and rv.json() == {"preguntaId": P_TIPO, "util": True} and renglon(P_TIPO).get("useful") is True and renglon(P_TIPO).get("ratedAt") is not None, rv.text)
+rev("la propia: 200 y queda marcada como útil", rv.status_code == 200 and rv.json() == {"preguntaId": P_TIPO, "util": True, "motivo": None} and renglon(P_TIPO).get("useful") is True and renglon(P_TIPO).get("ratedAt") is not None, rv.text)
 rv = valorar(a_admin, ORG_A, P_TIPO, False)
 rev("se puede cambiar (vale la última)", rv.status_code == 200 and renglon(P_TIPO).get("useful") is False)
+# NEX-636: con «No» puede venir el motivo (opcional, de cuatro opciones fijas); cada valoración lo reemplaza.
+rv = valorar(a_admin, ORG_A, P_TIPO, False, "dato_incorrecto")
+rev("«No» con motivo: 200, lo devuelve y queda guardado", rv.status_code == 200 and rv.json() == {"preguntaId": P_TIPO, "util": False, "motivo": "dato_incorrecto"}
+    and renglon(P_TIPO).get("useful") is False and renglon(P_TIPO).get("ratingReason") == "dato_incorrecto", rv.text)
+rv = valorar(a_admin, ORG_A, P_TIPO, False, "otro")
+rev("…se puede cambiar el motivo", rv.status_code == 200 and renglon(P_TIPO).get("ratingReason") == "otro")
+rv = valorar(a_admin, ORG_A, P_TIPO, True, "faltan_datos")
+rev("«Sí» con motivo: 422 motivo_sin_no, y no cambia nada", rv.status_code == 422 and rv.json()["detail"]["codigo"] == "motivo_sin_no"
+    and renglon(P_TIPO).get("useful") is False and renglon(P_TIPO).get("ratingReason") == "otro", rv.text)
+rv = valorar(a_admin, ORG_A, P_TIPO, False, "me_cae_mal")
+rev("un motivo que no es de las opciones: 422, y no cambia nada", rv.status_code == 422 and renglon(P_TIPO).get("ratingReason") == "otro", rv.text)
+rv = valorar(a_admin, ORG_A, P_TIPO, False)
+rev("«No» sin motivo borra el anterior (el motivo es opcional)", rv.status_code == 200 and rv.json()["motivo"] is None and renglon(P_TIPO).get("ratingReason") is None)
+valorar(a_admin, ORG_A, P_TIPO, False, "no_entendio")
+rv = valorar(a_admin, ORG_A, P_TIPO, True)
+rev("pasar a «Sí» también lo borra", rv.status_code == 200 and renglon(P_TIPO).get("useful") is True and renglon(P_TIPO).get("ratingReason") is None)
+try:
+    k.execute("UPDATE nexus.searchQuestions SET ratingReason = 'otro' WHERE publicId = ?", P_TIPO)
+    choca = False
+except Exception as exc:  # noqa: BLE001
+    choca = "CK_searchQuestions_ratingReason" in str(exc)
+rev("la base no acepta un motivo en una respuesta marcada «Sí» (CK_searchQuestions_ratingReason)", choca and renglon(P_TIPO).get("ratingReason") is None)
 valorar(a_admin, ORG_A, P_TIPO, True)
 rv = valorar(a_viewer, ORG_A, P_TIPO, False)
 rev("la de otra persona: 404, y no cambia", rv.status_code == 404 and rv.json()["detail"]["codigo"] == "pregunta_no_existe" and renglon(P_TIPO).get("useful") is True, rv.text)
@@ -558,6 +581,10 @@ rev("…y ya no se vuelve a sacar (solo el de la pregunta)", [len(x) for x in ve
 
 # ── [8] Nexus Monitor ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 titulo("8 · lo que lee Nexus Monitor")
+# NEX-636: un «No» con motivo y otro sin él, para que el desglose de los «No» tenga de los dos.
+for texto, motivo in (("¿Qué documentos tienen campos corregidos a mano?", "faltan_datos"), ("¿Cuántas personas hay por estado?", None)):
+    pid = preguntar(a_admin, ORG_A, texto, sql(POR_TIPO, "Conté.")).json().get("preguntaId")
+    valorar(a_admin, ORG_A, pid, False, motivo)
 rm = c.get("/monitor-busqueda/?dias=30", headers={"x-api-key": SERVICIO})
 p = rm.json() if rm.status_code == 200 else {}
 orgs = {o["guid"]: o for o in p.get("organizaciones", [])}
@@ -576,6 +603,11 @@ rev("con solo la llave de servicio: 200, por organización, con sus números igu
     and abs(a.get("costoUsd", -1) - costo_a) < 1e-6 and a.get("personas") == k.execute("SELECT COUNT(DISTINCT userGuid) FROM nexus.searchQuestions WHERE tenant = ?", ORG_A).fetchone()[0]
     and a.get("ejemplos") == 1 and a.get("msPromedio") is not None,
     json.dumps(a, ensure_ascii=False)[:500])
+motivos_bd = {m: contar("useful = 0 AND ratingReason = ?", m) for m in ("no_entendio", "dato_incorrecto", "faltan_datos", "otro")}
+motivos_bd["sinMotivo"] = contar("useful = 0 AND ratingReason IS NULL")
+rev("…los «No» por motivo (NEX-636), igual que la bitácora, y con los dos casos", a.get("motivosNo") == motivos_bd and motivos_bd["faltan_datos"] >= 1
+    and motivos_bd["sinMotivo"] >= 1 and sum(motivos_bd.values()) == a.get("noUtiles") and p.get("totales", {}).get("motivosNo", {}).get("faltan_datos", 0) >= 1,
+    json.dumps([a.get("motivosNo"), motivos_bd]))
 rev("…y la otra organización con lo suyo", orgs.get(ORG_B, {}).get("preguntas") == cuantos(ORG_B))
 rev("…totales, desglose por resultado, topes y precios", p.get("totales", {}).get("preguntas") == cuantos() and sum(p.get("porResultado", {}).values()) == cuantos()
     and p.get("topes") == {"personaPorHora": 10_000, "organizacionPorDia": 10_000} and p.get("precios", {}).get("entradaUsdMillon") == config.GEMINI_PRECIO_ENTRADA_USD_MILLON)

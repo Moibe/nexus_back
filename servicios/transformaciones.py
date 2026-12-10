@@ -72,10 +72,21 @@ def _fecha(dia: int, mes: int, anio: int) -> str | None:
         return None
 
 
+#: La hora al final de una fecha (ya en minúsculas y sin acentos): «t12:00», « 12:00:05.123», « 12:00 h», « 3:15 p.m.», « 12:00 hrs», y su zona si la
+#: trae: «z», «-06:00», «+0530», « (utc-06:00)», « utc-6», « gmt+1», « (gmt -06:00)».
+_HORA_AL_FINAL = re.compile(
+    r"[t\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?"
+    r"(?:\s*(?:[ap]\.?\s?m\.?|hrs?\.?|h\.?))?"
+    r"(?:\s*(?:z|\(?\s*(?:utc|gmt)?\s*[+-]\d{1,2}(?::?\d{2})?\s*\)?|\(?\s*(?:utc|gmt)\s*\)?))?$"
+)
+
+
 def fecha_iso(valor: str) -> str | None:
     """La fecha en AAAA-MM-DD, o `None` si no se entiende."""
     t = _sin_acentos(valor.strip().lower())
-    t = re.sub(r"[t\s]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?\s*(z|[+-]\d{2}:?\d{2}|hrs?|h)?$", "", t).strip()  # una hora al final no estorba
+    # Una hora al final no estorba: se queda el día como lo dice el documento. También con su zona (INC-01, reporte de Alexis del 7-dic sobre staging: la
+    # Carátula de Vida trae «29/04/2023 12:00 h (UTC-06:00)» y no se entendía: el campo quedaba como texto y «Entre» lo daba fuera de rango).
+    t = re.sub(_HORA_AL_FINAL, "", t).strip()
     if m := re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", t):
         return _fecha(int(m[3]), int(m[2]), int(m[1]))
     if m := re.fullmatch(r"(\d{1,2})[-/.\s](\d{1,2})[-/.\s](\d{2}|\d{4})", t):

@@ -1,0 +1,419 @@
+"""¿Los conectores (2026-12-04: `servicios/conectores.py` y `/conectores`) leen bien una especificación OpenAPI, guardan la credencial cifrada sin
+devolverla nunca, prueban una operación contra la API y NO dejan que el servidor le pegue a la red interna?
+
+    .venv/Scripts/python verificar_conectores.py
+
+Corre contra el SQL Server desechable de `pruebas_sql.py` (sin Docker se salta y lo dice). La «API de terceros» es un servidor HTTP de la propia
+prueba en 127.0.0.1: para alcanzarlo se enciende `WEBHOOKS_PERMITIR_LOCAL` (lo de desarrollo), y se apaga para comprobar que sin eso la guarda
+lo rechaza. Lo que se prueba:
+- leer la especificación: OpenAPI 3.1 en JSON y 3.0 en YAML, Swagger 2; `$ref` locales, `anyOf [X, null]`, arreglos y cómo viajan, ejemplos,
+  valores por omisión, enums; solo GET (las demás se cuentan como ignoradas); ids únicos; rechazos (vacía, sin paths, sin versión, sin GET, YAML
+  con alias, más de 3 MB);
+- la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL;
+- la ruta: alta (con y sin credencial), listado, detalle, edición (conserva la credencial si no se manda, la pide si cambia el tipo), nombre
+  repetido 409, borrado; la credencial NUNCA sale en una respuesta ni en la bitácora y en la base va cifrada;
+- probar: parámetros de ruta, consulta (también arreglos repetidos o con comas) y cabecera; la credencial llega a la API por cabecera, por consulta
+  (tapada en la URL que se enseña) o basic; obligatorios que faltan; un 404 de la API; una redirección no se sigue; la última prueba queda anotada;
+- permisos y aislamiento: un Viewer recibe 403; otra organización no ve ni toca el conector (404 y CROSS_TENANT_ACCESS);
+- la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo).
+"""
+
+import base64
+import json
+import os
+import secrets
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+RAIZ = Path(tempfile.mkdtemp(prefix="verificar-conectores-"))
+(RAIZ / ".nexus-almacen").touch()
+SERVICIO = "llave-de-servicio-solo-local"
+os.environ["ALMACEN_RUTA"] = str(RAIZ)
+os.environ["NEXUS_API_KEY"] = SERVICIO
+os.environ["CORREO_MODO"] = "silencio"
+os.environ["WEBHOOKS_PERMITIR_LOCAL"] = "1"
+
+import verificacion_comun  # noqa: E402,F401  (fija AUTH_JWT_SECRET)
+import pruebas_sql  # noqa: E402
+
+BASE = pruebas_sql.preparar("nexus-conectores", 14345)
+
+from cryptography.fernet import Fernet  # noqa: E402
+
+os.environ["WEBHOOKS_CLAVE_CIFRADO"] = Fernet.generate_key().decode()
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import app  # noqa: E402
+import config  # noqa: E402
+from servicios import auditoria, auth, usuarios  # noqa: E402
+from servicios import conectores as servicio  # noqa: E402
+
+config.WEBHOOKS_CLAVE_CIFRADO = os.environ["WEBHOOKS_CLAVE_CIFRADO"]
+config.WEBHOOKS_PERMITIR_LOCAL = True
+
+fallos = 0
+
+
+def rev(descripcion: str, ok: bool, extra: str = "") -> None:
+    global fallos
+    print(("OK   " if ok else "FALLA") + " " + descripcion + ("" if ok or not extra else f"\n      {str(extra)[:600]}"))
+    if not ok:
+        fallos += 1
+
+
+def titulo(t: str) -> None:
+    print(f"\n[{t}]")
+
+
+c = TestClient(app)
+
+
+def cab(bearer: str | None = None) -> dict:
+    return {"x-api-key": SERVICIO, **({"Authorization": f"Bearer {bearer}"} if bearer else {})}
+
+
+def entrar(correo: str, contrasena: str) -> str:
+    r = c.post("/auth/login", json={"email": correo, "password": contrasena, "ip": "127.0.0.1", "userAgent": "verificar"}, headers=cab())
+    assert r.status_code == 200, r.text
+    return r.json()["accessToken"]
+
+
+def con_primer_acceso(correo: str, temporal: str, definitiva: str) -> str:
+    r = c.post("/auth/contrasena", json={"nueva": definitiva, "confirmacion": definitiva}, headers=cab(entrar(correo, temporal)))
+    assert r.status_code == 200, r.text
+    return entrar(correo, definitiva)
+
+
+def crear_organizacion(bearer_super: str, nombre: str, correo: str, contrasena: str) -> tuple[str, str]:
+    r = c.post("/organizaciones/", json={"nombre": nombre, "adminNombre": "Admin", "adminApellidoPaterno": nombre, "adminEmail": correo}, headers=cab(bearer_super))
+    assert r.status_code == 201, r.text
+    return r.json()["organizacion"]["guid"], con_primer_acceso(correo, r.json()["contrasenaTemporal"], contrasena)
+
+
+def sumar_persona(bearer_admin: str, correo: str, rol: str, contrasena: str) -> str:
+    r = c.post("/usuarios/", json={"nombre": rol.title(), "apellidoPaterno": "Prueba", "email": correo, "rol": rol}, headers=cab(bearer_admin))
+    assert r.status_code == 201, r.text
+    return con_primer_acceso(correo, r.json()["contrasenaTemporal"], contrasena)
+
+
+# ── La «API de terceros» ────────────────────────────────────────────────────
+recibidas: list[dict] = []
+
+
+class Api(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # silencio
+        pass
+
+    def do_GET(self):  # noqa: N802
+        partes = urlsplit(self.path)
+        recibidas.append({"ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": {k.lower(): v for k, v in self.headers.items()}})
+        if partes.path.startswith("/v1/clima/"):
+            ciudad = partes.path.rsplit("/", 1)[1]
+            cuerpo = {"ciudad": ciudad, "temperatura": 21.5, "unidades": parse_qs(partes.query).get("unidades", ["c"])[0]}
+            self._json(200, cuerpo)
+        elif partes.path == "/v1/lista":
+            self._json(200, {"ids": parse_qs(partes.query).get("id", [])})
+        elif partes.path == "/v1/no-existe":
+            self._json(404, {"error": "no encontrado"})
+        elif partes.path == "/v1/mudado":
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/otro")
+            self.end_headers()
+        elif partes.path == "/openapi.json":
+            self._texto(200, json.dumps(SPEC_31), "application/json")
+        elif partes.path == "/docs":
+            self._texto(200, "<!doctype html><html><body>docs</body></html>", "text/html")
+        else:
+            self._json(404, {"error": "?"})
+
+    def _json(self, codigo, cuerpo):
+        self._texto(codigo, json.dumps(cuerpo), "application/json")
+
+    def _texto(self, codigo, texto, tipo):
+        datos = texto.encode()
+        self.send_response(codigo)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(datos)))
+        self.end_headers()
+        self.wfile.write(datos)
+
+
+servidor = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+threading.Thread(target=servidor.serve_forever, daemon=True).start()
+API = f"http://127.0.0.1:{servidor.server_address[1]}"
+
+SPEC_31 = {
+    "openapi": "3.1.0",
+    "info": {"title": "Clima de prueba", "version": "1.0"},
+    "servers": [{"url": API + "/v1"}],
+    "components": {
+        "parameters": {"Unidades": {"name": "unidades", "in": "query", "schema": {"anyOf": [{"type": "string", "enum": ["c", "f"]}, {"type": "null"}], "default": "c"}}},
+        "schemas": {"Ciudad": {"type": "string", "example": "Mexicali"}},
+    },
+    "paths": {
+        "/clima/{ciudad}": {
+            "get": {
+                "operationId": "clima_de_ciudad",
+                "summary": "El clima de una ciudad",
+                "parameters": [
+                    {"name": "ciudad", "in": "path", "required": True, "schema": {"$ref": "#/components/schemas/Ciudad"}},
+                    {"$ref": "#/components/parameters/Unidades"},
+                    {"name": "X-Idioma", "in": "header", "schema": {"type": "string"}, "example": "es"},
+                    {"name": "Host", "in": "header", "schema": {"type": "string"}},
+                ],
+            },
+            "post": {"operationId": "no_se_expone"},
+        },
+        "/lista": {"get": {"operationId": "lista", "parameters": [{"name": "id", "in": "query", "schema": {"type": "array", "items": {"type": "integer", "example": 7}}}]}},
+        "/lista-comas": {"get": {"operationId": "lista", "parameters": [{"name": "id", "in": "query", "explode": False, "schema": {"type": "array", "items": {"type": "integer"}}}]}},
+        "/no-existe": {"get": {"operationId": "no_existe"}},
+        "/mudado": {"get": {"summary": "Redirige"}},
+        "/borrar": {"delete": {"operationId": "borrar"}},
+    },
+}
+
+SPEC_YAML = f"""
+openapi: 3.0.3
+info:
+  title: Clima YAML
+servers:
+  - url: {API}/v1
+paths:
+  /clima/{{ciudad}}:
+    get:
+      operationId: clima
+      parameters:
+        - name: ciudad
+          in: path
+          required: true
+          schema:
+            type: string
+          example: 2024-01-01
+"""
+
+SWAGGER_2 = {
+    "swagger": "2.0",
+    "info": {"title": "Viejo"},
+    "host": "api.ejemplo.com",
+    "basePath": "/v2",
+    "schemes": ["https"],
+    "paths": {"/cosas": {"get": {"parameters": [{"name": "ids", "in": "query", "type": "array", "items": {"type": "string"}, "collectionFormat": "pipes", "x-example": "a"}]}}},
+}
+
+# ── [1] Leer la especificación ──────────────────────────────────────────────
+titulo("1 · leer la especificación")
+a = servicio.analizar_spec(json.dumps(SPEC_31))
+ops = {o["id"]: o for o in a["operaciones"]}
+rev("OpenAPI 3.1: título, versión, URL base de `servers` y solo las GET (2 ignoradas: post y delete)",
+    a["titulo"] == "Clima de prueba" and a["version"] == "OpenAPI 3.1.0" and a["urlBaseSugerida"] == API + "/v1" and a["ignoradas"] == 2
+    and sorted(ops) == sorted(["clima_de_ciudad", "lista", "lista_2", "no_existe", "get_mudado"]), json.dumps(a)[:600])
+p = {x["nombre"]: x for x in ops["clima_de_ciudad"]["parametros"]}
+rev("parámetro de ruta por $ref al esquema: obligatorio, con su ejemplo", p["ciudad"]["en"] == "path" and p["ciudad"]["requerido"] and p["ciudad"]["ejemplo"] == "Mexicali", p.get("ciudad"))
+rev("parámetro por $ref con anyOf [X, null]: tipo, enum y valor por omisión", p["unidades"]["tipo"] == "string" and p["unidades"]["enum"] == ["c", "f"] and p["unidades"]["porDefecto"] == "c" and not p["unidades"]["requerido"], p.get("unidades"))
+rev("una cabecera con su ejemplo; la cabecera Host de la especificación se descarta", p["X-Idioma"]["en"] == "header" and p["X-Idioma"]["ejemplo"] == "es" and "Host" not in p, list(p))
+l1, l2 = ops["lista"]["parametros"][0], ops["lista_2"]["parametros"][0]
+rev("arreglos: repetido por omisión (form, explode) y con comas si explode es false; ejemplo de items como lista",
+    l1["lista"] and l1["separador"] is None and l1["ejemplo"] == [7] and l2["separador"] == ",", (l1, l2))
+y = servicio.analizar_spec(SPEC_YAML)
+rev("OpenAPI 3.0 en YAML; una fecha sin comillas como ejemplo queda como texto", y["titulo"] == "Clima YAML" and y["operaciones"][0]["parametros"][0]["ejemplo"] == "2024-01-01", y)
+s2 = servicio.analizar_spec(json.dumps(SWAGGER_2))
+rev("Swagger 2: URL base de host+basePath, arreglo con collectionFormat pipes y x-example",
+    s2["urlBaseSugerida"] == "https://api.ejemplo.com/v2" and s2["operaciones"][0]["parametros"][0]["separador"] == "|" and s2["operaciones"][0]["parametros"][0]["ejemplo"] == "a", s2)
+for texto, motivo in (
+    ("", "vacía"),
+    ('{"openapi": "3.0.0"}', "paths"),
+    ('{"paths": {"/a": {"get": {}}}}', "versión"),
+    ('{"openapi": "3.0.0", "paths": {"/a": {"post": {}}}}', "GET"),
+    ("openapi: 3.0.0\na: &x [1]\nb: *x\npaths: {}\n", "alias"),
+    ("{" + " " * (3 * 1024 * 1024) + "}", "3 MB"),
+    ("esto: [no: es", "ni YAML"),
+):
+    try:
+        servicio.analizar_spec(texto)
+        rev(f"se rechaza ({motivo})", False, "pasó")
+    except servicio.Invalido as exc:
+        rev(f"se rechaza ({motivo}): {exc}", motivo.lower() in str(exc).lower(), str(exc))
+
+# ── [2] La guarda ───────────────────────────────────────────────────────────
+titulo("2 · la guarda contra SSRF")
+for url, pista in (
+    ("http://api.ejemplo.com/v1", "https"),
+    ("https://10.0.0.5/v1", "interna"),
+    ("https://172.10.30.15:8090/hooks", "interna"),
+    ("https://169.254.169.254/latest", "interna"),
+    ("https://usuario:clave@api.ejemplo.com", "usuario"),
+    ("ftp://api.ejemplo.com", "https"),
+):
+    try:
+        servicio._pedir(url)
+        rev(f"se rechaza {url}", False, "pasó")
+    except servicio.Rechazo as exc:
+        rev(f"se rechaza {url}: {exc}", pista in str(exc).lower(), str(exc))
+config.WEBHOOKS_PERMITIR_LOCAL = False
+try:
+    servicio._pedir(API + "/v1/lista")
+    rev("sin el permiso de desarrollo, loopback se rechaza", False, "pasó")
+except servicio.Rechazo as exc:
+    rev("sin el permiso de desarrollo, loopback (http://127.0.0.1) se rechaza", True)
+config.WEBHOOKS_PERMITIR_LOCAL = True
+
+# ── [3] La ruta ─────────────────────────────────────────────────────────────
+titulo("3 · alta, listado, detalle, edición y borrado")
+temporal_super = auth.contrasena_temporal()
+usuarios.bootstrap_admin("super@ejemplo.com", "Ada", "Lovelace", auth.hash_de(temporal_super))
+bearer_super = con_primer_acceso("super@ejemplo.com", temporal_super, "Cobre-Lento-Azul-47!")
+ORG_A, a_admin = crear_organizacion(bearer_super, "Alfa", "rita@ejemplo.com", "Rumbo-Sereno-Azul-47!")
+ORG_B, b_admin = crear_organizacion(bearer_super, "Beta", "beto@ejemplo.com", "Rumbo-Sereno-Rojo-48!")
+a_viewer = sumar_persona(a_admin, "vera@ejemplo.com", "VIEWER", "Cielo-Abierto-Verde-53!")
+SECRETO = "clave-" + secrets.token_hex(8)
+SPEC = json.dumps(SPEC_31)
+
+r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("listado vacío al principio, y dice que hay con qué cifrar", r.status_code == 200 and r.json() == {"conectores": [], "cifradoDisponible": True}, r.text)
+r = c.post("/conectores/analizar", json={"tenant": ORG_A, "spec": SPEC}, headers=cab(a_admin))
+rev("analizar por la ruta: 200 con las operaciones", r.status_code == 200 and len(r.json()["operaciones"]) == 5, r.text[:300])
+r = c.post("/conectores/analizar", json={"tenant": ORG_A, "spec": "{}"}, headers=cab(a_admin))
+rev("analizar algo que no es OpenAPI: 400 con el motivo", r.status_code == 400 and "paths" in r.json()["detail"], r.text)
+
+alta = {"tenant": ORG_A, "nombre": "Clima", "descripcion": "El clima por ciudad", "spec": SPEC, "operaciones": ["clima_de_ciudad", "lista", "lista_2", "no_existe", "get_mudado"],
+        "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": SECRETO}}
+r = c.post("/conectores/", json=alta, headers=cab(a_admin))
+cuerpo = r.json() if r.status_code == 201 else {}
+ID = cuerpo.get("id", "")
+rev("alta con credencial: 201, URL base de la especificación, la credencial solo como «configurada»",
+    r.status_code == 201 and cuerpo["urlBase"] == API + "/v1" and cuerpo["auth"] == {"tipo": "header", "nombre": "X-API-Key", "configurada": True}
+    and SECRETO not in r.text and r.headers.get("cache-control") == "no-store", r.text[:400])
+r = c.post("/conectores/", json={**alta, "operaciones": ["clima_de_ciudad"]}, headers=cab(a_admin))
+rev("otro con el mismo nombre: 409", r.status_code == 409, r.text)
+r = c.post("/conectores/", json={**alta, "nombre": "Sin ops", "operaciones": []}, headers=cab(a_admin))
+rev("sin operaciones elegidas: 400", r.status_code == 400 and "operación" in r.json()["detail"], r.text)
+r = c.post("/conectores/", json={**alta, "nombre": "Ops falsas", "operaciones": ["inventada"]}, headers=cab(a_admin))
+rev("una operación que no está en la especificación: 400", r.status_code == 400 and "inventada" in r.json()["detail"], r.text)
+r = c.post("/conectores/", json={**alta, "nombre": "Sin secreto", "auth": {"tipo": "query", "nombre": "api_key"}}, headers=cab(a_admin))
+rev("con autenticación pero sin credencial: 400", r.status_code == 400 and "credencial" in r.json()["detail"], r.text)
+r = c.post("/conectores/", json={**alta, "nombre": "Interna", "urlBase": "https://172.10.30.15/api"}, headers=cab(a_admin))
+rev("una URL base hacia la red de CSI se acepta como forma pero no se le podrá pegar (la guarda es al llamar)", r.status_code == 201, r.text)
+ID_INTERNA = r.json().get("id", "")
+r = c.post("/conectores/", json={**alta, "nombre": "Http fuera", "urlBase": "http://api.ejemplo.com"}, headers=cab(a_admin))
+rev("una URL base http:// hacia fuera: 400", r.status_code == 400 and "https" in r.json()["detail"], r.text)
+
+fila = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor().execute("SELECT authSecretEncrypted, specText FROM nexus.connectors WHERE publicId = ?", ID).fetchone()
+rev("en la base la credencial va cifrada (y se descifra con la llave del servidor)", fila and SECRETO not in fila[0] and Fernet(config.WEBHOOKS_CLAVE_CIFRADO.encode()).decrypt(fila[0].encode()).decode() == SECRETO, fila[0] if fila else None)
+r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("el listado trae los dos, sin la especificación ni la credencial", r.status_code == 200 and [x["nombre"] for x in r.json()["conectores"]] == ["Clima", "Interna"] and "spec" not in r.json()["conectores"][0] and SECRETO not in r.text, r.text[:300])
+r = c.get(f"/conectores/{ID}", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("el detalle trae la especificación, sin la credencial", r.status_code == 200 and r.json()["spec"] == SPEC and SECRETO not in r.text, r.text[:200])
+
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "nombre": "Clima MX", "operaciones": ["clima_de_ciudad", "lista", "lista_2", "no_existe", "get_mudado"]}, headers=cab(a_admin))
+rev("editar el nombre sin mandar la credencial la conserva", r.status_code == 200 and r.json()["nombre"] == "Clima MX" and r.json()["auth"]["configurada"], r.text[:300])
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "query", "nombre": "api_key"}}, headers=cab(a_admin))
+rev("cambiar el tipo de credencial sin mandar la nueva: 400 (la de antes no sirve para otro tipo)", r.status_code == 400, r.text)
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "nombre": "Interna"}, headers=cab(a_admin))
+rev("renombrarlo como otro que ya existe: 409", r.status_code == 409, r.text)
+
+titulo("4 · probar una operación")
+recibidas.clear()
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "San José", "unidades": "f", "X-Idioma": "es"}}, headers=cab(a_admin))
+res = r.json() if r.status_code == 200 else {}
+ult = recibidas[-1] if recibidas else {}
+rev("clima de una ciudad: 200, ok, la respuesta en JSON con sangría", r.status_code == 200 and res.get("ok") and res["estatus"] == 200 and res["esJson"] and '"temperatura": 21.5' in res["cuerpo"], r.text[:400])
+rev("…la API recibió la ruta con el valor codificado, la consulta, la cabecera del parámetro y la credencial en su cabecera",
+    ult.get("ruta") == "/v1/clima/San%20Jos%C3%A9" and ult.get("consulta") == {"unidades": ["f"]} and ult["cabeceras"].get("x-idioma") == "es"
+    and ult["cabeceras"].get("x-api-key") == SECRETO and ult["cabeceras"].get("user-agent", "").startswith("Biblioratum-Conectores"), ult)
+rev("…y la respuesta de la ruta no trae la credencial", SECRETO not in r.text, r.text[:200])
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {}}, headers=cab(a_admin))
+rev("sin el parámetro obligatorio: no se llama y lo dice", r.status_code == 200 and not r.json()["ok"] and "ciudad" in r.json()["error"] and r.json()["estatus"] is None, r.text)
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {"id": "1, 2,3"}}, headers=cab(a_admin))
+rev("un arreglo repetido: ?id=1&id=2&id=3", r.status_code == 200 and recibidas[-1]["consulta"] == {"id": ["1", "2", "3"]}, recibidas[-1])
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista_2", "parametros": {"id": [4, 5]}}, headers=cab(a_admin))
+rev("un arreglo con comas: ?id=4,5", r.status_code == 200 and recibidas[-1]["consulta"] == {"id": ["4,5"]}, recibidas[-1])
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "no_existe", "parametros": {}}, headers=cab(a_admin))
+rev("la API responde 404: la ruta contesta 200 con ok=false, estatus 404 y el cuerpo", r.status_code == 200 and r.json()["estatus"] == 404 and not r.json()["ok"] and "no encontrado" in r.json()["cuerpo"], r.text)
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "get_mudado", "parametros": {}}, headers=cab(a_admin))
+rev("una redirección NO se sigue: dice a dónde va", r.status_code == 200 and r.json()["estatus"] == 302 and "redirección" in r.json()["error"] and "127.0.0.1:1/otro" in r.json()["error"], r.text)
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "borrar", "parametros": {}}, headers=cab(a_admin))
+rev("una operación no expuesta: 400", r.status_code == 400, r.text)
+r = c.post(f"/conectores/{ID_INTERNA}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "x"}}, headers=cab(a_admin))
+rev("el conector con URL base en la red de CSI: no se llama, por la guarda", r.status_code == 200 and not r.json()["ok"] and "interna" in r.json()["error"], r.text)
+r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin))
+ultima = next(x for x in r.json()["conectores"] if x["id"] == ID)["ultimaPrueba"]
+rev("la última prueba queda anotada (la del 302)", ultima and ultima["estatus"] == 302 and ultima["ok"] is False, ultima)
+
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "query", "nombre": "api_key", "secreto": SECRETO}}, headers=cab(a_admin))
+c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_admin))
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {"id": "9"}}, headers=cab(a_admin))
+rev("credencial en la consulta: llega a la API y en la URL que se enseña va tapada",
+    recibidas[-1]["consulta"].get("api_key") == [SECRETO] and SECRETO not in r.text and "api_key=%E2%80%A2" in r.json()["url"], (recibidas[-1], r.json().get("url")))
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "basic", "nombre": "ana", "secreto": SECRETO}}, headers=cab(a_admin))
+c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_admin))
+esperado = "Basic " + base64.b64encode(f"ana:{SECRETO}".encode()).decode()
+rev("credencial basic: llega como Authorization", recibidas[-1]["cabeceras"].get("authorization") == esperado, recibidas[-1]["cabeceras"].get("authorization"))
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "none"}}, headers=cab(a_admin))
+fila = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor().execute("SELECT authType, authName, authSecretEncrypted FROM nexus.connectors WHERE publicId = ?", ID).fetchone()
+rev("quitar la autenticación borra la credencial de la base", r.status_code == 200 and tuple(fila) == ("none", None, None), tuple(fila) if fila else None)
+
+titulo("4b · consultar desde el motor de reglas")
+a_analista = sumar_persona(a_admin, "ana@ejemplo.com", "ANALISTA", "Rio-Manso-Ocre-61!")
+antes = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID)["ultimaPrueba"]
+recibidas.clear()
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "Mexicali"}}, headers=cab(a_analista))
+res = r.json() if r.status_code == 200 else {}
+rev("quien organiza (Analista) puede consultar: 200 con la respuesta interpretada en `json` y sin el cuerpo en texto",
+    r.status_code == 200 and res.get("ok") and res.get("estatus") == 200 and res.get("json", {}).get("temperatura") == 21.5 and "cuerpo" not in res
+    and res.get("conector") == "Clima MX", r.text[:400])
+rev("…la API recibió la llamada", recibidas and recibidas[-1]["ruta"] == "/v1/clima/Mexicali", recibidas[-1:])
+despues = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID)["ultimaPrueba"]
+rev("…y no toca la «última prueba» del conector", despues == antes, (antes, despues))
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "no_existe", "parametros": {}}, headers=cab(a_analista))
+rev("la API responde 404: 200 con ok=false y estatus 404 (es un dato, no un error de la ruta)", r.status_code == 200 and r.json()["estatus"] == 404 and not r.json()["ok"], r.text)
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "borrar", "parametros": {}}, headers=cab(a_analista))
+rev("una operación que ya no se expone: 400", r.status_code == 400, r.text)
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_viewer))
+rev("un Viewer no consulta: 403", r.status_code == 403, r.text)
+r = c.post(f"/conectores/{ID}/consultar", json={"tenant": ORG_B, "operacion": "lista", "parametros": {}}, headers=cab(b_admin))
+rev("otra organización: 404", r.status_code == 404, r.text)
+r = c.post("/conectores/conector-00000000000000000000000000000000/consultar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_analista))
+rev("un conector que no existe: 404", r.status_code == 404, r.text)
+r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_analista))
+rev("el Analista sigue sin poder administrar conectores (listarlos): 403", r.status_code == 403, r.text)
+
+titulo("5 · descargar la especificación por URL")
+r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/openapi.json"}, headers=cab(a_admin))
+rev("por URL: la descarga, la analiza y devuelve el texto", r.status_code == 200 and r.json()["titulo"] == "Clima de prueba" and json.loads(r.json()["spec"]) == SPEC_31, r.text[:300])
+r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/docs"}, headers=cab(a_admin))
+rev("una URL que devuelve HTML: 422 con el consejo de /openapi.json", r.status_code == 422 and "openapi.json" in r.json()["detail"], r.text)
+r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": "https://10.1.2.3/openapi.json"}, headers=cab(a_admin))
+rev("una URL interna: 422 por la guarda", r.status_code == 422 and "interna" in r.json()["detail"], r.text)
+
+titulo("6 · permisos y aislamiento")
+r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_viewer))
+rev("un Viewer: 403", r.status_code == 403, r.text)
+r = c.get(f"/conectores/{ID}", params={"tenant": ORG_B}, headers=cab(b_admin))
+rev("otra organización pidiendo el conector con SU tenant: 404 igual que uno que no existe", r.status_code == 404 and r.json()["detail"] == "Ese conector no existe.", r.text)
+r = c.get(f"/conectores/{ID}", params={"tenant": ORG_A}, headers=cab(b_admin))
+rev("otra organización pidiendo con el tenant ajeno: 403", r.status_code == 403, r.text)
+r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_B, "operacion": "lista", "parametros": {}}, headers=cab(b_admin))
+r2 = c.delete(f"/conectores/{ID}", params={"tenant": ORG_B}, headers=cab(b_admin))
+rev("…ni probarlo ni borrarlo (404)", r.status_code == 404 and r2.status_code == 404, (r.text, r2.text))
+cruzados = [e for e in auditoria.eventos({auditoria.CROSS_TENANT_ACCESS}) if e.get("recurso") == "conector"]
+rev("…y el intento quedó anotado como CROSS_TENANT_ACCESS", len(cruzados) >= 1, cruzados[-1:] if cruzados else None)
+
+titulo("7 · bitácora y borrado")
+r = c.delete(f"/conectores/{ID}", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("borrar: 200 y ya no está", r.status_code == 200 and c.get(f"/conectores/{ID}", params={"tenant": ORG_A}, headers=cab(a_admin)).status_code == 404, r.text)
+eventos = auditoria.eventos({auditoria.CONNECTOR_CREATED, auditoria.CONNECTOR_UPDATED, auditoria.CONNECTOR_DELETED, auditoria.CONNECTOR_TESTED})
+acciones = {e["accion"] for e in eventos}
+rev("la bitácora tiene alta, edición, prueba y borrado", acciones == {"CONNECTOR_CREATED", "CONNECTOR_UPDATED", "CONNECTOR_DELETED", "CONNECTOR_TESTED"}, acciones)
+editado = [e for e in eventos if e["accion"] == "CONNECTOR_UPDATED" and "credencial" in (e.get("campos") or [])]
+rev("una edición con credencial nueva dice «credencial», sin su valor", editado and SECRETO not in json.dumps(eventos), editado[:1])
+
+servidor.shutdown()
+print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))
+sys.exit(1 if fallos else 0)

@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 RESULTADOS = ("ok", "no_se_puede", "consulta_invalida", "tardo", "modelo", "sin_configurar", "tope", "error")
 #: Lo que cuenta como que el SISTEMA falló (para Monitor). `no_se_puede` no: el modelo contestó que esos datos no responden la pregunta.
 FALLIDAS = ("consulta_invalida", "tardo", "modelo", "sin_configurar", "error")
+#: NEX-636: por qué no sirvió una respuesta (opcional, solo con «No»; migración 0026). Opciones fijas: Monitor las cuenta y un texto libre podría traer
+#: datos de personas.
+MOTIVOS_NO = ("no_entendio", "dato_incorrecto", "faltan_datos", "otro")
 #: Cuántos ejemplos aprobados se consideran al elegir (los más recientes): con miles, leer todos sus vectores en cada pregunta pesaría.
 MAX_EJEMPLOS_A_ELEGIR = 500
 
@@ -344,8 +347,11 @@ def recientes(tenant: str, usuario: str, limite: int = 8) -> list[dict]:
         return [{"id": f["publicId"], "pregunta": f["question"], "resultado": f["outcome"], "en": momento(f["createdAt"])} for f in tablas.filas(cur)]
 
 
-def valorar(tenant: str, usuario: str, pregunta_id: str, util: bool) -> None:
-    """«¿Te sirvió?». Solo quien preguntó, y solo una respuesta que salió bien; se puede cambiar (vale la última)."""
+def valorar(tenant: str, usuario: str, pregunta_id: str, util: bool, motivo: str | None = None) -> None:
+    """«¿Te sirvió?». Solo quien preguntó, y solo una respuesta que salió bien; se puede cambiar (vale la última). NEX-636: con «No» puede venir el
+    motivo (uno de `MOTIVOS_NO`); cada valoración lo reemplaza, así que pasar a «Sí» o contestar «No» sin motivo lo borra."""
+    if motivo is not None and (util or motivo not in MOTIVOS_NO):
+        raise ValueError(f"motivo inválido: {motivo!r} con util={util!r}")
     with tablas.transaccion() as cur:
         cur.execute("SELECT outcome FROM nexus.searchQuestions WHERE publicId = ? AND tenant = ? AND userGuid = ?", pregunta_id, tenant, usuario)
         fila = cur.fetchone()
@@ -354,8 +360,8 @@ def valorar(tenant: str, usuario: str, pregunta_id: str, util: bool) -> None:
         if fila[0] != "ok":
             raise NoValorable(pregunta_id)
         cur.execute(
-            "UPDATE nexus.searchQuestions SET useful = ?, ratedAt = SYSUTCDATETIME() WHERE publicId = ? AND tenant = ? AND userGuid = ?",
-            bool(util), pregunta_id, tenant, usuario,
+            "UPDATE nexus.searchQuestions SET useful = ?, ratingReason = ?, ratedAt = SYSUTCDATETIME() WHERE publicId = ? AND tenant = ? AND userGuid = ?",
+            bool(util), motivo, pregunta_id, tenant, usuario,
         )
 
 
@@ -534,6 +540,13 @@ def _numero(v):
     return v
 
 
+def _motivos(f: dict) -> dict:
+    """NEX-636: los «No» de un renglón del panorama por motivo, y los que no dijeron por qué."""
+    motivos = {m: int(f[f"motivo_{m}"] or 0) for m in MOTIVOS_NO}
+    motivos["sinMotivo"] = int(f["noUtiles"] or 0) - sum(motivos.values())
+    return motivos
+
+
 def panorama_monitor(dias: int = 30) -> dict:
     """Las preguntas de los últimos `dias` días por organización: cuántas, cuántas respondió, cuántas no se pudieron responder con los datos, cuántas
     fallaron, cuántas frenó el tope, cuántas reusaron una consulta, cuántas personas preguntaron, el tiempo promedio, los tokens y el costo; y los
@@ -549,7 +562,8 @@ def panorama_monitor(dias: int = 30) -> dict:
             "  SUM(CASE WHEN q.outcome = 'tope' THEN 1 ELSE 0 END) AS topadas,"
             "  SUM(CASE WHEN q.outcome = 'ok' AND q.origin IN ('ejemplo', 'anterior') THEN 1 ELSE 0 END) AS reusadas,"
             "  SUM(CASE WHEN q.useful = 1 THEN 1 ELSE 0 END) AS utiles, SUM(CASE WHEN q.useful = 0 THEN 1 ELSE 0 END) AS noUtiles,"
-            "  COUNT(DISTINCT q.userGuid) AS personas,"
+            + "".join(f"  SUM(CASE WHEN q.useful = 0 AND q.ratingReason = '{m}' THEN 1 ELSE 0 END) AS motivo_{m}," for m in MOTIVOS_NO)
+            + "  COUNT(DISTINCT q.userGuid) AS personas,"
             "  AVG(CASE WHEN q.outcome <> 'tope' THEN CAST(q.durationMs AS bigint) END) AS msPromedio,"
             "  SUM(COALESCE(q.inputTokens, 0)) AS tokensEntrada, SUM(COALESCE(q.outputTokens, 0)) AS tokensSalida,"
             "  SUM(COALESCE(q.costUsd, 0)) AS costoUsd, MAX(q.createdAt) AS ultimaEn,"
@@ -564,6 +578,8 @@ def panorama_monitor(dias: int = 30) -> dict:
                 "guid": f["tenant"], "nombre": f["nombre"], "preguntas": int(f["preguntas"]), "respondidas": int(f["respondidas"]),
                 "noSePuede": int(f["noSePuede"]), "fallidas": int(f["fallidas"]), "topadas": int(f["topadas"]), "reusadas": int(f["reusadas"]),
                 "utiles": int(f["utiles"]), "noUtiles": int(f["noUtiles"]), "personas": int(f["personas"]),
+                # NEX-636: de los «No», cuántos dijeron por qué y qué; `sinMotivo` son los que no eligieron ninguno.
+                "motivosNo": _motivos(f),
                 "msPromedio": int(f["msPromedio"]) if f["msPromedio"] is not None else None,
                 "tokensEntrada": int(f["tokensEntrada"]), "tokensSalida": int(f["tokensSalida"]),
                 "costoUsd": round(float(f["costoUsd"] or 0), 6), "ultimaEn": momento(f["ultimaEn"]), "ejemplos": int(f["ejemplos"]),
@@ -579,6 +595,7 @@ def panorama_monitor(dias: int = 30) -> dict:
     totales = {
         "preguntas": suma("preguntas"), "respondidas": suma("respondidas"), "noSePuede": suma("noSePuede"), "fallidas": suma("fallidas"),
         "topadas": suma("topadas"), "reusadas": suma("reusadas"), "utiles": suma("utiles"), "noUtiles": suma("noUtiles"),
+        "motivosNo": {m: sum(o["motivosNo"][m] for o in organizaciones) for m in (*MOTIVOS_NO, "sinMotivo")},
         "tokensEntrada": suma("tokensEntrada"), "tokensSalida": suma("tokensSalida"), "costoUsd": round(sum(o["costoUsd"] for o in organizaciones), 6),
         "msPromedio": (
             int(sum(o["msPromedio"] * (o["preguntas"] - o["topadas"]) for o in respondidas_ms) / max(1, sum(o["preguntas"] - o["topadas"] for o in respondidas_ms)))

@@ -6,8 +6,9 @@ Un proceso es un conjunto de reglas y corre sobre un EXPEDIENTE (un conjunto de 
 documentales de la organización son sus entradas (nodos de tipo `tipo-documental`: lo que se dibuja ahí es la declaración de qué documentos
 necesita el proceso del expediente), las reglas son operadores (nodos de tipo
 `operador`: igual (con su casilla `ignorarEscritura`, NEX-579, que solo se guarda si está activada), distinto, contiene, parecido (con su `minimo`, en %), mayor, mayor_igual, menor, menor_igual, entre (el único con TRES entradas:
-valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
-pregunta si el expediente trae un documento; y, o, no, implica),
+valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
+entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
+pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; y, o, no, implica),
 un `constante` es un valor fijo que se escribe en el lienzo (por ejemplo el «2» de «más de 2 socios») y los cables llevan un campo,
 el documento entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o el resultado de una regla a la entrada
 de un operador. Para «existe», la muestra `a` es el ejemplo elegido (`si` o `no`).
@@ -71,7 +72,7 @@ logger = logging.getLogger(__name__)
 _RE_ID = re.compile(r"^proceso-[a-z0-9-]{6,58}$")
 
 #: Los tipos de nodo que existen en el lienzo.
-TIPOS_DE_NODO = ("tipo-documental", "operador", "constante", "valor-final", "resultado-final")
+TIPOS_DE_NODO = ("tipo-documental", "operador", "constante", "valor-final", "resultado-final", "consulta")
 
 #: De qué clase es el valor de un nodo `constante`: las cuatro familias que el lienzo sabe comparar.
 FAMILIAS = ("texto", "numero", "fecha", "booleano")
@@ -111,6 +112,14 @@ _RESERVADAS = frozenset({"revision", "creadoPor", "creadoEn", "modificadoPor", "
 #: Lo que un cliente viejo todavía puede mandar dentro de `datos` y el servidor DESCARTA sin fallar: ni se guarda ni se devuelve. Hoy, la liga con un tipo
 #: de expediente virtual (Moibe, 2026-11-05: se quitaron los expedientes virtuales; un proceso ya no se limita a ningún tipo).
 _DESCARTADAS = frozenset({"tipoExpedienteVirtualId"})
+
+#: «Consultar API» (2026-12-04, Moibe: «haz que el motor de reglas pueda consultar un conector»): un nodo que llama a una operación de un conector de la
+#: organización con los valores que le llegan por sus entradas (una por parámetro, `p:<nombre>`) y entrega UN dato de la respuesta (`campo`: una ruta
+#: con puntos, `$estatus` = el código HTTP), de la clase `familia`, para compararlo como un campo. Del conector y la operación se guarda una FOTO
+#: (nombres y parámetros) para que el lienzo se lea aunque el conector cambie o se borre. Topes:
+_RE_CONECTOR = re.compile(r"^conector-[0-9a-f]{32}$")
+MAX_PARAMETROS_CONSULTA = 50
+MAX_CAMPO_CONSULTA = 300
 
 
 class ProcesoInvalido(ValueError):
@@ -157,6 +166,21 @@ def _numero(valor: object, que: str) -> float:
     return valor
 
 
+def _valor_fijo(valor: object) -> str:
+    """El valor de un valor fijo se guarda como texto, como lo escribe el lienzo («true», «150000», «2026-01-31»). NEX-641 «BS-16» (reporte de
+    Alexis, 2026-12-07): por API llegaba `true` sin comillas y respondía «Un valor fijo no es válido». Un sí/no o un número de JSON se guarda como su
+    texto («true» / «false», «150000», «0.5»); cualquier otra cosa se rechaza diciendo el formato."""
+    if isinstance(valor, bool):
+        return "true" if valor else "false"
+    if isinstance(valor, (int, float)) and math.isfinite(valor):
+        return str(int(valor)) if float(valor).is_integer() and abs(valor) < 1e15 else repr(float(valor))
+    if not isinstance(valor, str):
+        raise ProcesoInvalido('El valor de un valor fijo va como texto (por ejemplo "true", "150000" o "2026-01-31").')
+    if len(valor) > MAX_TEXTO:
+        raise ProcesoInvalido(f"El valor de un valor fijo no puede pasar de {MAX_TEXTO} caracteres.")
+    return valor
+
+
 def _nodo(n: object) -> dict:
     if not isinstance(n, dict):
         raise ProcesoInvalido("Un nodo del proceso no es válido.")
@@ -182,12 +206,14 @@ def _nodo(n: object) -> dict:
         if datos.get("familia") not in FAMILIAS:
             raise ProcesoInvalido("La clase de un valor fijo no es válida.")
         limpio_datos["familia"] = datos["familia"]
-        limpio_datos["valor"] = _texto(datos.get("valor", ""), "Un valor fijo", obligatorio=False)
+        limpio_datos["valor"] = _valor_fijo(datos.get("valor", ""))
     elif n["type"] == "valor-final":
         # Lo que el proceso entrega al terminar, con el nombre que lleva en la lista de la corrida (vacío = el que el lienzo le da por su número) y,
         # como un operador, el valor de EJEMPLO con que se probó mientras el lienzo no corre sobre un expediente de verdad.
         limpio_datos["nombre"] = _texto(datos.get("nombre", ""), "El nombre de un valor final", MAX_NOMBRE_FINAL, obligatorio=False)
         limpio_datos["a"] = _texto(datos.get("a", ""), "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
+    elif n["type"] == "consulta":
+        limpio_datos.update(_datos_de_consulta(datos))
     elif n["type"] == "resultado-final":
         for caso in CASOS_DEL_RESULTADO:
             limpio_datos[caso] = _texto(datos.get(caso), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
@@ -232,6 +258,38 @@ def _nodo(n: object) -> dict:
         "position": {"x": _numero(posicion.get("x"), "La posición de un nodo"), "y": _numero(posicion.get("y"), "La posición de un nodo")},
         "data": limpio_datos,
     }
+
+
+def _datos_de_consulta(datos: dict) -> dict:
+    """Lo que se guarda de un nodo «Consultar API». Un nodo recién puesto todavía no tiene conector ni operación (texto vacío): se guarda igual."""
+    conector_id = _texto(datos.get("conectorId", ""), "El conector de una consulta", 41, obligatorio=False)
+    if conector_id and not _RE_CONECTOR.match(conector_id):
+        raise ProcesoInvalido("El conector de una consulta no es válido.")
+    parametros_crudos = datos.get("parametros", [])
+    if not isinstance(parametros_crudos, list) or len(parametros_crudos) > MAX_PARAMETROS_CONSULTA:
+        raise ProcesoInvalido("Los parámetros de una consulta no son válidos.")
+    parametros = []
+    for p in parametros_crudos:
+        if not isinstance(p, dict) or not isinstance(p.get("requerido"), bool):
+            raise ProcesoInvalido("Un parámetro de una consulta no es válido.")
+        parametros.append({"nombre": _texto(p.get("nombre"), "El nombre de un parámetro de una consulta", 200), "requerido": p["requerido"]})
+    if datos.get("familia", "texto") not in FAMILIAS:
+        raise ProcesoInvalido("La clase del dato de una consulta no es válida.")
+    limpio = {
+        "conectorId": conector_id,
+        "conector": _texto(datos.get("conector", ""), "El nombre del conector de una consulta", 200, obligatorio=False),
+        "operacionId": _texto(datos.get("operacionId", ""), "La operación de una consulta", 64, obligatorio=False),
+        "operacion": _texto(datos.get("operacion", ""), "El nombre de la operación de una consulta", 300, obligatorio=False),
+        "parametros": parametros,
+        "campo": _texto(datos.get("campo", ""), "El dato de la respuesta de una consulta", MAX_CAMPO_CONSULTA, obligatorio=False),
+        "familia": datos.get("familia", "texto"),
+    }
+    # Los valores de EJEMPLO de los parámetros que llegan de un campo (como `a` y `b` de un operador), uno por parámetro.
+    for p in parametros:
+        clave = f"p:{p['nombre']}"
+        if clave in datos:
+            limpio[clave] = _texto(datos[clave], "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
+    return limpio
 
 
 def _arista(a: object) -> dict:

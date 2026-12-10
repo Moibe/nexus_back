@@ -451,10 +451,11 @@ fechas = [x["procesadoEn"] for x in r3.json()["resultados"]]
 rev("orden por fecha de procesamiento: lo más reciente primero, sin pedir el vector", r3.status_code == 200 and fechas == sorted(fechas, reverse=True) and LLAMADAS == [], str(fechas))
 r4 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", tipos=[T_INE], limite=20)
 rev("filtro por tipo documental: solo INE", r4.status_code == 200 and r4.json()["total"] >= 1 and {x["tipoDocumentalId"] for x in r4.json()["resultados"]} == {T_INE}, r4.text[:300])
-manana = (date.today() + timedelta(days=1)).isoformat()
+# Las fechas del servidor son UTC: con la fecha LOCAL la prueba fallaba después de las 18:00 en México (ya es «mañana» en UTC).
+manana = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
 r5 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", desde=manana)
 rev("filtro de fechas sin coincidencias: lista vacía con el mensaje", r5.status_code == 200 and r5.json()["total"] == 0 and r5.json()["mensaje"] == busqueda_documentos.SIN_RESULTADOS, r5.text[:200])
-r6 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", desde=date.today().isoformat(), hasta=date.today().isoformat(), limite=20)
+r6 = buscar(a_admin, ORG_A, consulta="credencial para votar vigencia", desde=datetime.now(timezone.utc).date().isoformat(), hasta=datetime.now(timezone.utc).date().isoformat(), limite=20)
 rev("hasta incluye el día", r6.status_code == 200 and r6.json()["total"] >= 1)
 k.execute("UPDATE nexus.semanticSearchSettings SET minScore = 0.70 WHERE tenant = ?", ORG_A)
 sa.commit()
@@ -486,6 +487,41 @@ indice_semantico.procesar_vencidos()
 rnuevo = buscar(a_admin, ORG_A, consulta="escritura pública notario", limite=20).json()
 rev("un documento recién indexado ya sale (la matriz se recargó sola)", rnuevo["total"] > total_antes and D_NUEVO in {x["documento"] for x in rnuevo["resultados"]})
 rev("cada organización tiene su propia matriz en memoria", set(busqueda_documentos._matrices) == {ORG_A, ORG_B})
+
+# 2026-12-04 (NEX-632 «BS-07»): un identificador exacto y un nombre suelto se encuentran aunque el sentido no alcance el mínimo. Con el mínimo en 0.90 nada
+# del doble de Google (que mide palabras) pasa por parecido; lo que salga, sale por la coincidencia exacta.
+rev("literales: un identificador (con dígitos), no una hora ni una fecha; o las palabras de una consulta corta; o nada si es larga",
+    busqueda_documentos.literales("¿Cuál es el número QU-004582?") == (["QU-004582"], True)
+    and busqueda_documentos.literales("Maria") == (["maria"], False)
+    and busqueda_documentos.literales("convocatoria con horario de 08:00 a 13:00 horas el sábado") == ([], False)
+    and busqueda_documentos.literales("receta de mole poblano con chocolate") == ([], False))
+k.execute("UPDATE nexus.semanticSearchSettings SET minScore = 0.90 WHERE tenant = ?", ORG_A)
+sa.commit()
+re1 = buscar(a_admin, ORG_A, consulta="LORA900101MDFPZN09", limite=20).json()
+rev("el identificador exacto de la CURP: sale el documento que lo trae (ine-ana) aunque el parecido por sentido no pase el mínimo",
+    {x["documento"] for x in re1["resultados"]} == {D_INE_ANA} and re1["total"] >= 1, json.dumps(re1, ensure_ascii=False)[:300])
+rev("…marcado `exacta`, con el parecido de una coincidencia exacta y el valor resaltado en el pasaje",
+    all(x["exacta"] and x["score"] >= busqueda_documentos.PARECIDO_EXACTO for x in re1["resultados"])
+    and any("LORA900101MDFPZN09" in x["pasaje"][a:b] for x in re1["resultados"] for a, b in x["resaltado"]), json.dumps(re1["resultados"][:1], ensure_ascii=False)[:300])
+re2 = buscar(a_admin, ORG_A, consulta="lora900101mdfpzn09", limite=20).json()
+rev("sin distinguir mayúsculas", {x["documento"] for x in re2["resultados"]} == {D_INE_ANA})
+re3 = buscar(a_admin, ORG_A, consulta="Lopez", limite=20).json()
+rev("una palabra suelta («Lopez», guardada como «LÓPEZ»): sale lo que la trae, sin distinguir acentos", D_INE_ANA in {x["documento"] for x in re3["resultados"]}
+    and D_ACTA in {x["documento"] for x in re3["resultados"]} and all(x["exacta"] for x in re3["resultados"]), json.dumps([x["archivo"] for x in re3["resultados"]], ensure_ascii=False))
+rev("…y una palabra suelta no se pasa de lo parecido que dice el mínimo de la organización (0.90 + margen, nunca más que un identificador)",
+    all(0.90 <= x["score"] <= busqueda_documentos.PARECIDO_EXACTO for x in re3["resultados"]))
+re4 = buscar(a_admin, ORG_A, consulta="LÓPEZ", tipos=[T_INE], limite=20).json()
+rev("el filtro de tipo documental también vale para la coincidencia exacta", re4["total"] >= 1 and {x["tipoDocumentalId"] for x in re4["resultados"]} == {T_INE})
+re5 = buscar(a_admin, ORG_A, consulta="receta de mole poblano con chocolate para la cena del sábado", limite=20).json()
+rev("una consulta larga sigue siendo solo por sentido: con el mínimo en 0.90, nada", re5["total"] == 0 and re5["resultados"] == [])
+re6 = buscar(b_admin, ORG_B, consulta="LORA900101MDFPZN09", limite=20).json()
+rev("otra organización no encuentra el identificador de Alfa", re6["total"] == 0, json.dumps(re6, ensure_ascii=False)[:200])
+re7 = buscar(b_admin, ORG_B, consulta="G12345678", limite=20).json()
+rev("…y sí el suyo", {x["documento"] for x in re7["resultados"]} == {D_PAS})
+re8 = buscar(a_admin, ORG_A, consulta="algo_100%[x]", limite=20)
+rev("los comodines de LIKE en lo buscado valen tal cual (sin error ni «todo»)", re8.status_code == 200 and re8.json()["total"] == 0, re8.text[:200])
+k.execute("UPDATE nexus.semanticSearchSettings SET minScore = 0.05 WHERE tenant = ?", ORG_A)
+sa.commit()
 
 # 2026-11-30: en dev una búsqueda salió bien y la siguiente dio «no está disponible». El vector de la consulta se repite UNA vez si Google falla,
 # y las dos fallas ya no dicen lo mismo.
@@ -578,6 +614,18 @@ rev("resaltar ignora acentos y mayúsculas", fragmentos.resaltar("Ana LÓPEZ sus
 rev("resaltar no marca palabras vacías", fragmentos.resaltar("la casa de la sociedad", "la de") == [])
 p = fragmentos.pasaje("palabra " * 200 + "notario " + "palabra " * 200, fragmentos.resaltar("palabra " * 200 + "notario " + "palabra " * 200, "notario"), 100)
 rev("el pasaje se centra en la coincidencia y sus tramos siguen apuntando a ella", p["texto"][p["resaltado"][0][0]:p["resaltado"][0][1]] == "notario" and not p["alInicio"] and not p["alFinal"], str(p)[:200])
+# NEX-631 «BS-06» (2026-12-05): una póliza (renglones unidos con saltos de línea, cifras sin espacios) daba un pasaje que empezaba en «...144.24».
+poliza = "\n".join(f"Cobertura {i}: suma asegurada $1,{i:03d},144.24 deducible 5% prima neta $3,{i:03d}.50" for i in range(40)) + "\nVigencia: del 01/01/2026 al 01/01/2027"
+pv = fragmentos.pasaje(poliza, fragmentos.resaltar(poliza, "vigencia"), 420)
+rev("pasaje de una póliza: empieza al principio de un renglón y termina al final de uno (nunca a media cifra)",
+    not pv["alInicio"] and (poliza[poliza.find(pv["texto"]) - 1] == "\n") and pv["texto"].startswith("Cobertura") and pv["texto"].endswith("2027"), repr(pv["texto"][:60]))
+rev("…y conserva el resaltado de lo buscado", any(pv["texto"][a:b].lower() == "vigencia" for a, b in pv["resaltado"]), str(pv["resaltado"]))
+lista = "Día de sesión: sábado\nNombre del empleado: Carlos Alberto Medina Ortega\n" * 15 + "Número de oficio: QU-2026-118"
+pl = fragmentos.pasaje(lista, fragmentos.resaltar(lista, "oficio"), 200)
+rev("pasaje de una lista de datos: sin renglones cortados al principio ni al final", pl["texto"].split("\n")[0].split(":")[0] in ("Día de sesión", "Nombre del empleado")
+    and pl["texto"].endswith("QU-2026-118"), repr(pl["texto"]))
+pe = fragmentos.pasaje("palabra " * 200 + "notario " + "palabra " * 200, fragmentos.resaltar("palabra " * 200 + "notario " + "palabra " * 200, "notario"), 100)
+rev("un texto con espacios sigue cortándose en espacios (sin blancos en las orillas)", not pe["texto"].startswith(" ") and not pe["texto"].endswith(" ") and pe["texto"].split()[0] == "palabra")
 rev("vectores ida y vuelta por bytes", [round(x, 5) for x in indice_semantico.de_bytes(indice_semantico.a_bytes([0.5, -1.25, 3.0]))] == [0.5, -1.25, 3.0])
 
 print()

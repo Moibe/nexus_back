@@ -239,7 +239,8 @@ try:
     cal = auditoria("DOCUMENT_TYPE_CALIBRATED")
     rev("guardar un tipo cuyo `calibradoEn` cambia (de nulo a una fecha) es un guardado a secas: 200 y YA NO deja `DOCUMENT_TYPE_CALIBRATED` (0 renglones)", r.status_code == 200 and len(cal) == 0, str(cal))
     rev("y tampoco cuenta como cambio de estado: `DOCUMENT_TYPE_STATE_CHANGED` sigue siendo solo el de activar", len(auditoria("DOCUMENT_TYPE_STATE_CHANGED")) == 1)
-    r = guardar(a_admin, org_a, ine, {**activo, "calibradoEn": "2026-10-15T02:00:00Z", "descripcion": "otra"}, r.json()["revision"])
+    # (Hasta el 2026-12-08 la «otra cosa» era la descripción; desde NEX-640 la definición de un tipo activo no se edita: ver el apartado 15.)
+    r = guardar(a_admin, org_a, ine, {**activo, "calibradoEn": "2026-10-15T02:00:00Z", "ejemploDocumental": True}, r.json()["revision"])
     rev("cambiarlo a otra fecha y editar otra cosa en el mismo guardado tampoco deja rastro: sigue en 0", r.status_code == 200 and len(auditoria("DOCUMENT_TYPE_CALIBRATED")) == 0, str(auditoria("DOCUMENT_TYPE_CALIBRATED")))
     # `DOCUMENT_TYPE_STATE_CHANGED` sigue funcionando aunque el mismo guardado cambie también el `calibradoEn` (aquí se archiva `pasaporte`, que ningún otro apartado usa)
     rev_pasaporte = next(t["revision"] for t in listar(a_admin, org_a).json()["tipos"] if t["id"] == pasaporte)
@@ -452,6 +453,101 @@ try:
     rev("guardar el archivado sin desarchivarlo sí se puede", r.status_code == 200, r.text[:200])
     r = guardar(a_otra, org_a, otro, tipo("Constancia Fiscal 3"), 1)
     rev("una revisión vieja sigue siendo `conflicto` (no `ya_existe`)", r.status_code == 409 and r.json()["detail"].get("codigo") == "conflicto", r.text[:200])
+
+    titulo("15 · Un tipo activo no se edita: 409 `tipo_activo` (NEX-640 «BS-15», 2026-12-08)")
+
+    def tipo_activo(r, *partes) -> bool:
+        d = r.json().get("detail") if r.status_code == 409 else None
+        return isinstance(d, dict) and d.get("codigo") == "tipo_activo" and d.get("partes") == list(partes) and "desactívalo o crea una versión nueva" in d.get("mensaje", "")
+
+    def leer_uno(tid: str) -> dict:
+        return next(t for t in listar(a_admin, org_a).json()["tipos"] if t["id"] == tid)
+
+    # Como lo crearía alguien por API: campos sin ids, sin umbral ni regla, uno sin tipo de dato, y un grupo con subcampos.
+    campos_api = [
+        {"nombre": "Folio", "tipoDato": "texto", "obligatorio": True, "descripcion": "El folio de la póliza", "valorEstructura": "POL-1"},
+        {"nombre": "Prima", "obligatorio": False},
+        {"nombre": "Beneficiarios", "tipoDato": "grupo", "cardinalidad": "multiple", "subcampos": [{"nombre": "Nombre", "tipoDato": "texto"}, {"nombre": "Porcentaje", "tipoDato": "numero"}]},
+    ]
+    pol = nuevo_id()
+    base = tipo("Póliza BS15", campos=campos_api, instrucciones="El titular es quien firma")
+    r = guardar(a_admin, org_a, pol, base, 0)
+    rev("crear un borrador con campos: 200", r.status_code == 200, r.text[:200])
+    activa = {**base, "estado": "activo", "version": 1, "procesadorId": "proc-pol-1", "procesadorVersion": "v1", "activadoEn": "2026-12-08T00:00:00Z"}
+    r = guardar(a_admin, org_a, pol, activa, r.json()["revision"])
+    rev("activarlo (borrador → activo) sigue pudiéndose: 200", r.status_code == 200, r.text[:200])
+    vigente = r.json()["revision"]
+    cambios_antes = len(auditoria("DOCUMENT_TYPE_STATE_CHANGED"))
+
+    rechazos = [
+        ("agregarle un campo", {**activa, "campos": campos_api + [{"nombre": "RFC", "tipoDato": "texto"}]}, ("los campos",)),
+        ("quitarle un campo", {**activa, "campos": campos_api[:2]}, ("los campos",)),
+        ("cambiarle el tipo de dato a un campo", {**activa, "campos": [{**campos_api[0], "tipoDato": "numero"}, *campos_api[1:]]}, ("los campos",)),
+        ("volver opcional un campo obligatorio", {**activa, "campos": [{**campos_api[0], "obligatorio": False}, *campos_api[1:]]}, ("los campos",)),
+        ("renombrar un campo", {**activa, "campos": [{**campos_api[0], "nombre": "Número de folio"}, *campos_api[1:]]}, ("los campos",)),
+        ("renombrar un subcampo", {**activa, "campos": [*campos_api[:2], {**campos_api[2], "subcampos": [{"nombre": "Nombre completo", "tipoDato": "texto"}, campos_api[2]["subcampos"][1]]}]}, ("los campos",)),
+        ("cambiar la descripción de un campo", {**activa, "campos": [{**campos_api[0], "descripcion": "Otra"}, *campos_api[1:]]}, ("los campos",)),
+        ("cambiar el orden de los campos", {**activa, "campos": [campos_api[1], campos_api[0], campos_api[2]]}, ("los campos",)),
+        ("cambiarle la descripción", {**activa, "descripcion": "Otra descripción"}, ("la descripción",)),
+        ("renombrarlo", {**activa, "nombre": "Póliza BS15 nueva"}, ("el nombre",)),
+        ("cambiarle el procesador", {**activa, "procesadorId": "proc-otro"}, ("el procesador o la versión",)),
+        ("cambiarle la versión", {**activa, "version": 2}, ("el procesador o la versión",)),
+        ("renombrarlo y cambiarle los campos a la vez", {**activa, "nombre": "Otra póliza", "campos": campos_api[:1]}, ("el nombre", "los campos")),
+    ]
+    for que, datos_, partes in rechazos:
+        r = guardar(a_admin, org_a, pol, datos_, vigente)
+        rev(f"{que}, dejándolo activo: 409 `tipo_activo` con {list(partes)}", tipo_activo(r, *partes), r.text[:220])
+    quedo = leer_uno(pol)
+    rev("nada de eso se guardó: misma revisión, mismos campos y nombre", quedo["revision"] == vigente and quedo["datos"]["campos"] == campos_api and quedo["datos"]["nombre"] == "Póliza BS15", str(quedo)[:200])
+    rev("…ni dejó rastro de cambio de estado", len(auditoria("DOCUMENT_TYPE_STATE_CHANGED")) == cambios_antes)
+    r = guardar(a_admin, org_a, pol, {**activa, "nombre": "Otra póliza", "campos": campos_api[:1]}, vigente)
+    msg = r.json()["detail"]["mensaje"]
+    rev("el mensaje dice qué cambiaba", "(cambiaba el nombre y los campos)" in msg, msg)
+
+    # Lo que la pantalla manda al guardar un ejemplo de un tipo activo: los campos como ella los lee (ids nuevos, umbral 75 por omisión, regla vacía, el tipo que
+    # faltaba como «», lo que es solo de captura) y el ejemplo nuevo.
+    como_pantalla = [
+        {"id": "c-1", "nombre": "Folio", "tipoDato": "texto", "valorEstructura": "POL-1", "descripcion": "El folio de la póliza", "obligatorio": True, "umbralConfianza": "75", "reglaTransformacion": "", "cardinalidad": "unico", "valoresLista": [], "valorListaEnCaptura": "", "subcampos": []},
+        {"id": "c-2", "nombre": "Prima", "tipoDato": "", "valorEstructura": "", "descripcion": "", "obligatorio": False, "umbralConfianza": "75", "reglaTransformacion": "", "cardinalidad": "unico", "valoresLista": [], "valorListaEnCaptura": "", "subcampos": []},
+        {"id": "c-3", "nombre": "Beneficiarios", "tipoDato": "grupo", "valorEstructura": "", "descripcion": "", "obligatorio": False, "umbralConfianza": "75", "reglaTransformacion": "", "cardinalidad": "multiple", "valoresLista": [], "valorListaEnCaptura": "",
+         "subcampos": [{"id": "s-1", "nombre": "Nombre", "tipoDato": "texto", "descripcion": "", "obligatorio": False}, {"id": "s-2", "nombre": "Porcentaje", "tipoDato": "numero", "descripcion": "", "obligatorio": False}], "cardinalidadSugerida": True},
+    ]
+    ejemplo = {"id": "doc-1", "nombre": "poliza.pdf", "tipo": "application/pdf", "tamanoBytes": 10, "rutaRelativa": "x/poliza.pdf", "sha256": "0" * 64, "mime": "application/pdf"}
+    r = guardar(a_admin, org_a, pol, {**activa, "campos": como_pantalla, "documentosEjemplo": [ejemplo], "pasoMaximo": 3, "guardadoEn": "2026-12-08T01:00:00Z"}, vigente)
+    rev("lo que manda la pantalla al subir un ejemplo a un tipo activo (campos releídos con ids y valores por omisión): 200", r.status_code == 200, r.text[:220])
+    vigente = r.json()["revision"]
+    permitidos = [
+        ("un recorte de ejemplo", {"recortesPorDocumento": {"doc-1": {"Folio": {"recorte": {"x": 1, "y": 2, "ancho": 3, "alto": 4, "pagina": 1}}}}}),
+        ("la marca «ejemplo documental»", {"ejemploDocumental": True}),
+        ("las instrucciones (ya no viajan al extractor)", {"instrucciones": "Otra cosa"}),
+        ("espacios de más en la descripción y el nombre", {"descripcion": "  Descripción   de Póliza BS15 ", "nombre": "Póliza  BS15"}),
+        ("el umbral de confianza y la regla de un campo (no cambian lo que lee el extractor)", {"campos": [{**como_pantalla[0], "umbralConfianza": "90", "reglaTransformacion": "trim_espacios"}, *como_pantalla[1:]]}),
+    ]
+    for que, extra in permitidos:
+        r = guardar(a_admin, org_a, pol, {**activa, "campos": como_pantalla, "documentosEjemplo": [ejemplo], **extra}, vigente)
+        rev(f"guardar {que} en el tipo activo: 200", r.status_code == 200, r.text[:220])
+        if r.status_code == 200:
+            vigente = r.json()["revision"]
+
+    # Para editarlo: desactivarlo (o crear versión nueva) lo regresa a borrador, y AHÍ sí. Aunque llegue en el mismo guardado que la edición.
+    nuevos = como_pantalla + [{"nombre": "RFC", "tipoDato": "texto"}]
+    r = guardar(a_admin, org_a, pol, {**activa, "estado": "borrador", "version": 0, "campos": nuevos}, vigente)
+    rev("desactivarlo y agregarle un campo en el mismo guardado (activo → borrador): 200", r.status_code == 200, r.text[:220])
+    r = guardar(a_admin, org_a, pol, {**activa, "estado": "borrador", "version": 0, "campos": nuevos, "descripcion": "Nueva descripción"}, r.json()["revision"])
+    rev("ya en borrador se edita lo que sea: 200", r.status_code == 200, r.text[:220])
+    r = guardar(a_admin, org_a, pol, {**activa, "campos": nuevos, "descripcion": "Nueva descripción", "procesadorId": "proc-pol-2", "version": 1}, r.json()["revision"])
+    rev("volver a activarlo con la definición nueva (borrador → activo): 200", r.status_code == 200, r.text[:220])
+    r = guardar(a_admin, org_a, pol, {**activa, "estado": "archivado", "campos": [], "descripcion": "x"}, r.json()["revision"])
+    rev("archivar un tipo activo (activo → archivado) también se puede: 200", r.status_code == 200, r.text[:220])
+    r = guardar(a_admin, org_a, pol, {**activa, "estado": "activo", "campos": [], "descripcion": "x", "procesadorId": "proc-pol-3"}, r.json()["revision"])
+    rev("…y lo archivado vuelve como estaba lo que se guarde (archivado → activo no es «editar un activo»): 200", r.status_code == 200, r.text[:220])
+
+    # Un tipo de otra organización sigue siendo 404 aunque esté activo: la regla no dice nada de los ajenos.
+    r = guardar(b_admin, org_b, pol, {**activa, "campos": []}, r.json()["revision"])
+    rev("el tipo activo de otra organización sigue respondiendo 404 (no `tipo_activo`)", r.status_code == 404, r.text[:200])
+
+    from servicios.tipos_documentales_comun import texto_de_tipo_activo
+    rev("el mensaje junta bien tres partes", "(cambiaba el nombre, la descripción y los campos)" in texto_de_tipo_activo(["el nombre", "la descripción", "los campos"]))
 finally:
     shutil.rmtree(RAIZ, ignore_errors=True)
 

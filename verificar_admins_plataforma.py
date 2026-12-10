@@ -384,6 +384,68 @@ try:
     )
     texto = json.dumps(restablecidas, ensure_ascii=False)
     rev("y ninguna contraseña queda en la bitácora", not any(t in texto for t in temporales_devueltas))
+
+    titulo("16 · Crear el administrador de una organización desde Monitor (existente o nueva), a nombre de un superadmin")
+
+    def crear_cuenta(**datos):
+        cuerpo = {"email": "x@ejemplo.com", "nombre": "Xavier", "apellidos": "Prueba", "aNombreDe": guid_ada, "enviarCorreo": False, **datos}
+        return anotar_temporal(c.post("/admins-plataforma/cuentas", json=cuerpo, headers=srv()))
+
+    r = c.get("/admins-plataforma/organizaciones", headers=srv())
+    orgs = {o["nombre"]: o for o in r.json()["organizaciones"]}
+    rev("las organizaciones activas, por nombre, con su código", r.status_code == 200 and {"Organización Dos", "Organización Tres"} <= set(orgs) and all(o["codigo"] for o in orgs.values()), r.text[:300])
+    tenants_registro.cambiar_estado(t_tres, "SUSPENDED")
+    rev("una suspendida no sale", "Organización Tres" not in {o["nombre"] for o in c.get("/admins-plataforma/organizaciones", headers=srv()).json()["organizaciones"]})
+
+    r = crear_cuenta(email="seis@ejemplo.com", nombre="Seis", apellidos="Sánchez Soto", organizacion=t_dos)
+    d = r.json()
+    rev("en una organización que ya existe: 201 con la cuenta, la organización y la contraseña", r.status_code == 201 and d["cuenta"]["email"] == "seis@ejemplo.com" and d["organizacion"] == {"guid": t_dos, "nombre": "Organización Dos", "nueva": False} and len(d["contrasenaTemporal"]) >= 12 and d["correo"] == "omitido", r.text[:300])
+    seis = d["cuenta"]["guid"]
+    rev("queda como administrador de esa organización, pendiente de su primer acceso", d["cuenta"]["estado"] == "pendiente" and any(m["tenantGuid"] == t_dos and m["rol"] == "ADMIN" for m in usuarios.por_guid(seis)["membresias"]))
+    s = entrar("seis@ejemplo.com", d["contrasenaTemporal"])
+    rev("su contraseña temporal sirve para entrar, y tendrá que cambiarla", s.status_code == 200 and s.json()["usuario"]["debeCambiarContrasena"] is True and s.json()["usuario"]["esAdminPlataforma"] is False, s.text[:200])
+    rev("Organización Dos ya no depende de un solo administrador", ver(tres).json()["organizacionesSinAdmin"] == [])
+
+    canal_real()
+    n_antes = len(enviados)
+    r = crear_cuenta(email="siete@ejemplo.com", nombre="Siete", organizacionNueva="  Seguros   del Norte ", enviarCorreo=True)
+    d = r.json()
+    rev("con una organización NUEVA: la crea con esta cuenta como su administrador", r.status_code == 201 and d["organizacion"]["nombre"] == "Seguros del Norte" and d["organizacion"]["nueva"] is True, r.text[:300])
+    t_nueva = d["organizacion"]["guid"]
+    org_nueva = tenants_registro.por_guid(t_nueva)
+    rev("la organización queda activa, con su código y su administrador", org_nueva["estado"] == "ACTIVE" and org_nueva["codigo"] and org_nueva["adminGuid"] == d["cuenta"]["guid"], str(org_nueva))
+    rev("y es el único administrador: si se retirara, se avisaría", ver(d["cuenta"]["guid"]).json()["organizacionesSinAdmin"] == [{"guid": t_nueva, "nombre": "Seguros del Norte"}])
+    rev("la bienvenida sale con la contraseña que se devolvió", d["correo"] == "enviado" and len(enviados) == n_antes + 1 and enviados[-1]["destino"] == "siete@ejemplo.com" and d["contrasenaTemporal"] in enviados[-1]["texto"], d["correo"])
+    sin_canal()
+
+    altas = [e for e in eventos("USER_CREATED") if e.get("usuarioGuid") in (seis, d["cuenta"]["guid"])]
+    rev(
+        "la bitácora pone el alta a nombre del superadmin elegido, con via «monitor» y su organización",
+        len(altas) == 2 and all(e.get("actor") == guid_ada and e.get("via") == "monitor" and e.get("rol") == "ADMIN" for e in altas)
+        and [e.get("tenantGuid") for e in altas] == [t_dos, t_nueva] and [e.get("organizacionNueva") for e in altas] == [False, True],
+        str(altas),
+    )
+    creados_ada = {x["email"]: x for x in next(a for a in lista() if a["guid"] == guid_ada)["creados"]}
+    rev(
+        "y salen entre los que creó Ada, marcadas como hechas desde Monitor",
+        creados_ada.get("seis@ejemplo.com", {}).get("desdeMonitor") is True and creados_ada["siete@ejemplo.com"]["organizacion"] == {"guid": t_nueva, "nombre": "Seguros del Norte"},
+        str(creados_ada.get("seis@ejemplo.com")),
+    )
+
+    antes_orgs = len(tenants_registro.listar())
+    r = crear_cuenta(email="seis@ejemplo.com", organizacionNueva="No Debe Existir")
+    rev("un correo ya registrado: 409 «ya_existe», y la organización nueva NO se crea", r.status_code == 409 and r.json()["detail"]["codigo"] == "ya_existe" and len(tenants_registro.listar()) == antes_orgs, r.text[:200])
+    rev("ni organización ni nombre nuevo: 400", crear_cuenta(email="o1@ejemplo.com").json()["detail"]["codigo"] == "organizacion_requerida")
+    rev("las dos a la vez: 400", crear_cuenta(email="o2@ejemplo.com", organizacion=t_dos, organizacionNueva="Otra").status_code == 400)
+    rev("una organización que no existe: 404", crear_cuenta(email="o3@ejemplo.com", organizacion=str(uuid.uuid4())).status_code == 404)
+    r = crear_cuenta(email="o4@ejemplo.com", organizacion=t_tres)
+    rev("una suspendida: 409 «organizacion_inactiva»", r.status_code == 409 and r.json()["detail"]["codigo"] == "organizacion_inactiva", r.text[:200])
+    rev("a nombre de una cuenta que no es superadmin: 400", crear_cuenta(email="o5@ejemplo.com", organizacion=t_dos, aNombreDe=tres).json()["detail"]["codigo"] == "a_nombre_de_invalido")
+    rev("a nombre de un guid que no existe: 400", crear_cuenta(email="o6@ejemplo.com", organizacion=t_dos, aNombreDe=str(uuid.uuid4())).status_code == 400)
+    rev("un correo inválido: 400", crear_cuenta(email="sin-arroba", organizacion=t_dos).status_code == 400)
+    rev("nada de lo rechazado creó cuentas", all(usuarios.para_login(f"o{i}@ejemplo.com") is None for i in range(1, 7)))
+    rev("sin la llave de servicio: 401", c.post("/admins-plataforma/cuentas", json={}).status_code == 401 and c.get("/admins-plataforma/organizaciones").status_code == 401)
+    rev("ninguna contraseña quedó en la bitácora", not any(t in json.dumps(eventos("USER_CREATED"), ensure_ascii=False) for t in temporales_devueltas))
 finally:
     sin_canal()
     shutil.rmtree(RAIZ, ignore_errors=True)

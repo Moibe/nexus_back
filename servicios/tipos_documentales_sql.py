@@ -29,6 +29,7 @@ from servicios.tipos_documentales_comun import (
     activos,
     dueños_de_procesadores,
     entra_a_un_nombre,
+    exigir_definicion_intacta,
     exigir_nombre_libre,
     momento,
     publico,
@@ -116,6 +117,7 @@ def guardar(tenant: str, tipo_id: str, datos: object, revision: int, por: str) -
                 raise NoEncontrado(tipo_id)
             if actual["revision"] != revision:
                 raise Conflicto(actual["revision"])
+            exigir_definicion_intacta(limpio, actual["datos"])  # NEX-640: la definición de un tipo activo no se edita
             _exigir_nombre_libre(cur, tenant, tipo_id, limpio, actual)
             cur.execute(
                 "UPDATE nexus.documentTypes SET dataJson = ?, revision = ?, updatedAt = sysutcdatetime(), updatedBy = ? "

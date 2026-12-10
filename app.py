@@ -581,6 +581,12 @@ from routers.webhooks import router as webhooks_router  # noqa: E402
 
 app.include_router(webhooks_router, prefix="/webhooks", dependencies=[Depends(exigir_llave)])
 
+# Conectores (2026-12-04): APIs de terceros dadas de alta con su especificación OpenAPI. Solo el front, con su llave y el JWT de quien
+# administra la organización.
+from routers.conectores import router as conectores_router  # noqa: E402
+
+app.include_router(conectores_router, prefix="/conectores", tags=["Conectores"], dependencies=[Depends(exigir_llave)])
+
 # Acceso (Sprint 1): login, refresh, logout, cambio de contraseña. Lo llama SOLO
 # la capa server del front, con la llave de servicio; el navegador recibe las
 # cookies del front. Queda fuera del dominio público como todo lo que no es
@@ -757,6 +763,30 @@ def detener_indice_semantico() -> None:
     from servicios import indice_semantico
 
     indice_semantico.detener()
+
+
+@app.on_event("startup")
+def calentar_la_busqueda() -> None:
+    """En un hilo aparte (no retrasa el arranque): saca los vectores del juego común de ejemplos de la búsqueda y la credencial de Google, para que la primera
+    pregunta después de cada reinicio no pague ~2 s de más (`busqueda.precalentar`, NEX-634). Si Google no responde o no está configurado, se queda para la
+    primera pregunta, como antes."""
+    if not SQLSERVER_HOST:
+        return
+    import threading
+
+    def calentar() -> None:
+        import asyncio
+
+        try:
+            from servicios import busqueda
+
+            n = asyncio.run(busqueda.precalentar())
+            if n:
+                logger.info("Búsqueda: %s vectores del juego común listos al arrancar.", n)
+        except Exception as exc:  # noqa: BLE001 — calentar es una ayuda: nunca tumba nada
+            logger.info("Búsqueda: no se pudo calentar al arrancar (%s); se hará con la primera pregunta.", type(exc).__name__)
+
+    threading.Thread(target=calentar, name="calentar-busqueda", daemon=True).start()
 
 
 @app.on_event("startup")

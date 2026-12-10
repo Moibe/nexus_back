@@ -33,7 +33,7 @@ CONTENEDOR = "nexus-tipos-prueba"
 IMAGEN = "mcr.microsoft.com/mssql/server:2022-latest"
 PUERTO = 14332
 BASE = "IA_Nexus_Dev"
-ESQUEMAS = ("documents", "security", "reference", "nexus")
+ESQUEMAS = ("documents", "security", "reference", "nexus", "consulta")
 SA = "Sa-" + secrets.token_urlsafe(12) + "-9!"
 DDL = "Ddl-" + secrets.token_urlsafe(12) + "-9!"
 APP = "App-" + secrets.token_urlsafe(12) + "-9!"
@@ -320,7 +320,15 @@ try:
     import pruebas_sql  # noqa: E402  (solo por `congelado`: esta prueba levanta su propio contenedor)
     from servicios import tipos_documentales_comun, tipos_documentales_sql  # noqa: E402
 
-    obs_sql = bateria(tipos_documentales_sql, tipos_documentales_comun)
+    # La batería es de antes de NEX-640 y edita tipos ACTIVOS a cada paso (renombrarlos, cambiarles el procesador): es de almacenamiento y de
+    # nombre único, así que la regla «un tipo activo no se edita» se apaga mientras corre, como ella apaga la del nombre para simular un
+    # duplicado viejo. La regla tiene su propio apartado (6), aquí contra SQL, y el 15 de verificar_tipos_documentales.py por la API.
+    regla_activo = tipos_documentales_sql.exigir_definicion_intacta
+    tipos_documentales_sql.exigir_definicion_intacta = lambda *a, **k: None
+    try:
+        obs_sql = bateria(tipos_documentales_sql, tipos_documentales_comun)
+    finally:
+        tipos_documentales_sql.exigir_definicion_intacta = regla_activo
     rev(f"corrió entera ({len(obs_sql)} observaciones)", True)
 
     titulo("3 · ¿Se comporta como lo congelado (lo que el JSONL y SQL observaban igual el 2026-11-11)?")
@@ -348,6 +356,24 @@ try:
     except pyodbc.Error:
         rev("un id repetido NO puede colarse por fuera del servicio (lo impide la base, no Python)", True)
     con.close()
+
+    titulo("6 · Un tipo activo no se edita (NEX-640 «BS-15», 2026-12-08)")
+    m = tipos_documentales_sql
+    ID_ACT = "tipo-" + "e" * 32
+    campos = [{"nombre": "Folio", "tipoDato": "texto", "obligatorio": True}]
+    t, _ = m.guardar(ORG, ID_ACT, datos("Póliza activa", estado="borrador", campos=campos), 0, YO)
+    t, _ = m.guardar(ORG, ID_ACT, datos("Póliza activa", campos=campos, procesadorId="proc-act", version=1), t["revision"], YO)
+    rev("borrador → activo: se guarda", t["datos"]["estado"] == "activo" and t["revision"] == 2, str(t["revision"]))
+    try:
+        m.guardar(ORG, ID_ACT, datos("Póliza activa", campos=campos + [{"nombre": "RFC"}], procesadorId="proc-act", version=1), 2, YO)
+        rev("agregarle un campo dejándolo activo levanta `TipoActivo`", False, "no levantó nada")
+    except tipos_documentales_comun.TipoActivo as e:
+        rev("agregarle un campo dejándolo activo levanta `TipoActivo` con [\"los campos\"]", e.partes == ["los campos"], str(e.partes))
+    rev("…y la fila no cambió (la transacción se deshizo)", m.obtener(ORG, ID_ACT)["revision"] == 2 and m.obtener(ORG, ID_ACT)["datos"]["campos"] == campos)
+    t, _ = m.guardar(ORG, ID_ACT, datos("Póliza activa", campos=[{**campos[0], "id": "c-9", "umbralConfianza": "75"}], procesadorId="proc-act", version=1, ejemploDocumental=True), 2, YO)
+    rev("con los campos releídos (id, umbral) y un ejemplo, se guarda", t["revision"] == 3, str(t["revision"]))
+    t, _ = m.guardar(ORG, ID_ACT, datos("Póliza activa", estado="borrador", campos=campos + [{"nombre": "RFC"}]), 3, YO)
+    rev("activo → borrador con la edición en el mismo guardado: se guarda", t["revision"] == 4 and len(t["datos"]["campos"]) == 2, str(t["revision"]))
 finally:
     if levantado and not DEJAR:
         docker("rm", "-f", CONTENEDOR)

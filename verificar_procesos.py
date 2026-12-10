@@ -251,8 +251,13 @@ try:
     n["nodos"].append({"id": "constante-1", "type": "constante", "position": {"x": 0, "y": 0}, "data": {"familia": "numero", "valor": "2"}})
     n["nodos"][-1]["data"]["familia"] = "marciano"
     rechaza("con un valor fijo de una clase que no existe", n, texto="clase")
-    n["nodos"][-1]["data"] = {"familia": "numero", "valor": 2}
-    rechaza("con un valor fijo que no es texto", n)
+    # NEX-641 «BS-16»: un sí/no o un número de JSON ya se acepta (se guarda como texto, más abajo); una lista o un objeto no, y el mensaje dice el formato.
+    n["nodos"][-1]["data"] = {"familia": "numero", "valor": [2]}
+    rechaza("con un valor fijo que es una lista", n, texto="va como texto")
+    n["nodos"][-1]["data"] = {"familia": "booleano", "valor": {"si": True}}
+    rechaza("con un valor fijo que es un objeto", n, texto="va como texto")
+    n["nodos"][-1]["data"] = {"familia": "numero", "valor": None}
+    rechaza("con un valor fijo nulo", n, texto="va como texto")
     n["nodos"][-1]["data"] = {"valor": "2"}
     rechaza("con un valor fijo sin su clase", n)
     n["nodos"][-1]["data"] = {"familia": "texto", "valor": "x" * 501}
@@ -351,6 +356,14 @@ try:
     fijo = next(n for n in d["nodos"] if n["id"] == "constante-1")
     rev("la muestra de varios renglones (unos 3 KB) se conserva entera", cant["data"]["a"] == muestra_larga and len(muestra_larga) > 2500, str(len(cant["data"]["a"])))
     rev("el valor fijo guarda solo su clase y su valor", fijo["data"] == {"familia": "numero", "valor": "2"} and set(fijo) == {"id", "type", "position", "data"}, str(fijo))
+    # NEX-641 «BS-16» (reporte de Alexis, 2026-12-07): por API, `true` sin comillas daba 400 «Un valor fijo no es válido».
+    for i, (familia, valor, texto) in enumerate((("booleano", True, "true"), ("booleano", False, "false"), ("numero", 150000, "150000"),
+                                                 ("numero", 2.0, "2"), ("numero", 0.5, "0.5"), ("numero", -3, "-3"))):
+        con_json = proceso(f"Valor fijo de JSON {i}")
+        con_json["nodos"].append({"id": "constante-1", "type": "constante", "position": {"x": 0, "y": 0}, "data": {"familia": familia, "valor": valor}})
+        r = guardar(a_admin, org_a, nuevo_id(), con_json, 0)
+        guardado = next((n["data"] for n in r.json()["datos"]["nodos"] if n["id"] == "constante-1"), None) if r.status_code == 200 else r.text[:200]
+        rev(f"un valor fijo {valor!r} de JSON se guarda como «{texto}»", guardado == {"familia": familia, "valor": texto}, str(guardado))
     rev("de un operador solo se guardan cuál es y sus dos muestras (lo que calculó, no)", set(cant["data"]) == {"operador", "a", "b"}, str(cant["data"]))
     rev("un operador sin muestras en sus datos las guarda vacías", next(n for n in d["nodos"] if n["id"] == "operador-3")["data"] == {"operador": "mayor", "a": "", "b": ""})
     datos_de = lambda nodo_id: next(n for n in d["nodos"] if n["id"] == nodo_id)["data"]
@@ -501,6 +514,40 @@ try:
     final_y_regla["nodos"][2]["data"]["nombre"] = "RFC"
     final_y_regla["nodos"].append({"id": "valor-final-1", "type": "valor-final", "position": {"x": 900, "y": 0}, "data": {"nombre": "RFC", "a": ""}})
     rev("una regla y un valor final pueden llamarse igual (son cosas distintas)", guardar(a_admin, org_a, nuevo_id(), final_y_regla, 0).status_code == 200)
+
+    titulo("8f · «Consultar API» (2026-12-04): el nodo de consulta a un conector")
+    CONECTOR = "conector-" + "a1" * 16
+
+    def nodo_consulta(datos: dict, nodo_id: str = "consulta-1") -> dict:
+        return {"id": nodo_id, "type": "consulta", "position": {"x": 600, "y": 0}, "data": datos}
+
+    completa = {"conectorId": CONECTOR, "conector": "Padrón", "operacionId": "estatus_rfc", "operacion": "Estatus de un RFC",
+                "parametros": [{"nombre": "rfc", "requerido": True}, {"nombre": "fecha", "requerido": False}],
+                "campo": "datos.0.estatus", "familia": "texto", "p:rfc": "XAXX010101000", "p:otro": "se va", "sobra": 1}
+    con_consulta = proceso("Con consulta")
+    con_consulta["nodos"].append(nodo_consulta(completa))
+    con_consulta["nodos"].append({"id": "valor-final-1", "type": "valor-final", "position": {"x": 900, "y": 0}, "data": {"nombre": "Estatus SAT", "a": ""}})
+    con_consulta["aristas"].append(cable("tipo-acta", "rfc", "consulta-1", "p:rfc"))
+    con_consulta["aristas"].append(cable("consulta-1", "valor", "valor-final-1", "a"))
+    r = guardar(a_admin, org_a, nuevo_id(), con_consulta, 0)
+    guardado = next((n for n in r.json()["datos"]["nodos"] if n["id"] == "consulta-1"), {}) if r.status_code == 200 else {}
+    rev("una consulta completa se guarda con su foto del conector, sus parámetros y el ejemplo de cada uno",
+        r.status_code == 200 and guardado.get("type") == "consulta" and guardado["data"].get("conectorId") == CONECTOR
+        and guardado["data"].get("parametros") == completa["parametros"] and guardado["data"].get("p:rfc") == "XAXX010101000", r.text[:400])
+    rev("…sin lo que sobra (ejemplos de parámetros que no tiene, llaves extrañas)", "p:otro" not in guardado.get("data", {}) and "sobra" not in guardado.get("data", {}), str(guardado.get("data")))
+    vacia = proceso("Consulta recién puesta")
+    vacia["nodos"].append(nodo_consulta({"conectorId": "", "conector": "", "operacionId": "", "operacion": "", "parametros": [], "campo": "", "familia": "texto"}))
+    rev("una consulta recién puesta (sin conector todavía) se guarda", guardar(a_admin, org_a, nuevo_id(), vacia, 0).status_code == 200)
+    for que, cambio in (
+        ("un conector con otra forma", {"conectorId": "../conectores"}),
+        ("una clase de dato que no existe", {"familia": "imagen"}),
+        ("un parámetro sin «requerido»", {"parametros": [{"nombre": "rfc"}]}),
+        ("51 parámetros", {"parametros": [{"nombre": f"p{i}", "requerido": False} for i in range(51)]}),
+        ("una ruta de dato de más de 300", {"campo": "x" * 301}),
+    ):
+        mala = proceso(f"Consulta mala {que}")
+        mala["nodos"].append(nodo_consulta({**completa, **cambio}))
+        rev(f"se rechaza una consulta con {que}", guardar(a_admin, org_a, nuevo_id(), mala, 0).status_code == 400)
 
     titulo("9 · Un proceso vacío y uno con cables a un punto sin nombre")
     p4 = nuevo_id()
