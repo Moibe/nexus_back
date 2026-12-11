@@ -6,7 +6,8 @@ Un proceso es un conjunto de reglas y corre sobre un EXPEDIENTE (un conjunto de 
 documentales de la organización son sus entradas (nodos de tipo `tipo-documental`: lo que se dibuja ahí es la declaración de qué documentos
 necesita el proceso del expediente), las reglas son operadores (nodos de tipo
 `operador`: igual (con su casilla `ignorarEscritura`, NEX-579, que solo se guarda si está activada), distinto, contiene, parecido (con su `minimo`, en %), mayor, mayor_igual, menor, menor_igual, entre (el único con TRES entradas:
-valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
+valor, desde y hasta; su tercera muestra va en `c`); numeros_tolerancia (NEX-648, 2026-12-10), que pasa si el valor (`a`) se aleja de la referencia (`b`),
+como máximo, su `tolerancia` en porcentaje de la referencia (de 0 a 100 con dos decimales; 0 si no trae: el mismo número); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
 entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; fechas_tolerancia (NEX-646, 2026-12-10), que pasa si
 dos fechas (`a` y `b`) coinciden o se llevan, como máximo, los días de su `tolerancia` (0 si no trae: el mismo día); sumar, restar, multiplicar, dividir y
 porcentaje (NEX-647, 2026-12-10), las CUENTAS: operan dos números (`a` y `b`; en porcentaje, `a` es el porcentaje y `b` el valor del que se saca) y entregan
@@ -112,6 +113,11 @@ UNIDADES_DE_TIEMPO = ("dias", "meses", "anios")
 #: cuál va primero. Sin ella, 0 (el mismo día, lo más estricto), como el lienzo (`TOLERANCIA_FECHAS` y `TOPE_TOLERANCIA_FECHAS` en reglas.ts).
 TOLERANCIA_FECHAS = 0
 TOPE_TOLERANCIA_FECHAS = 9999
+#: «Números con tolerancia» (NEX-648 «BS-23», 2026-12-10): pasa si el valor se aleja de la referencia, como máximo, `tolerancia` % de la referencia (con
+#: 5, de 95 a 105 contra 100). Un porcentaje de 0 a 100 con dos decimales como mucho; sin él, 0 (el mismo número), como el lienzo (`TOLERANCIA_NUMEROS`
+#: y `TOPE_TOLERANCIA_NUMEROS` en reglas.ts).
+TOLERANCIA_NUMEROS = 0
+TOPE_TOLERANCIA_NUMEROS = 100
 
 #: Lo que NO se acepta dentro de `datos`: lo pone el servidor.
 _RESERVADAS = frozenset({"revision", "creadoPor", "creadoEn", "modificadoPor", "modificadoEn", "tenant", "meta"})
@@ -266,6 +272,22 @@ def _nodo(n: object) -> dict:
             if isinstance(tolerancia, bool) or not isinstance(tolerancia, int) or not 0 <= tolerancia <= TOPE_TOLERANCIA_FECHAS:
                 raise ProcesoInvalido(f"La tolerancia de «Fechas con tolerancia» debe ser un número entero de 0 a {TOPE_TOLERANCIA_FECHAS} días.")
             limpio_datos["tolerancia"] = tolerancia
+        if limpio_datos["operador"] == "numeros_tolerancia":
+            # «Números con tolerancia» (NEX-648): el porcentaje de la referencia que puede alejarse el valor. Como en las fechas, se guarda siempre (0 si no
+            # trae). Admite dos decimales (2.5 %); se guarda redondeado a ellos y sin «.0» de más (5, no 5.0), que es como lo escribe el lienzo.
+            tolerancia = datos.get("tolerancia", TOLERANCIA_NUMEROS)
+            if (
+                isinstance(tolerancia, bool)
+                or not isinstance(tolerancia, (int, float))
+                or not math.isfinite(tolerancia)
+                or not 0 <= tolerancia <= TOPE_TOLERANCIA_NUMEROS
+                or abs(tolerancia * 100 - round(tolerancia * 100)) >= 1e-6
+            ):
+                raise ProcesoInvalido(
+                    f"La tolerancia de «Números con tolerancia» debe ser un porcentaje de 0 a {TOPE_TOLERANCIA_NUMEROS}, con dos decimales como mucho."
+                )
+            centesimas = round(tolerancia * 100)
+            limpio_datos["tolerancia"] = centesimas // 100 if centesimas % 100 == 0 else centesimas / 100
     return {
         "id": nodo_id,
         "type": n["type"],

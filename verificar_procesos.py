@@ -360,6 +360,14 @@ try:
         {"id": "operador-21", "type": "operador", "position": {"x": 6400, "y": 10}, "data": {"operador": "multiplicar", "a": "3000.3", "b": "1.16", "maximo": 5, "unidad": "dias"}},
         {"id": "operador-22", "type": "operador", "position": {"x": 6700, "y": 10}, "data": {"operador": "dividir", "a": "8250000.25", "b": "0", "ignorarEscritura": False}},
         {"id": "operador-23", "type": "operador", "position": {"x": 7000, "y": 10}, "data": {"operador": "porcentaje", "nombre": "  10 % del contrato  "}},
+        # «Números con tolerancia» (NEX-648, 2026-12-10): guarda su `tolerancia` en % de la referencia (0 a 100, dos decimales; 0 si no trae).
+        {"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "a": "$109,333,200.00", "b": "$107,400,000.00", "tolerancia": 5, "c": "no va", "maximo": 5, "minimo": 50}},
+        {"id": "operador-25", "type": "operador", "position": {"x": 7600, "y": 10}, "data": {"operador": "numeros_tolerancia"}},
+        {"id": "operador-26", "type": "operador", "position": {"x": 7900, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 2.5}},
+        {"id": "operador-27", "type": "operador", "position": {"x": 8200, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 100}},
+        {"id": "operador-28", "type": "operador", "position": {"x": 8500, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 5.0}},
+        {"id": "operador-29", "type": "operador", "position": {"x": 8800, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 0.1 + 0.2}},
+        {"id": "operador-30", "type": "operador", "position": {"x": 9100, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 99.99, "nombre": " RF-15 "}},
     ]
     listas["aristas"] += [cable("operador-2", "resultado", "operador-3", "a"), cable("constante-1", "valor", "operador-3", "b")]
     p5 = nuevo_id()
@@ -416,6 +424,17 @@ try:
         mal["nodos"] = mal["nodos"] + [{"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": malo}}]
         r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
         rev(f"«Fechas con tolerancia» con tolerancia {que}: 400", r.status_code == 400 and "Fechas con tolerancia" in r.text and "0 a 9999" in r.text, f"{r.status_code} {r.text[:160]}")
+    rev("«Números con tolerancia» guarda su tolerancia, y nada de lo que no es suyo (`c`, máximo, mínimo)", datos_de("operador-24") == {"operador": "numeros_tolerancia", "a": "$109,333,200.00", "b": "$107,400,000.00", "tolerancia": 5}, str(datos_de("operador-24")))
+    rev("«Números con tolerancia» sin tolerancia guarda 0 (el mismo número)", datos_de("operador-25") == {"operador": "numeros_tolerancia", "a": "", "b": "", "tolerancia": 0}, str(datos_de("operador-25")))
+    rev("«Números con tolerancia» acepta decimales (2.5) y el tope (100)", datos_de("operador-26")["tolerancia"] == 2.5 and datos_de("operador-27")["tolerancia"] == 100, f"{datos_de('operador-26')} {datos_de('operador-27')}")
+    rev("«Números con tolerancia»: 5.0 se guarda como 5 (entero) y 0.1 + 0.2 como 0.3, sin ruido", datos_de("operador-28")["tolerancia"] == 5 and type(datos_de("operador-28")["tolerancia"]) is int and datos_de("operador-29")["tolerancia"] == 0.3 and type(datos_de("operador-25")["tolerancia"]) is int, f"{datos_de('operador-28')} {datos_de('operador-29')}")
+    rev("«Números con tolerancia» con 99.99 y nombre propio limpio", datos_de("operador-30") == {"operador": "numeros_tolerancia", "nombre": "RF-15", "a": "", "b": "", "tolerancia": 99.99}, str(datos_de("operador-30")))
+    for que, malo in (("-1", -1), ("100.01", 100.01), ("101", 101), ("tres decimales", 2.555), ("texto", "5"), ("true", True), ("false", False), ("null", None), ("una lista", [5])):
+        mal = proceso("Tolerancia en porcentaje mala")
+        mal["nodos"] = mal["nodos"] + [{"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": malo}}]
+        r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
+        rev(f"«Números con tolerancia» con tolerancia {que}: 400", r.status_code == 400 and "Números con tolerancia" in r.text and "0 a 100" in r.text, f"{r.status_code} {r.text[:160]}")
+    rev("«Fechas con tolerancia» sigue sin aceptar decimales aunque «Números con tolerancia» sí (2.5 en días: 400)", guardar(a_admin, org_a, nuevo_id(), {**proceso("Días con decimales"), "nodos": proceso("x")["nodos"] + [{"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 2.5}}]}, 0).status_code == 400)
     rev("los cables del valor fijo y del resultado se guardan", {(a["source"], a["sourceHandle"]) for a in d["aristas"]} >= {("operador-2", "resultado"), ("constante-1", "valor")})
     n = proceso("x")
     n["nodos"][2]["data"]["a"] = "x" * 5000
