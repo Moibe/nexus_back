@@ -272,7 +272,7 @@ def _nodo(n: object) -> dict:
             # «Alguna fila coincide» (NEX-651): con qué columna del grupo se compara cada valor. Sin elegir, no se guarda (la regla queda incompleta).
             for llave in ("columnaB", "columnaC"):
                 # Tal cual (sin juntar espacios): es el nombre del subcampo y el lienzo lo busca exacto entre las columnas del grupo.
-                columna = _texto(datos.get(llave, ""), "La columna de «Alguna fila coincide»", MAX_COLUMNA, obligatorio=False)
+                columna = _texto(datos.get(llave, ""), "El nombre de la columna de «Alguna fila coincide»", MAX_COLUMNA, obligatorio=False)
                 if columna.strip():
                     limpio_datos[llave] = columna
         if limpio_datos["operador"] == "parecido":

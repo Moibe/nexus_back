@@ -448,6 +448,9 @@ try:
         mal["nodos"] = mal["nodos"] + [{"id": "operador-33", "type": "operador", "position": {"x": 10000, "y": 10}, "data": {"operador": "fila_coincide", **malo}}]
         r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
         rev(f"«Alguna fila coincide» con {que}: 400", r.status_code == 400 and "Alguna fila coincide" in r.text, f"{r.status_code} {r.text[:160]}")
+        if "columna" in que:
+            # El mensaje concuerda en género: «El nombre de la columna … no es válido» (antes decía «La columna … no es válido»).
+            rev(f"con {que}, el mensaje dice «El nombre de la columna de «Alguna fila coincide» no es válido.»", r.json().get("detail") == "El nombre de la columna de «Alguna fila coincide» no es válido.", r.text[:160])
     for que, malo in (("-1", -1), ("100.01", 100.01), ("101", 101), ("tres decimales", 2.555), ("texto", "5"), ("true", True), ("false", False), ("null", None), ("una lista", [5])):
         mal = proceso("Tolerancia en porcentaje mala")
         mal["nodos"] = mal["nodos"] + [{"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": malo}}]
