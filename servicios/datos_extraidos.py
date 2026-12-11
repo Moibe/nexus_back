@@ -744,19 +744,22 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         v = verificaciones.get(doc)
         # Cuántos campos pidieron revisión en esta extracción: los que la siguen pidiendo y los que ya se corrigieron.
         solicitados = len(abiertos) + len(resueltos)
+        # El MOTIVO de lo abierto (HU 2 de HITL, NEX-619): cuántos vinieron sin valor y cuántos con confianza menor a su umbral.
+        sin_valor = sum(1 for c in abiertos if c["valueNormalized"] is None or c["valueNormalized"] == "")
+        motivo = {"sinValor": sin_valor, "confianzaBaja": len(abiertos) - sin_valor}
         if v and v["runId"] == corrida:
             resultado[doc] = {"estado": VERIFICADO if v["requested"] else VERIFICADO_SIN_SOLICITUD, "pendientes": len(abiertos),
-                              "verificadoEn": momento(v["verifiedAt"]), "verificadoPor": v["verifiedBy"], "verificadoPorNombre": v["nombre"], "porCorrecciones": False, "solicitados": solicitados}
+                              "verificadoEn": momento(v["verifiedAt"]), "verificadoPor": v["verifiedBy"], "verificadoPorNombre": v["nombre"], "porCorrecciones": False, "solicitados": solicitados, **motivo}
         elif abiertos:
-            resultado[doc] = {"estado": REQUIERE, "pendientes": len(abiertos), "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": solicitados}
+            resultado[doc] = {"estado": REQUIERE, "pendientes": len(abiertos), "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": solicitados, **motivo}
         elif resueltos:
             # Pedía revisión y alguien corrigió TODO lo que la pedía: también está verificado (HU 3: «resolví todos los campos en duda → Revisado»).
             ultimo = max(resueltos, key=lambda c: c["correctedAt"])
             correctores.add(ultimo["correctedBy"])
             resultado[doc] = {"estado": VERIFICADO, "pendientes": 0, "verificadoEn": momento(ultimo["correctedAt"]), "verificadoPor": ultimo["correctedBy"],
-                              "verificadoPorNombre": None, "porCorrecciones": True, "solicitados": solicitados}
+                              "verificadoPorNombre": None, "porCorrecciones": True, "solicitados": solicitados, **motivo}
         else:
-            resultado[doc] = {"estado": SIN_PENDIENTES, "pendientes": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": 0}
+            resultado[doc] = {"estado": SIN_PENDIENTES, "pendientes": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": 0, **motivo}
     if correctores:
         lista = sorted(correctores)
         cur.execute(f"SELECT u.guid, {_nombre_sql('u')} AS nombre FROM nexus.users u WHERE u.guid IN ({', '.join('?' * len(lista))})", *lista)
@@ -779,7 +782,7 @@ def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
         tenant, *ids,
     )
     return {
-        f["publicId"]: {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None,
+        f["publicId"]: {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None,
                         "porCorrecciones": False, "motivo": f["errorDetail"] if f["status"] == "error" else None, "extraccion": f["status"]}
         for f in tablas.filas(cur)
     }
@@ -788,7 +791,7 @@ def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
 def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
     """Para la columna «Verificación» del expediente: por documento, `estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`
     o `sin_pendientes`), cuántos campos siguen pidiendo revisión (`pendientes`), cuántos la pidieron en esta extracción (`solicitados`, abiertos
-    o ya corregidos) y, si está verificado, cuándo y quién (`verificadoEn`,
+    o ya corregidos), el motivo de los que siguen pidiéndola (`sinValor`, `confianzaBaja`; HU 2 de HITL) y, si está verificado, cuándo y quién (`verificadoEn`,
     `verificadoPor`, `verificadoPorNombre`; `porCorrecciones` si quedó verificado porque se corrigió todo lo que pedía revisión, sin «Marcar como
     verificado»). Un documento sin datos extraídos no aparece. Sin base: `{}`."""
     ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]

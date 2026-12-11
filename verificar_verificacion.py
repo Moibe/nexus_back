@@ -14,7 +14,9 @@ Lo que se prueba:
 - «Verificar» da `verificado` si la extracción lo pedía (aunque ya se hubiera corregido) y `verificado_sin_solicitud` si no; con quién y cuándo;
 - volver a extraer deja lo nuevo sin verificar; la verificación de antes se queda en la base;
 - solo quien organiza verifica (403 a quien solo lee); documento ajeno 404; sin datos extraídos 409; queda `DOCUMENT_VERIFIED` en la bitácora;
-- borrar el documento se lleva sus verificaciones.
+- borrar el documento se lleva sus verificaciones;
+- (HU 1 de HITL) «no se pudo leer» y la zona de cada campo;
+- (HU 2 de HITL, NEX-619) la lista de documentos de la organización trae la misma `verificacion`, con el motivo (`sinValor`, `confianzaBaja`).
 """
 
 import os
@@ -294,6 +296,31 @@ try:
     corregir(adm, org, d_zona, "denominacion", "ACME SA")
     r = c.get(f"/expedientes/documentos/{d_zona}/datos", params={"tenant": org}, headers=cab(adm))
     rev("un campo corregido conserva la zona de lo que se leyó", {x["ruta"]: x for x in r.json()["campos"]}["denominacion"]["zona"] == z, r.text[:300])
+
+    titulo("8 · «Archivos procesados» trae el estado y su motivo (HU 2 de HITL, NEX-619)")
+    d_suelta = subir(adm, org, 13)  # sin expediente: también sale en la lista
+    respuestas.pop("proc-acta")
+    c.post("/ia/extraer", files={"imagen": ("a.pdf", PDF, "application/pdf")},
+           data={"procesador": "proc-acta", "version": "7", "documento": d_suelta, "tipoDocumental": acta, "tenant": org}, headers=cab(adm))
+    r = c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(adm))
+    lista = {d["id"]: d for d in r.json()["documentos"]} if r.status_code == 200 else {}
+    rev("cada documento de la lista trae la llave `verificacion`", r.status_code == 200 and lista and all("verificacion" in d for d in lista.values()), r.text[:300])
+    v = (lista.get(d_limpio) or {}).get("verificacion") or {}
+    # ACTA: socios[2].nombre con 60 % (confianza baja); capital y socios[2].acciones no vinieron (sin valor).
+    rev("en duda, con su motivo: 2 sin valor y 1 con confianza baja", v.get("estado") == "requiere_verificacion" and v.get("pendientes") == 3
+        and v.get("sinValor") == 2 and v.get("confianzaBaja") == 1, v)
+    v = (lista.get(d_exig) or {}).get("verificacion") or {}
+    rev("revisado con un campo que se dio por bueno: el motivo dice cuál quedaba (1 con confianza baja)", v.get("estado") == "verificado"
+        and v.get("sinValor") == 0 and v.get("confianzaBaja") == 1 and v.get("verificadoEn") and v.get("solicitados") == 1, v)
+    v = (lista.get(d_suelta) or {}).get("verificacion") or {}
+    rev("el que no se pudo leer, aunque no esté en ningún expediente", v.get("estado") == "no_se_pudo_leer" and v.get("sinValor") == 0 and v.get("confianzaBaja") == 0, v)
+    rev("sin ningún intento: null", d_sin in lista and lista[d_sin]["verificacion"] is None, lista.get(d_sin))
+    en_exp = verificacion(adm, org, exp)
+    rev("lo mismo que dice el expediente, documento por documento", all(lista[d]["verificacion"] == en_exp[d] for d in en_exp), {d: (lista[d]["verificacion"], en_exp[d]) for d in en_exp if lista[d]["verificacion"] != en_exp[d]})
+    rev("el expediente también trae el motivo", en_exp[d_limpio]["sinValor"] == 2 and en_exp[d_limpio]["confianzaBaja"] == 1, en_exp[d_limpio])
+    r = c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(viewer))
+    rev("quien solo lee también la recibe", r.status_code == 200 and {d["id"]: d for d in r.json()["documentos"]}[d_limpio]["verificacion"]["estado"] == "requiere_verificacion", r.text[:300])
+    rev("no trae documentos de otra organización", d_ajeno not in lista)
 finally:
     shutil.rmtree(RAIZ, ignore_errors=True)
 

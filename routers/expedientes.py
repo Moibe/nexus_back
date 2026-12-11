@@ -165,7 +165,9 @@ def crear(entrada: NuevoExpediente, authorization: str | None = Header(default=N
     summary="Listar los documentos de una organización y en qué expedientes están",
     description=(
         "Los documentos de la organización, del más viejo al más nuevo, cada uno con los expedientes en que está (`id` y `nombre`). "
-        "Con `sin_expediente=true`, solo los que no están en ninguno (el void); con `false`, solo los que están en al menos uno."
+        "Con `sin_expediente=true`, solo los que no están en ninguno (el void); con `false`, solo los que están en al menos uno. "
+        "Cada documento trae su `tipoDocumental` y su `verificacion`, la misma que al ver un expediente (`null` si nunca se ha intentado extraer), "
+        "con `sinValor` y `confianzaBaja`: de los campos que siguen pidiendo revisión, cuántos vinieron sin valor y cuántos con confianza menor a su umbral."
     ),
 )
 def listar_documentos(
@@ -175,11 +177,18 @@ def listar_documentos(
 ):
     aislamiento.exigir(authorization, tenant, "expediente")
     try:
-        return {"documentos": _con_tipo(tenant, expedientes.listar_documentos(tenant, sin_expediente))}
+        docs = _con_tipo(tenant, expedientes.listar_documentos(tenant, sin_expediente))
     except ValueError as exc:
         raise _tenant_invalido(exc) from exc
     except ErrorAlmacen as exc:
         raise almacen_no_disponible(exc) from exc
+    # HU 2 de HITL (NEX-619, 2026-12-11): «Archivos procesados» filtra lo que requiere revisión y lo ordena por motivo. Si la lectura falla, sin ella.
+    try:
+        verificacion = datos_extraidos.verificaciones_de(tenant, [d["id"] for d in docs])
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la verificación de los documentos")
+        verificacion = {}
+    return {"documentos": [{**d, "verificacion": verificacion.get(d["id"])} for d in docs]}
 
 
 def _con_tipo(tenant: str, docs: list[dict]) -> list[dict]:
@@ -322,7 +331,8 @@ def registrar_documento_manual(
         "El expediente trae `duplicados`: los tipos que tienen dos o más documentos, con cuáles son (`[{tipoId, tipoNombre, documentos: [{id, nombre}]}]`). "
         "Son marcas informativas que se calculan al leer: no se guardan y sacar un documento las quita. Cada documento trae también `verificacion` (0027): "
         "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`, `sin_pendientes` o `no_se_pudo_leer`: se intentó extraer y no quedó ningún "
-        "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `verificadoEn`, "
+        "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `sinValor` y `confianzaBaja` (el motivo de "
+        "los pendientes), `verificadoEn`, "
         "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer."
     ),
 )
