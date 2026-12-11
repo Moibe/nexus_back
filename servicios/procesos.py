@@ -22,7 +22,8 @@ Desde el 2026-11-03 el lienzo tiene dos nodos FINALES, los que dicen qué entreg
 no se compara más y que pertenecerá a un listado de valores finales de la corrida»): `valor-final` (un dato que entra a esa lista con su
 `nombre`; recibe un campo, una lista, un valor fijo, un número calculado o el pasa / no pasa de una regla) y `resultado-final` (la palabra con
 la que termina el proceso: recibe una regla y guarda tres textos libres, `si`, `no` y `sin`, para cuando la regla pasa, no pasa o no se puede
-evaluar por falta de datos; «Aprobado», «Certificado»…). Un proceso tiene a lo más UN `resultado-final`. Ninguno de los dos entrega nada a otro
+evaluar por falta de datos; «Aprobado», «Certificado»…). Desde el 2026-12-10 (NEX-650 «BS-25») puede traer una cuarta, `alerta`, para cuando la
+regla pasa pero la que llega a su segunda entrada («Alerta», el punto `alerta`) no; solo la traen los que la usan. Un proceso tiene a lo más UN `resultado-final`. Ninguno de los dos entrega nada a otro
 nodo: solo reciben cable.
 
 Guardado, un proceso es su `nombre`, su `descripcion` y el dibujo: `nodos` y `aristas`. Es lo mismo que maneja el lienzo del
@@ -85,6 +86,9 @@ FAMILIAS = ("texto", "numero", "fecha", "booleano")
 #: Las tres palabras con las que puede terminar un proceso (nodo `resultado-final`): cuando la condición que le llega se cumple (`si`), no se
 #: cumple (`no`) o no se puede evaluar por falta de datos (`sin`). Son texto libre de la organización («Aprobado», «Certificado»…).
 CASOS_DEL_RESULTADO = ("si", "no", "sin")
+#: Desde el 2026-12-10 (NEX-650 «BS-25») un cuarto caso, OPCIONAL: `alerta`, cuando la condición se cumple pero la regla que llega a la entrada
+#: «Alerta» del Resultado no se cumple (o le faltan datos). Su palabra solo la traen los procesos que la usan.
+CASO_ALERTA = "alerta"
 
 #: Topes. Un proceso normal tiene unas decenas de nodos; esto es para que un cliente descontrolado no llene el disco.
 MAX_NODOS = 300
@@ -231,6 +235,10 @@ def _nodo(n: object) -> dict:
     elif n["type"] == "resultado-final":
         for caso in CASOS_DEL_RESULTADO:
             limpio_datos[caso] = _texto(datos.get(caso), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
+        # NEX-650 «BS-25»: la palabra de «alerta» (la condición se cumple, pero la regla conectada a la entrada «Alerta» no). Es opcional y se guarda
+        # SOLO si viene, como la manda el lienzo (cuando esa entrada tiene cable o la palabra no es la de siempre): un Resultado de antes se guarda igual.
+        if "alerta" in datos:
+            limpio_datos["alerta"] = _texto(datos.get("alerta"), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
     else:
         limpio_datos["operador"] = _texto(datos.get("operador"), "El operador de un nodo", 40)
         # NEX-613: el nombre de negocio de la regla («Vigencia de la INE»). Se guarda SOLO si tiene algo (sin espacios de más), para que una regla

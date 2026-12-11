@@ -26,7 +26,7 @@ oráculo. Este módulo hace las tres cosas que sí son del back:
 `listar` filtra por fecha, proceso, estado y persona (y, desde antes, por expediente). Los filtros se combinan con Y; dentro de uno de lista (proceso,
 persona, caso) basta con que la ejecución cumpla UNO. `desde` incluye el instante y `hasta` NO lo incluye: quien arma el rango (la pantalla) piensa en
 días de SU hora local, del inicio del primer día al inicio del día siguiente al último, y así no importa a cuántas horas de UTC esté. El «estado» es el
-caso con el que terminó (`si`, `no` o `sin`): las palabras del Resultado las escribe cada organización, el caso es lo que no cambia. Qué se puede elegir
+caso con el que terminó (`si`, `no`, `sin` o, desde la 0028, `alerta`): las palabras del Resultado las escribe cada organización, el caso es lo que no cambia. Qué se puede elegir
 lo dice `opciones_de_filtro`, y sale de lo que ESTÁ en el historial y no del catálogo vivo: un proceso borrado, o alguien que ya no está, siguen en la foto
 y se pueden filtrar. El filtro por expediente virtual se quitó con los virtuales (2026-11-05).
 
@@ -66,7 +66,18 @@ from config import SQLSERVER_HOST
 from servicios import datos_extraidos, esquema, expedientes, procesos, tipos_documentales
 from servicios.tipos_documentales_comun import momento
 
-CASOS = ("si", "no", "sin")
+#: Cómo puede terminar una ejecución. `alerta` (NEX-650 «BS-25», migración 0028): la condición del Resultado se cumplió pero la regla de su entrada
+#: «Alerta» no; es una ejecución completa, como `si` y `no`.
+CASOS = ("si", "no", "sin", "alerta")
+#: La palabra de `alerta` cuando el proceso no guardó otra (`TEXTOS_DEL_RESULTADO.alerta` en `reglas.ts` del front).
+PALABRA_ALERTA_POR_OMISION = "Alerta"
+
+
+def _tiene_entrada_alerta(datos: dict, resultado_id: Any) -> bool:
+    """¿Le llega un cable al punto «alerta» del Resultado? Sin él, un proceso no puede terminar con alerta (NEX-650)."""
+    return any(
+        isinstance(a, dict) and a.get("target") == resultado_id and a.get("targetHandle") == "alerta" for a in datos.get("aristas") or []
+    )
 FORMAS_FINAL = ("valor", "lista", "veredicto")
 FAMILIAS = ("texto", "numero", "fecha", "booleano")
 ESTADOS_FINAL = ("listo", "sin_valores", "sin_conexion")
@@ -364,7 +375,11 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
     caso = resultado["caso"]
     texto = _texto(resultado.get("texto"), "La palabra del resultado", MAX_TEXTO_RESULTADO).strip()
     nodos_resultado = _nodos(datos, "resultado-final")
-    if len(nodos_resultado) != 1 or (nodos_resultado[0].get("data") or {}).get(caso) != texto:
+    palabra = (nodos_resultado[0].get("data") or {}).get(caso) if len(nodos_resultado) == 1 else None
+    if caso == "alerta" and palabra is None and len(nodos_resultado) == 1 and _tiene_entrada_alerta(datos, nodos_resultado[0].get("id")):
+        # NEX-650: un Resultado con cable a «Alerta» pero sin su palabra guardada (llegó así por la API; el lienzo siempre la guarda) dice la de siempre.
+        palabra = PALABRA_ALERTA_POR_OMISION
+    if palabra is None or palabra.strip() != texto:
         raise EjecucionInvalida("La palabra del resultado no es la que el proceso tiene para ese caso.")
 
     ids_finales = {n["id"] for n in _nodos(datos, "valor-final")}
@@ -472,7 +487,7 @@ def listar(
     hasta: datetime | None = None,
 ) -> dict:
     """El historial de la organización, de la más reciente a la más antigua. Filtros opcionales, que se combinan con Y: `expediente` (un id),
-    `proceso` y `persona` (uno o varios ids: basta con que sea de UNO), `caso` (`si`, `no` o `sin`, uno o varios: cómo terminó) y el rango de fechas, `desde`
+    `proceso` y `persona` (uno o varios ids: basta con que sea de UNO), `caso` (`si`, `no`, `sin` o `alerta`, uno o varios: cómo terminó) y el rango de fechas, `desde`
     (incluido) y `hasta` (NO incluido; sin zona se toma por UTC). `limite` (1 a 200) es cuántas entrega; `antes` es el id de la última que ya se vio, para
     pedir las siguientes. Devuelve `{ejecuciones, total, hayMas}`: `total` cuenta todas las que cumplen los filtros. Sin base: vacío. Un filtro que no
     vale (un caso que no existe, más de `MAX_FILTROS` valores) es `ValueError`."""
@@ -481,7 +496,7 @@ def listar(
     casos = _valores("caso", caso)
     for un_caso in casos:
         if un_caso not in CASOS:
-            raise ValueError("El caso de una ejecución es «si», «no» o «sin».")
+            raise ValueError("El caso de una ejecución es «si», «no», «sin» o «alerta».")
     if not SQLSERVER_HOST:
         return {"ejecuciones": [], "total": 0, "hayMas": False}
     tablas = _tablas()

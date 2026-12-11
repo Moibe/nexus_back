@@ -50,7 +50,7 @@ class NuevaEjecucion(BaseModel):
     expedienteId: str = Field(..., description="El expediente sobre el que se corrió (el completo)")
     procesoId: str = Field(..., description="El proceso que se corrió")
     procesoRevision: int = Field(..., ge=1, description="La revisión del proceso que `/ejecuciones/preparar` entregó y con la que se corrió")
-    resultado: dict = Field(..., description="Con qué palabra terminó: `{caso: si|no|sin, texto}`; el texto tiene que ser el que el proceso tiene para ese caso")
+    resultado: dict = Field(..., description="Con qué palabra terminó: `{caso: si|no|sin|alerta, texto}`; el texto tiene que ser el que el proceso tiene para ese caso")
     valoresFinales: list[dict] = Field(default_factory=list, description="La lista de valores finales que entregó, uno por cada nodo «Valor final» del proceso")
     detalle: dict = Field(..., description="La foto de cómo salió cada regla y de qué documentos y campos se tomó cada dato")
 
@@ -155,7 +155,7 @@ def guardar(entrada: NuevaEjecucion, authorization: str | None = Header(default=
     summary="El historial de ejecuciones de la organización",
     description=(
         "De la más reciente a la más antigua. Filtros opcionales, que se combinan con Y: `expediente` (un id); `proceso` y `persona` (ids; el "
-        "parámetro se repite, `proceso=a&proceso=b`, y basta con que sea de UNO); `caso` (`si`, `no` o `sin`, también repetible: cómo terminó, y `sin` son "
+        "parámetro se repite, `proceso=a&proceso=b`, y basta con que sea de UNO); `caso` (`si`, `no`, `sin` o `alerta`, también repetible: cómo terminó, y `sin` son "
         "las incompletas); y el rango de fechas, `desde` (incluido) y `hasta` (NO incluido), en ISO 8601, sin zona se toma por UTC. `limite` (1 a 200, por "
         "omisión 50) dice cuántas entrega y `antes` es el id de la última que ya se vio, para pedir las siguientes. Devuelve `ejecuciones`, `total` (de las "
         "que cumplen los filtros) y `hayMas`. Cada ejecución trae `virtual`: `null` si es nueva y `{id, nombre, tipoNombre}` si es de las que se corrieron sobre un "
@@ -168,7 +168,7 @@ def listar(
     expediente: str | None = Query(None, description="Solo las de este expediente"),
     proceso: list[str] | None = Query(None, description="Solo las de estos procesos (sus ids; el parámetro se repite)"),
     persona: list[str] | None = Query(None, description="Solo las que ejecutaron estas personas (sus ids; el parámetro se repite)"),
-    caso: list[str] | None = Query(None, description="Solo las que terminaron así: `si` (se cumplió), `no` (no se cumplió) o `sin` (faltaron datos); se repite"),
+    caso: list[str] | None = Query(None, description="Solo las que terminaron así: `si` (se cumplió), `no` (no se cumplió), `sin` (faltaron datos) o `alerta` (se cumplió, pero no la regla de «Alerta»); se repite"),
     desde: datetime | None = Query(None, description="Solo las ejecutadas desde este instante, él incluido (ISO 8601; sin zona, UTC)"),
     hasta: datetime | None = Query(None, description="Solo las ejecutadas ANTES de este instante, él no incluido (ISO 8601; sin zona, UTC)"),
     limite: int = Query(ejecuciones.LIMITE_POR_OMISION, ge=1, le=ejecuciones.LIMITE_MAXIMO, description="Cuántas entregar"),

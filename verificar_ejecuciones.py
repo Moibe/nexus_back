@@ -636,7 +636,10 @@ try:
     rev("la ejecución que se guardó por el servicio dejó nulas las tres columnas de virtual", tuple(cur.fetchone()) == (None, None, None))
     rev("la base rechaza «completa» con el caso `sin` (faltaron datos no es una corrida completa)", "CK_processRuns_statusOutcome" in (insertar_corrida(outcomeCase="sin", status="completa") or ""))
     rev("y «incompleta» con un caso que sí decidió", "CK_processRuns_statusOutcome" in (insertar_corrida(outcomeCase="no", status="incompleta") or ""))
-    rev("un caso que no es si / no / sin", "CK_processRuns_outcomeCase" in (insertar_corrida(outcomeCase="xx") or ""))
+    rev("un caso que no es si / no / sin / alerta", "CK_processRuns_outcomeCase" in (insertar_corrida(outcomeCase="xx") or ""))
+    rev("NEX-650: la base acepta `alerta` como corrida completa", insertar_corrida(outcomeCase="alerta") is None)
+    rev("NEX-650: y la rechaza como incompleta (sí se decidió)", "CK_processRuns_statusOutcome" in (insertar_corrida(outcomeCase="alerta", status="incompleta") or ""))
+    rev("NEX-650: con mayúsculas no es `alerta`", "CK_processRuns_outcomeCase" in (insertar_corrida(outcomeCase="ALERTA") or ""))
     rev("una palabra en blanco", "CK_processRuns_outcomeText" in (insertar_corrida(outcomeText="   ") or ""))
     rev("un detalle que no es JSON", "CK_processRuns_detailJson" in (insertar_corrida(detailJson="no es json") or ""))
     rev("una foto del proceso que no es JSON", "CK_processRuns_definitionJson" in (insertar_corrida(definitionJson="{") or ""))
@@ -813,7 +816,7 @@ try:
     rev("los tres estados juntos no dejan fuera nada", F(caso=["si", "no", "sin"])["total"] == 8)
     for malo in ("quizá", "SI", "completa"):
         r = historial(adm_b, otra, caso=malo)
-        rev(f"un estado que no existe ({malo!r}): 400, y lo dice", r.status_code == 400 and "«si», «no» o «sin»" in r.text, f"{r.status_code} {r.text[:120]}")
+        rev(f"un estado que no existe ({malo!r}): 400, y lo dice", r.status_code == 400 and "«si», «no», «sin» o «alerta»" in r.text, f"{r.status_code} {r.text[:120]}")
 
     rev("`desde` incluye el instante exacto", letras(F(desde="2026-10-15T12:00:00Z")) == "BCDEFGH" and letras(F(desde="2026-10-15T12:00:01Z")) == "CDEFGH")
     rev("`hasta` NO incluye el instante exacto", letras(F(hasta="2026-10-15T12:00:00Z")) == "A" and letras(F(hasta="2026-10-15T12:00:01Z")) == "AB")
@@ -886,6 +889,37 @@ try:
     rev("al abrir una vieja, su ventana de detalle trae el virtual igual que en la lista", vista["virtual"] == viejas["A"]["virtual"] and vista["id"] == id_vieja, str(vista.get("virtual")))
     rev("al abrir una nueva, `virtual` es null", abrir(adm_b, otra, id_nueva).json()["virtual"] is None)
     rev("pedir el filtro por virtual (aunque sea el de una vieja) NO filtra: ya no existe", F(virtual=viejas["A"]["virtual"]["id"])["total"] == 8 and F(virtual="expediente-virtual-no-existe")["total"] == 8)
+    titulo("17 · NEX-650 «BS-25»: el caso `alerta` del Resultado")
+    # NEX-650 «BS-25» (migración 0028): el cuarto caso, `alerta`. Solo vale en un proceso cuyo Resultado tiene esa palabra.
+    pid_sin_alerta = "proceso-" + uuid.uuid4().hex
+    guardar_proceso(adm, org, pid_sin_alerta, proceso_base(nombre="Validar identidad sin alerta"), 0)
+    rev_sin_alerta = preparar(adm, org, juan, pid_sin_alerta).json()["proceso"]["revision"]
+    r = registrar(adm, cuerpo(procesoId=pid_sin_alerta, procesoRevision=rev_sin_alerta, resultado={"caso": "alerta", "texto": "Alerta"}))
+    rev("NEX-650: el caso `alerta` en un proceso cuyo Resultado no tiene esa palabra: 400", r.status_code == 400 and "no es la que el proceso" in r.text, r.text[:200])
+    pid_alerta = "proceso-" + uuid.uuid4().hex
+    res_alerta = n_res()
+    res_alerta["data"]["alerta"] = "Con observaciones"
+    base_alerta = proceso_base(nombre="Validar identidad con alerta")
+    base_alerta["nodos"] = [n for n in base_alerta["nodos"] if n["type"] != "resultado-final"] + [res_alerta]
+    base_alerta["aristas"] = base_alerta["aristas"] + [cable("operador-1", "resultado", "resultado-final", "alerta")]
+    rev("NEX-650: un proceso con la palabra de «alerta» se guarda", guardar_proceso(adm, org, pid_alerta, base_alerta, 0).status_code == 200)
+    prep_alerta = preparar(adm, org, juan, pid_alerta).json()
+    r = registrar(adm, cuerpo(procesoId=pid_alerta, procesoRevision=prep_alerta["proceso"]["revision"], resultado={"caso": "alerta", "texto": "Con observaciones"}))
+    e_alerta = r.json() if r.status_code == 201 else {}
+    rev("NEX-650: con esa palabra, el caso `alerta` se guarda y es una ejecución COMPLETA", r.status_code == 201 and e_alerta.get("resultado") == {"caso": "alerta", "texto": "Con observaciones"} and e_alerta.get("estado") == "completa", r.text[:200])
+    rev("NEX-650: y se lee igual del historial, también filtrando por `caso=alerta`",
+        [e["id"] for e in historial(adm, org, caso="alerta", proceso=pid_alerta).json()["ejecuciones"]] == [e_alerta.get("id")]
+        and e_alerta.get("id") not in [e["id"] for e in historial(adm, org, caso=["si", "no", "sin"], proceso=pid_alerta).json()["ejecuciones"]])
+    rev("NEX-650: la palabra de «alerta» no vale con otro caso", registrar(adm, cuerpo(procesoId=pid_alerta, procesoRevision=prep_alerta["proceso"]["revision"], resultado={"caso": "si", "texto": "Con observaciones"})).status_code == 400)
+    # Guardado por la API con el cable a «alerta» pero sin su palabra: vale la de siempre, «Alerta»; sin el cable, ni esa.
+    pid_sin_palabra = "proceso-" + uuid.uuid4().hex
+    sin_palabra = proceso_base(nombre="Con cable a alerta y sin palabra")
+    sin_palabra["aristas"] = sin_palabra["aristas"] + [cable("operador-1", "resultado", "resultado-final", "alerta")]
+    guardar_proceso(adm, org, pid_sin_palabra, sin_palabra, 0)
+    rev_sin_palabra = preparar(adm, org, juan, pid_sin_palabra).json()["proceso"]["revision"]
+    r = registrar(adm, cuerpo(procesoId=pid_sin_palabra, procesoRevision=rev_sin_palabra, resultado={"caso": "alerta", "texto": "Alerta"}))
+    rev("NEX-650: con cable a «alerta» y sin palabra guardada, vale «Alerta» (la de siempre)", r.status_code == 201 and r.json()["resultado"] == {"caso": "alerta", "texto": "Alerta"}, r.text[:200])
+    rev("NEX-650: …pero ninguna otra", registrar(adm, cuerpo(procesoId=pid_sin_palabra, procesoRevision=rev_sin_palabra, resultado={"caso": "alerta", "texto": "Alertas"})).status_code == 400)
 except Exception:  # noqa: BLE001 — una excepción que no es una aserción (p. ej. un resultado sin la forma que se esperaba) se anota como falla, y la prueba llega a su resumen
     import traceback
 

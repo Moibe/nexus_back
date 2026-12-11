@@ -534,6 +534,35 @@ try:
         nodo["data"][caso] = "   "
         vacio["nodos"].append(nodo)
         rev(f"la palabra «{caso}» en blanco: no se guarda", guardar(a_admin, org_a, nuevo_id(), vacio, 0).status_code == 400)
+    # NEX-650 «BS-25»: la cuarta palabra, «alerta», es opcional: se guarda solo si viene, y si viene tiene que ser una palabra.
+    con_alerta = proceso("Resultado con alerta")
+    nodo = nodo_resultado()
+    nodo["data"]["alerta"] = "  Aprobada con observaciones "
+    con_alerta["nodos"].append(nodo)
+    con_alerta["aristas"].append(cable("operador-1", "resultado", "resultado-final", "alerta"))
+    r = guardar(a_admin, org_a, nuevo_id(), con_alerta, 0)
+    guardado = next((n for n in r.json()["datos"]["nodos"] if n["id"] == "resultado-final"), {}) if r.status_code == 200 else {}
+    rev(
+        "NEX-650: un Resultado con palabra de «alerta» la guarda tal cual, con su cable a la entrada «alerta»",
+        r.status_code == 200
+        and guardado.get("data", {}).get("alerta") == "  Aprobada con observaciones "
+        and any(a["targetHandle"] == "alerta" for a in r.json()["datos"]["aristas"]),
+        r.text[:200],
+    )
+    sin_alerta = proceso("Resultado sin alerta")
+    sin_alerta["nodos"].append(nodo_resultado())
+    r = guardar(a_admin, org_a, nuevo_id(), sin_alerta, 0)
+    rev(
+        "NEX-650: un Resultado sin «alerta» se guarda como antes (no se le agrega la llave)",
+        r.status_code == 200 and set(next(n for n in r.json()["datos"]["nodos"] if n["id"] == "resultado-final")["data"]) == {"si", "no", "sin"},
+        r.text[:200],
+    )
+    for mala_alerta, que in (("   ", "en blanco"), ("a" * 61, "de 61 caracteres"), (7, "que no es texto"), (None, "nula")):
+        malo = proceso("Alerta mala")
+        nodo = nodo_resultado()
+        nodo["data"]["alerta"] = mala_alerta
+        malo["nodos"].append(nodo)
+        rev(f"NEX-650: la palabra «alerta» {que}: no se guarda", guardar(a_admin, org_a, nuevo_id(), malo, 0).status_code == 400)
     mala = proceso("Palabra que no es texto")
     mala["nodos"].append(nodo_resultado(si=7))
     rev("una palabra del resultado que no es texto: no se guarda", guardar(a_admin, org_a, nuevo_id(), mala, 0).status_code == 400)

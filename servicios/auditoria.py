@@ -100,7 +100,7 @@ DOCUMENT_TYPE_CALIBRATED = "DOCUMENT_TYPE_CALIBRATED"
 PROCESS_CREATED = "PROCESS_CREATED"
 PROCESS_DELETED = "PROCESS_DELETED"
 # Se ejecutó un proceso sobre un expediente (`servicios/ejecuciones.py`, historial de «Ejecuciones»). Lleva quién, de qué organización, qué
-# ejecución (`ejecucionId`), qué proceso (`procesoId`, `nombre`), sobre qué expediente (`expedienteId`) y cómo terminó (`caso`: `si`, `no` o `sin`,
+# ejecución (`ejecucionId`), qué proceso (`procesoId`, `nombre`), sobre qué expediente (`expedienteId`) y cómo terminó (`caso`: `si`, `no`, `sin` o `alerta`,
 # y la palabra `resultado`). Solo se anota cuando la ejecución quedó guardada en el historial. Hasta el 2026-11-05 llevaba además el expediente virtual
 # (`expedienteVirtualId`); ya no hay expedientes virtuales y el campo no se escribe (los renglones viejos de la bitácora lo conservan).
 PROCESS_RUN_RECORDED = "PROCESS_RUN_RECORDED"
