@@ -368,6 +368,9 @@ try:
         {"id": "operador-28", "type": "operador", "position": {"x": 8500, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 5.0}},
         {"id": "operador-29", "type": "operador", "position": {"x": 8800, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 0.1 + 0.2}},
         {"id": "operador-30", "type": "operador", "position": {"x": 9100, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 99.99, "nombre": " RF-15 "}},
+        # «CLABE válida» (NEX-649): no tiene nada propio que guardar; lo que no es suyo (una tolerancia, un mínimo) no se guarda.
+        {"id": "operador-31", "type": "operador", "position": {"x": 9400, "y": 10}, "data": {"operador": "clabe", "a": "032 180 00011835971 9", "b": "", "tolerancia": 5, "minimo": 50, "c": "no va"}},
+        {"id": "operador-32", "type": "operador", "position": {"x": 9700, "y": 10}, "data": {"operador": "clabe", "nombre": " V-09 "}},
     ]
     listas["aristas"] += [cable("operador-2", "resultado", "operador-3", "a"), cable("constante-1", "valor", "operador-3", "b")]
     p5 = nuevo_id()
@@ -429,6 +432,8 @@ try:
     rev("«Números con tolerancia» acepta decimales (2.5) y el tope (100)", datos_de("operador-26")["tolerancia"] == 2.5 and datos_de("operador-27")["tolerancia"] == 100, f"{datos_de('operador-26')} {datos_de('operador-27')}")
     rev("«Números con tolerancia»: 5.0 se guarda como 5 (entero) y 0.1 + 0.2 como 0.3, sin ruido", datos_de("operador-28")["tolerancia"] == 5 and type(datos_de("operador-28")["tolerancia"]) is int and datos_de("operador-29")["tolerancia"] == 0.3 and type(datos_de("operador-25")["tolerancia"]) is int, f"{datos_de('operador-28')} {datos_de('operador-29')}")
     rev("«Números con tolerancia» con 99.99 y nombre propio limpio", datos_de("operador-30") == {"operador": "numeros_tolerancia", "nombre": "RF-15", "a": "", "b": "", "tolerancia": 99.99}, str(datos_de("operador-30")))
+    rev("«CLABE válida» guarda su ejemplo tal cual (con espacios) y nada que no sea suyo", datos_de("operador-31") == {"operador": "clabe", "a": "032 180 00011835971 9", "b": ""}, str(datos_de("operador-31")))
+    rev("«CLABE válida» sin ejemplo y con nombre propio limpio", datos_de("operador-32") == {"operador": "clabe", "nombre": "V-09", "a": "", "b": ""}, str(datos_de("operador-32")))
     for que, malo in (("-1", -1), ("100.01", 100.01), ("101", 101), ("tres decimales", 2.555), ("texto", "5"), ("true", True), ("false", False), ("null", None), ("una lista", [5])):
         mal = proceso("Tolerancia en porcentaje mala")
         mal["nodos"] = mal["nodos"] + [{"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": malo}}]
