@@ -314,6 +314,9 @@ try:
     rev("«Fecha de nacimiento» y «CURP», por su nombre de la biblioteca", v["Fecha de nacimiento"]["valores"] == ["1980-01-01"] and v["CURP"]["valores"] == ["PEPJ800101HDFRRN09"])
     rev("un campo «1 a N» es una LISTA en el orden del documento, con la confianza MÁS BAJA", v["Teléfonos"] == {"forma": "lista", "valores": ["5511", "5522"], "confianza": 60.0, "pagina": 1}, str(v.get("Teléfonos")))
     rev("un grupo que se repite entrega sus FILAS (cuántas son)", v["Socios"]["forma"] == "filas" and v["Socios"]["valores"] == ["1", "2"], str(v.get("Socios")))
+    rev("NEX-651: y lo que trae cada fila, por el nombre de su columna en la biblioteca (para «Alguna fila coincide»)",
+        v["Socios"].get("filas") == [{"Nombre": "Ana", "Acciones": "50"}, {"Nombre": "Luis", "Acciones": "50"}], str(v.get("Socios")))
+    rev("NEX-651: una columna o un campo suelto no traen `filas`", "filas" not in v["Socios.Nombre"] and "filas" not in v["Nombre"])
     rev("y cada columna del grupo, como lista: «Socios.Nombre» y «Socios.Acciones»", v["Socios.Nombre"]["valores"] == ["Ana", "Luis"] and v["Socios.Acciones"]["valores"] == ["50", "50"] and v["Socios.Nombre"]["confianza"] == 85.0, str(v.get("Socios.Nombre")))
     rev("una columna de un grupo que NO se repite es un valor: «Domicilio.Calle»; y ese grupo no entrega nada por sí mismo", v["Domicilio.Calle"] == {"forma": "valor", "valores": ["Reforma 1"], "confianza": 88.0, "pagina": 1} and "Domicilio" not in v)
     vc = docs[td_comp]["valores"] or {}
@@ -343,6 +346,8 @@ try:
 
     vals_ausentes = ejecuciones_servicio._valores_de(CAMPOS_INE, hechos_ausentes)
     rev("una fila de la que solo se sabe que le faltó un dato cuenta como fila del grupo (3), y sus columnas solo traen lo que sí vino", vals_ausentes["Socios"]["valores"] == ["1", "2", "3"] and vals_ausentes["Socios.Nombre"]["valores"] == ["Ana", "Luis"], str(vals_ausentes.get("Socios")))
+    rev("NEX-651: en `filas`, esa tercera fila está con sus columnas vacías (`None`): las filas no se recorren como las listas",
+        vals_ausentes["Socios"]["filas"] == [{"Nombre": "Ana", "Acciones": "50"}, {"Nombre": "Luis", "Acciones": "50"}, {"Nombre": None, "Acciones": None}], str(vals_ausentes["Socios"].get("filas")))
 
     titulo("2 · Los nombres: lo que el lienzo llama de una manera y Google de otra")
     rev("`nombres_en_google`: «Año de registro» → ano_de_registro; un subcampo lleva el grupo; el grupo, su propio nombre", esquema.nombres_en_google(CAMPOS_INE) == {

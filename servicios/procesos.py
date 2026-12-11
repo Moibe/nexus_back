@@ -11,7 +11,9 @@ como máximo, su `tolerancia` en porcentaje de la referencia (de 0 a 100 con dos
 entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; fechas_tolerancia (NEX-646, 2026-12-10), que pasa si
 dos fechas (`a` y `b`) coinciden o se llevan, como máximo, los días de su `tolerancia` (0 si no trae: el mismo día); sumar, restar, multiplicar, dividir y
 porcentaje (NEX-647, 2026-12-10), las CUENTAS: operan dos números (`a` y `b`; en porcentaje, `a` es el porcentaje y `b` el valor del que se saca) y entregan
-un número, para compararlo después o encadenarlo a otra cuenta; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
+un número, para compararlo después o encadenarlo a otra cuenta; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; fila_coincide (NEX-651,
+2026-12-10), que recibe las FILAS de un grupo que se repite (`a`) y pasa si alguna trae el valor de `b` en su columna `columnaB` y, si tiene cable en
+`c` (opcional), también ese valor en su columna `columnaC`, en la misma fila (con la casilla `ignorarEscritura`, como «igual»); existe, que
 pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; clabe (NEX-649, 2026-12-10), que pasa si
 el texto que le llega (`a`) es una CLABE de 18 dígitos con su dígito verificador correcto (no guarda nada propio); y, o, no, implica),
 un `constante` es un valor fijo que se escribe en el lienzo (por ejemplo el «2» de «más de 2 socios») y los cables llevan un campo,
@@ -106,7 +108,13 @@ TOPE_BYTES = 1_000_000
 MINIMO_PARECIDO = 90
 #: Los operadores con una TERCERA entrada, cuya muestra va en `c` (2026-11-10: «Entre» = valor, desde y hasta). Solo ellos la guardan; los demás
 #: siguen guardándose con `a` y `b`, como el lienzo (`usaTerceraEntrada` en reglas.ts del front).
-OPERADORES_CON_TERCERA_ENTRADA = frozenset({"entre"})
+OPERADORES_CON_TERCERA_ENTRADA = frozenset({"entre", "fila_coincide"})
+#: Los operadores con la casilla «Ignorar mayúsculas, acentos, guiones y espacios» (`ignorarEscritura`): «Igual a» (NEX-579) y «Alguna fila coincide»
+#: (NEX-651), que compara cada valor con su columna como lo haría «Igual a».
+OPERADORES_CON_IGNORAR_ESCRITURA = frozenset({"igual", "fila_coincide"})
+#: «Alguna fila coincide» (NEX-651 «BS-26», 2026-12-10): el nombre de la columna del grupo con que se compara cada valor (`columnaB` para «Valor»,
+#: `columnaC` para «Y también»). Es el nombre del subcampo como está en la biblioteca; se guarda solo si se eligió.
+MAX_COLUMNA = 200
 #: «Antigüedad contra hoy» (2026-11-10): pasa si la fecha tiene como máximo `maximo` días, meses o años (`unidad`) contados hasta hoy. Sin ellos, 3
 #: meses, como el lienzo (`MAXIMO_ANTIGUEDAD` y `UNIDAD_ANTIGUEDAD` en reglas.ts). La fecha de «hoy» con que se prueba en el lienzo NO se guarda: una
 #: ejecución usa la del día en que corre.
@@ -251,14 +259,22 @@ def _nodo(n: object) -> dict:
         limpio_datos["b"] = _texto(datos.get("b", ""), "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
         if limpio_datos["operador"] in OPERADORES_CON_TERCERA_ENTRADA:
             limpio_datos["c"] = _texto(datos.get("c", ""), "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
-        if limpio_datos["operador"] == "igual":
-            # «Igual a» (NEX-579, 2026-11-20): la casilla «Ignorar mayúsculas, acentos, guiones y espacios». Sí o no; se guarda SOLO activada, como la
-            # manda el lienzo (`serializarDibujo`), para que un «Igual a» de antes se guarde exactamente igual que antes.
+        if limpio_datos["operador"] in OPERADORES_CON_IGNORAR_ESCRITURA:
+            # «Igual a» (NEX-579, 2026-11-20) y «Alguna fila coincide» (NEX-651): la casilla «Ignorar mayúsculas, acentos, guiones y espacios». Sí o no;
+            # se guarda SOLO activada, como la manda el lienzo (`serializarDibujo`), para que un «Igual a» de antes se guarde exactamente igual que antes.
             ignorar = datos.get("ignorarEscritura", False)
             if not isinstance(ignorar, bool):
-                raise ProcesoInvalido("La casilla «Ignorar mayúsculas, acentos, guiones y espacios» de «Igual a» debe ser sí o no.")
+                cual = "Igual a" if limpio_datos["operador"] == "igual" else "Alguna fila coincide"
+                raise ProcesoInvalido(f"La casilla «Ignorar mayúsculas, acentos, guiones y espacios» de «{cual}» debe ser sí o no.")
             if ignorar:
                 limpio_datos["ignorarEscritura"] = True
+        if limpio_datos["operador"] == "fila_coincide":
+            # «Alguna fila coincide» (NEX-651): con qué columna del grupo se compara cada valor. Sin elegir, no se guarda (la regla queda incompleta).
+            for llave in ("columnaB", "columnaC"):
+                # Tal cual (sin juntar espacios): es el nombre del subcampo y el lienzo lo busca exacto entre las columnas del grupo.
+                columna = _texto(datos.get(llave, ""), "La columna de «Alguna fila coincide»", MAX_COLUMNA, obligatorio=False)
+                if columna.strip():
+                    limpio_datos[llave] = columna
         if limpio_datos["operador"] == "parecido":
             # «Parecido a» (2026-11-10): el porcentaje mínimo de parecido para que pase. Sin él, el de siempre.
             minimo = datos.get("minimo", MINIMO_PARECIDO)

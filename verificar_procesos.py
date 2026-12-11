@@ -371,6 +371,10 @@ try:
         # «CLABE válida» (NEX-649): no tiene nada propio que guardar; lo que no es suyo (una tolerancia, un mínimo) no se guarda.
         {"id": "operador-31", "type": "operador", "position": {"x": 9400, "y": 10}, "data": {"operador": "clabe", "a": "032 180 00011835971 9", "b": "", "tolerancia": 5, "minimo": 50, "c": "no va"}},
         {"id": "operador-32", "type": "operador", "position": {"x": 9700, "y": 10}, "data": {"operador": "clabe", "nombre": " V-09 "}},
+        # «Alguna fila coincide» (NEX-651): sus tres muestras (filas, valor, «y también»), sus dos columnas tal cual y su casilla; nada de lo que no es suyo.
+        {"id": "operador-33", "type": "operador", "position": {"x": 10000, "y": 10}, "data": {"operador": "fila_coincide", "nombre": " V-03 ", "a": "LUIS PÉREZ | cónyuge\nEMILIO RAMÍREZ | hijo", "b": "LUIS PÉREZ", "c": "cónyuge", "columnaB": "Nombre completo", "columnaC": "Parentesco", "ignorarEscritura": True, "tolerancia": 5, "minimo": 50}},
+        {"id": "operador-34", "type": "operador", "position": {"x": 10300, "y": 10}, "data": {"operador": "fila_coincide", "columnaB": "  ", "columnaC": "", "ignorarEscritura": False}},
+        {"id": "operador-35", "type": "operador", "position": {"x": 10600, "y": 10}, "data": {"operador": "alguno", "a": "x", "b": "x", "columnaB": "Nombre completo", "ignorarEscritura": True, "c": "no va"}},
     ]
     listas["aristas"] += [cable("operador-2", "resultado", "operador-3", "a"), cable("constante-1", "valor", "operador-3", "b")]
     p5 = nuevo_id()
@@ -434,6 +438,16 @@ try:
     rev("«Números con tolerancia» con 99.99 y nombre propio limpio", datos_de("operador-30") == {"operador": "numeros_tolerancia", "nombre": "RF-15", "a": "", "b": "", "tolerancia": 99.99}, str(datos_de("operador-30")))
     rev("«CLABE válida» guarda su ejemplo tal cual (con espacios) y nada que no sea suyo", datos_de("operador-31") == {"operador": "clabe", "a": "032 180 00011835971 9", "b": ""}, str(datos_de("operador-31")))
     rev("«CLABE válida» sin ejemplo y con nombre propio limpio", datos_de("operador-32") == {"operador": "clabe", "nombre": "V-09", "a": "", "b": ""}, str(datos_de("operador-32")))
+    rev("«Alguna fila coincide» guarda sus tres muestras, sus dos columnas y su casilla, y nada que no sea suyo",
+        datos_de("operador-33") == {"operador": "fila_coincide", "nombre": "V-03", "a": "LUIS PÉREZ | cónyuge\nEMILIO RAMÍREZ | hijo", "b": "LUIS PÉREZ", "c": "cónyuge", "ignorarEscritura": True, "columnaB": "Nombre completo", "columnaC": "Parentesco"},
+        str(datos_de("operador-33")))
+    rev("«Alguna fila coincide» sin columnas elegidas (o en blanco) ni casilla guarda solo sus muestras vacías", datos_de("operador-34") == {"operador": "fila_coincide", "a": "", "b": "", "c": ""}, str(datos_de("operador-34")))
+    rev("otro operador de listas que mande columnas, `c` o la casilla no los guarda", datos_de("operador-35") == {"operador": "alguno", "a": "x", "b": "x"}, str(datos_de("operador-35")))
+    for que, malo in (("una columna que no es texto", {"columnaB": 3}), ("una columna de 201 caracteres", {"columnaC": "x" * 201}), ("la casilla como texto", {"ignorarEscritura": "sí"})):
+        mal = proceso("Fila mala")
+        mal["nodos"] = mal["nodos"] + [{"id": "operador-33", "type": "operador", "position": {"x": 10000, "y": 10}, "data": {"operador": "fila_coincide", **malo}}]
+        r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
+        rev(f"«Alguna fila coincide» con {que}: 400", r.status_code == 400 and "Alguna fila coincide" in r.text, f"{r.status_code} {r.text[:160]}")
     for que, malo in (("-1", -1), ("100.01", 100.01), ("101", 101), ("tres decimales", 2.555), ("texto", "5"), ("true", True), ("false", False), ("null", None), ("una lista", [5])):
         mal = proceso("Tolerancia en porcentaje mala")
         mal["nodos"] = mal["nodos"] + [{"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": malo}}]

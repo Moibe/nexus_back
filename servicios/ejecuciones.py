@@ -149,7 +149,8 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
 
     `campos` son los campos del tipo (como están en la biblioteca) y `hechos` los `campos` de `datos_extraidos.de_documento` (`ruta`, `registro`,
     `valor`, `confianza`, `pagina`). Cada punto trae `forma` (`valor`: uno solo; `lista`: varios, en el orden del documento; `filas`: las filas de
-    un grupo que se repite, de las que solo importa cuántas son), sus `valores` como texto, la `confianza` más baja y la `pagina` de la primera.
+    un grupo que se repite, con sus números en `valores` y, desde NEX-651, lo que trae cada una por columna en `filas`), sus `valores` como texto, la
+    `confianza` más baja y la `pagina` de la primera.
     Un campo que el documento no trae queda con `valores` vacío: la regla que lo use dirá «sin valores»."""
     nombres = esquema.nombres_en_google(campos)
     por_ruta = {h["ruta"]: h for h in hechos}
@@ -176,6 +177,16 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
                 # Una fila existe si Document AI devolvió ALGO de ella (aunque algún subcampo haya quedado ausente).
                 filas = sorted({h["registro"] for h in hechos if h.get("registro") and h["ruta"].startswith(f"{grupo}[")})
                 salida[punto] = resumir("filas", [], [str(i) for i in filas])
+                # NEX-651 «BS-26»: lo que trae CADA fila, por el nombre de su columna (el del subcampo en la biblioteca; `None` si esa fila no lo
+                # trae). Lo usa «Alguna fila coincide», que compara valores en la MISMA fila: las listas de las columnas no sirven para eso porque se
+                # saltan lo que falta y pierden de qué fila es cada valor.
+                salida[punto]["filas"] = [
+                    {
+                        s.get("nombre", ""): (por_ruta[ruta]["valor"] if con_valor(por_ruta.get(ruta := f"{grupo}[{i}].{nombres[clave][1]}")) else None)
+                        for clave, s in subs
+                    }
+                    for i in filas
+                ]
                 for clave, _ in subs:
                     hijo = nombres[clave][1]
                     usados = [por_ruta[f"{grupo}[{i}].{hijo}"] for i in filas if con_valor(por_ruta.get(f"{grupo}[{i}].{hijo}"))]
