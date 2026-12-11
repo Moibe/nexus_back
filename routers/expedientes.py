@@ -321,8 +321,9 @@ def registrar_documento_manual(
         "o, si no se ha extraído, el de su última clasificación; `null` si no se sabe) y `duplicado`: hay OTRO documento del mismo tipo en ESTE expediente. "
         "El expediente trae `duplicados`: los tipos que tienen dos o más documentos, con cuáles son (`[{tipoId, tipoNombre, documentos: [{id, nombre}]}]`). "
         "Son marcas informativas que se calculan al leer: no se guardan y sacar un documento las quita. Cada documento trae también `verificacion` (0027): "
-        "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud` o `sin_pendientes`), `pendientes`, `solicitados`, `verificadoEn`, "
-        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si no tiene datos extraídos."
+        "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`, `sin_pendientes` o `no_se_pudo_leer`: se intentó extraer y no quedó ningún "
+        "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `verificadoEn`, "
+        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer."
     ),
 )
 def ver(expediente_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):

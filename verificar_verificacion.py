@@ -248,6 +248,52 @@ try:
         rev("borrar el documento se lleva sus verificaciones (en cascada por su extracción)", k.fetchone()[0] == 0)
     except Exception as exc:  # noqa: BLE001
         rev("borrar el documento no lo impiden sus verificaciones", False, exc)
+
+    titulo("6 · «No se pudo leer» (HU 1 de HITL, NEX-618)")
+    d_falla = subir(adm, org, 11)
+    c.put(f"/expedientes/{exp}/documentos/{d_falla}", params={"tenant": org}, headers=cab(adm))
+    respuestas.pop("proc-acta")  # el procesador de mentiras truena: la extracción falla y queda su corrida en error
+    r = c.post("/ia/extraer", files={"imagen": ("a.pdf", PDF, "application/pdf")},
+               data={"procesador": "proc-acta", "version": "7", "documento": d_falla, "tipoDocumental": acta, "tenant": org}, headers=cab(adm))
+    rev("(la extracción falla)", r.status_code >= 400, r.status_code)
+    v = verificacion(adm, org, exp)
+    rev("un intento que falló y sin datos: no_se_pudo_leer, con la extracción en error", v[d_falla] and v[d_falla]["estado"] == "no_se_pudo_leer" and v[d_falla]["extraccion"] == "error"
+        and v[d_falla]["pendientes"] == 0, v[d_falla])
+    rev("sin ningún intento sigue en null", v[d_sin] is None, v[d_sin])
+    rev("los demás no cambian", v[d_acta]["estado"] == "verificado", v[d_acta])
+    rev("no se puede verificar lo que no se leyó: 409", verificar(adm, org, d_falla).status_code == 409)
+    respuestas["proc-acta"] = LIMPIA
+    extraer(adm, org, d_falla, acta, "proc-acta")
+    rev("al extraerse bien deja de estarlo", verificacion(adm, org, exp)[d_falla]["estado"] == "sin_pendientes")
+    respuestas.pop("proc-acta")
+    c.post("/ia/extraer", files={"imagen": ("a.pdf", PDF, "application/pdf")},
+           data={"procesador": "proc-acta", "version": "7", "documento": d_falla, "tipoDocumental": acta, "tenant": org}, headers=cab(adm))
+    rev("un fallo posterior conserva los datos de antes (no vuelve a «no se pudo leer»)", verificacion(adm, org, exp)[d_falla]["estado"] == "sin_pendientes")
+
+    titulo("7 · La zona de donde salió cada dato (HU 1 de HITL, NEX-618)")
+    ancla = lambda a, z: {"textAnchor": {"textSegments": [{"startIndex": a, "endIndex": z}]}}  # noqa: E731
+    caja = lambda x, y, w, h: {"boundingPoly": {"normalizedVertices": [{"x": x, "y": y}, {"x": x + w, "y": y}, {"x": x + w, "y": y + h}, {"x": x, "y": y + h}]}}  # noqa: E731
+    texto = "ACME SA DE CV\nCapital 100\n"
+    respuestas["proc-acta"] = {"document": {"text": texto, "pages": [{"pageNumber": 1, "dimension": {"width": 1000, "height": 1400, "unit": "pixels"}, "lines": [
+        {"layout": {**ancla(0, 13), **caja(0.1, 0.2, 0.4, 0.05), "confidence": 0.99}},
+        {"layout": {**ancla(14, 25), **caja(0.1, 0.3, 0.3, 0.05), "confidence": 0.99}},
+    ]}], "entities": [
+        {**entidad("denominacion", "ACME SA DE CV", 0.99), **ancla(0, 13)},
+        entidad("capital", "100", 0.95),  # sin ancla: no se sabe de qué línea salió
+    ]}}
+    d_zona = subir(adm, org, 12)
+    extraer(adm, org, d_zona, acta, "proc-acta")
+    r = c.get(f"/expedientes/documentos/{d_zona}/datos", params={"tenant": org}, headers=cab(adm))
+    campos = {x["ruta"]: x for x in r.json()["campos"]} if r.status_code == 200 else {}
+    z = (campos.get("denominacion") or {}).get("zona")
+    rev("el campo con línea trae su zona: página y caja en fracciones", bool(z) and z["pagina"] == 1 and abs(z["x"] - 0.1) < 1e-4 and abs(z["y"] - 0.2) < 1e-4
+        and abs(z["ancho"] - 0.4) < 1e-4 and abs(z["alto"] - 0.05) < 1e-4, campos.get("denominacion"))
+    rev("el campo sin línea trae zona null", "capital" in campos and campos["capital"]["zona"] is None, campos.get("capital"))
+    rev("cada campo trae su umbral (o null si el tipo no lo fija)", all("umbral" in x for x in campos.values()), campos)
+    rev("quien solo lee también recibe la zona", c.get(f"/expedientes/documentos/{d_zona}/datos", params={"tenant": org}, headers=cab(viewer)).json()["campos"][0]["zona"] is not None)
+    corregir(adm, org, d_zona, "denominacion", "ACME SA")
+    r = c.get(f"/expedientes/documentos/{d_zona}/datos", params={"tenant": org}, headers=cab(adm))
+    rev("un campo corregido conserva la zona de lo que se leyó", {x["ruta"]: x for x in r.json()["campos"]}["denominacion"]["zona"] == z, r.text[:300])
 finally:
     shutil.rmtree(RAIZ, ignore_errors=True)
 

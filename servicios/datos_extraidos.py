@@ -505,6 +505,16 @@ def _numero(valor) -> float | None:
     return float(valor) if valor is not None else None
 
 
+def _zona(c: dict) -> dict | None:
+    """La caja de la línea de donde salió un dato: `{pagina, x, y, ancho, alto}` en fracciones de la página. Sin línea, o con una caja vacía, `None`."""
+    if c.get("zonaPagina") is None or c.get("bboxW") is None or c.get("bboxH") is None:
+        return None
+    ancho, alto = float(c["bboxW"]), float(c["bboxH"])
+    if ancho <= 0 or alto <= 0:
+        return None
+    return {"pagina": int(c["zonaPagina"]), "x": float(c["bboxX"]), "y": float(c["bboxY"]), "ancho": ancho, "alto": alto}
+
+
 def de_documento(tenant: str, documento_id: object) -> dict:
     """Lo que se sabe hoy de un documento: su última clasificación, su última corrida (aunque haya fallado) y los campos VIGENTES.
 
@@ -538,8 +548,11 @@ def de_documento(tenant: str, documento_id: object) -> dict:
             "v.confidence, v.pageNumber, v.isCorrected, v.correctedAt, v.correctedBy, r.finishedAt AS corridaTerminada, "
             # Quién corrigió, con su NOMBRE (la pantalla de corrección lo dice; el guid no le sirve a nadie), y el motivo de la última corrección (2026-11-26).
             "COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF(u.firstName, N''), NULLIF(u.lastName, N''), NULLIF(u.secondLastName, N'')), N''), u.email) AS corregidoPorNombre, "
-            "m.reason AS motivoCorreccion "
+            "m.reason AS motivoCorreccion, "
+            # HU 1 de HITL (NEX-618, 2026-12-11): la línea del documento de donde salió el dato (0022), para resaltarla en el original.
+            "b.pageNumber AS zonaPagina, b.bboxX, b.bboxY, b.bboxW, b.bboxH "
             "FROM nexus.vEntityFactCurrent v JOIN nexus.extractionRuns r ON r.runId = v.runId "
+            "LEFT JOIN nexus.entityFacts f ON f.factId = v.factId LEFT JOIN nexus.ocrBlocks b ON b.ocrBlockId = f.ocrBlockId "
             "LEFT JOIN nexus.users u ON v.isCorrected = 1 AND u.guid = v.correctedBy "
             "OUTER APPLY (SELECT TOP (1) fc.reason FROM nexus.fieldCorrections fc WHERE v.isCorrected = 1 AND fc.factId = v.factId ORDER BY fc.correctionId DESC) m "
             "WHERE v.documentId = ? ORDER BY v.factId",
@@ -610,6 +623,8 @@ def de_documento(tenant: str, documento_id: object) -> dict:
                 "correccionTrasladadaDe": trasladada_de(c),
                 # El «Umbral de confianza» del campo en el tipo (paso 3): debajo de él, «Revisar campos» lo pide revisar (2026-11-26).
                 "umbral": umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]),
+                # De qué parte de la página salió (fracciones 0-1 desde la esquina superior izquierda), o `None` si la extracción no lo dijo.
+                "zona": _zona(c),
                 "corridaId": c["corridaId"],
             }
             for c in campos
@@ -667,6 +682,8 @@ REQUIERE = "requiere_verificacion"
 VERIFICADO = "verificado"
 VERIFICADO_SIN_SOLICITUD = "verificado_sin_solicitud"
 SIN_PENDIENTES = "sin_pendientes"
+#: HU 1 de HITL (NEX-618, 2026-12-11): se intentó extraer y no quedó ningún dato (falló, no se reconoció o vino vacío). Sin intento alguno, sigue sin aparecer.
+NO_SE_PUDO_LEER = "no_se_pudo_leer"
 
 
 class SinExtraccion(LookupError):
@@ -696,7 +713,7 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
     )
     campos = tablas.filas(cur)
     if not campos:
-        return {}
+        return _sin_leer(tablas, cur, tenant, ids)
     corridas = sorted({c["runId"] for c in campos})
     cur.execute(
         "SELECT r.runId, t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId "
@@ -747,7 +764,25 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         for r in resultado.values():
             if r["porCorrecciones"]:
                 r["verificadoPorNombre"] = nombres.get(str(r["verificadoPor"]).lower())
-    return resultado
+    faltan = [d for d in ids if d not in resultado]
+    return resultado | _sin_leer(tablas, cur, tenant, faltan)
+
+
+def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
+    """De los documentos SIN datos vigentes, los que ya se intentaron extraer: «No se pudo leer», con el motivo que dejó el último intento."""
+    if not ids:
+        return {}
+    cur.execute(
+        "SELECT d.publicId, x.status, x.errorDetail FROM nexus.documents d "
+        "CROSS APPLY (SELECT TOP (1) r.status, r.errorDetail FROM nexus.extractionRuns r WHERE r.documentId = d.documentId ORDER BY r.runId DESC) x "
+        f"WHERE d.tenant = ? AND d.publicId IN ({', '.join('?' * len(ids))})",
+        tenant, *ids,
+    )
+    return {
+        f["publicId"]: {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None,
+                        "porCorrecciones": False, "motivo": f["errorDetail"] if f["status"] == "error" else None, "extraccion": f["status"]}
+        for f in tablas.filas(cur)
+    }
 
 
 def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
@@ -776,7 +811,7 @@ def verificar(tenant: str, documento_id: object, por: str) -> dict:
         cur.execute("SELECT publicId FROM nexus.documents WHERE documentId = ?", documento)
         publico = cur.fetchone()[0]
         antes = _leer_verificacion(tablas, cur, tenant, [publico]).get(publico)
-        if antes is None:
+        if antes is None or antes["estado"] == NO_SE_PUDO_LEER:
             raise SinExtraccion(publico)
         cur.execute("SELECT TOP (1) runId FROM nexus.vEntityFactCurrent WHERE documentId = ?", documento)
         corrida = cur.fetchone()[0]
