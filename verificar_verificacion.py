@@ -16,7 +16,9 @@ Lo que se prueba:
 - solo quien organiza verifica (403 a quien solo lee); documento ajeno 404; sin datos extraídos 409; queda `DOCUMENT_VERIFIED` en la bitácora;
 - borrar el documento se lleva sus verificaciones;
 - (HU 1 de HITL) «no se pudo leer» y la zona de cada campo;
-- (HU 2 de HITL, NEX-619) la lista de documentos de la organización trae la misma `verificacion`, con el motivo (`sinValor`, `confianzaBaja`).
+- (HU 2 de HITL, NEX-619) la lista de documentos de la organización trae la misma `verificacion`, con el motivo (`sinValor`, `confianzaBaja`);
+- (HU 3 de HITL, NEX-620, 0029) «Está bien» por campo (no es corrección; también sin valor; 403/404/409), resolver todo deja «Revisado», «Reabrir»
+  devuelve a «En duda» sin borrar nada (historial completo), volver a extraer no lleva los «Está bien», y las restricciones de la base.
 """
 
 import os
@@ -321,6 +323,151 @@ try:
     r = c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(viewer))
     rev("quien solo lee también la recibe", r.status_code == 200 and {d["id"]: d for d in r.json()["documentos"]}[d_limpio]["verificacion"]["estado"] == "requiere_verificacion", r.text[:300])
     rev("no trae documentos de otra organización", d_ajeno not in lista)
+
+    titulo("9 · «Está bien» por campo y «Reabrir» (HU 3 de HITL, NEX-620)")
+
+    def confirmar(bearer, tenant, doc, ruta):
+        return c.post(f"/expedientes/documentos/{doc}/datos/confirmaciones", json={"tenant": tenant, "ruta": ruta}, headers=cab(bearer))
+
+    def reabrir(bearer, tenant, doc):
+        return c.post(f"/expedientes/documentos/{doc}/datos/reapertura", json={"tenant": tenant}, headers=cab(bearer))
+
+    def datos(bearer, tenant, doc) -> dict:
+        r = c.get(f"/expedientes/documentos/{doc}/datos", params={"tenant": tenant}, headers=cab(bearer))
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    respuestas["proc-acta"] = ACTA
+    d_h3 = subir(adm, org, 14)
+    c.put(f"/expedientes/{exp}/documentos/{d_h3}", params={"tenant": org}, headers=cab(adm))
+    extraer(adm, org, d_h3, acta, "proc-acta")
+    D = datos(adm, org, d_h3)
+    campos = {x["ruta"]: x for x in D["campos"]}
+    rev("cada campo dice por qué pide revisión, según lo que leyó: capital sin valor, socios[2].nombre confianza baja, denominación nada",
+        campos["capital"]["pideRevision"] == "sin_valor" and campos["socios[2].nombre"]["pideRevision"] == "confianza_baja"
+        and campos["denominacion"]["pideRevision"] is None and all(x["revision"] is None for x in campos.values()), {k: (x["pideRevision"], x["revision"]) for k, x in campos.items()})
+    rev("el detalle trae el estado del documento (el mismo del expediente)", D["verificacion"] == verificacion(adm, org, exp)[d_h3] and D["verificacion"]["pendientes"] == 3, D["verificacion"])
+    rev("y su historial, vacío todavía", D["historialRevision"] == [], D["historialRevision"])
+
+    rev("«Está bien» — quien solo lee: 403", confirmar(viewer, org, d_h3, "capital").status_code == 403)
+    rev("«Está bien» — con el tenant de otra organización: 403", confirmar(adm, otra, d_h3, "capital").status_code == 403)
+    rev("«Está bien» — documento de otra organización: 404", confirmar(adm, org, d_ajeno, "capital").status_code == 404)
+    rev("«Está bien» — un campo que no existe: 404", confirmar(adm, org, d_h3, "no_existe").status_code == 404)
+    r = confirmar(adm, org, d_h3, "denominacion")
+    rev("«Está bien» — un campo que no pide revisión: 409", r.status_code == 409, r.text)
+    r = confirmar(adm, org, d_h3, "socios[2].nombre")
+    j = r.json() if r.status_code == 201 else {}
+    rev("«Está bien» a uno con confianza baja: queda revisado (esta_bien, con quién y cuándo) y el valor NO cambia ni cuenta como corrección",
+        r.status_code == 201 and (j.get("revision") or {}).get("como") == "esta_bien" and j["revision"]["porNombre"] == "Rita Alfa" and j["revision"]["en"]
+        and j["valor"] == "Beto" and j["corregido"] is False and j["pideRevision"] == "confianza_baja", r.text)
+    v = verificacion(adm, org, exp)[d_h3]
+    rev("el documento sigue en duda, ahora con los 2 sin valor", v["estado"] == "requiere_verificacion" and v["pendientes"] == 2 and v["sinValor"] == 2
+        and v["confianzaBaja"] == 0 and v["solicitados"] == 3, v)
+    r = confirmar(adm, org, d_h3, "capital")
+    rev("un campo sin valor también se puede dar por bueno (el documento no lo trae)", r.status_code == 201 and r.json()["revision"]["como"] == "esta_bien" and r.json()["valor"] is None, r.text)
+    corregir(adm, org, d_h3, "socios[2].acciones", "50")
+    v = verificacion(adm, org, exp)[d_h3]
+    rev("resueltos los 3 (2 «Está bien» y 1 corrección): Revisado por sus campos, con quién", v["estado"] == "verificado" and v["porCorrecciones"] is True
+        and v["pendientes"] == 0 and v["solicitados"] == 3 and v["verificadoPorNombre"] == "Rita Alfa" and v["reabiertoEn"] is None, v)
+    k = base().cursor()
+    k.execute("SELECT count(*) FROM nexus.fieldConfirmations fc JOIN nexus.entityFacts f ON f.factId = fc.factId JOIN nexus.extractionRuns r ON r.runId = f.runId "
+              "JOIN nexus.documents d ON d.documentId = r.documentId WHERE d.publicId = ?", d_h3)
+    rev("en la base: 2 «Está bien», con el valor que tenían", k.fetchone()[0] == 2)
+    k.execute("SELECT count(*) FROM nexus.fieldCorrections fc JOIN nexus.entityFacts f ON f.factId = fc.factId JOIN nexus.extractionRuns r ON r.runId = f.runId "
+              "JOIN nexus.documents d ON d.documentId = r.documentId WHERE d.publicId = ?", d_h3)
+    rev("…y una sola corrección: «Está bien» no es corregir", k.fetchone()[0] == 1)
+    rev("queda FIELD_CONFIRMED en la bitácora, uno por «Está bien»", len(bitacora.eventos({"FIELD_CONFIRMED"})) == 2, len(bitacora.eventos({"FIELD_CONFIRMED"})))
+
+    rev("«Reabrir» — lo que no está revisado: 409", reabrir(adm, org, d_limpio).status_code == 409)
+    rev("«Reabrir» — sin datos extraídos: 409", reabrir(adm, org, d_sin).status_code == 409)
+    rev("«Reabrir» — quien solo lee: 403", reabrir(viewer, org, d_h3).status_code == 403)
+    rev("«Reabrir» — documento de otra organización: 404", reabrir(adm, org, d_ajeno).status_code == 404)
+    r = reabrir(adm, org, d_h3)
+    j = r.json() if r.status_code == 200 else {}
+    rev("reabrir un revisado: vuelve a En duda con los 3 que pedían revisión, y dice quién y cuándo", r.status_code == 200 and j["estado"] == "requiere_verificacion"
+        and j["pendientes"] == 3 and j["solicitados"] == 3 and j["reabiertoPorNombre"] == "Rita Alfa" and j["reabiertoEn"], r.text)
+    rev("el motivo es el de lo que LEYÓ la extracción: 2 sin valor (aunque uno ya tenga valor corregido) y 1 con confianza baja", j.get("sinValor") == 2 and j.get("confianzaBaja") == 1, j)
+    D = datos(adm, org, d_h3)
+    campos = {x["ruta"]: x for x in D["campos"]}
+    rev("tras reabrir, nada cuenta como revisado, pero el valor corregido se conserva", all(x["revision"] is None for x in campos.values())
+        and campos["socios[2].acciones"]["valor"] == "50" and campos["socios[2].acciones"]["corregido"] is True, {k: (x["valor"], x["revision"]) for k, x in campos.items()})
+    acciones = [(e["accion"], e["campo"]) for e in D["historialRevision"]]
+    rev("el historial conserva lo anterior, de lo más reciente a lo más viejo", acciones == [("reabierto", None), ("corregido", "socios[2].acciones"),
+        ("esta_bien", "capital"), ("esta_bien", "socios[2].nombre")], acciones)
+    e = D["historialRevision"][1] if len(D["historialRevision"]) > 1 else {}
+    rev("cada evento dice quién, cuándo y el valor", e.get("porNombre") == "Rita Alfa" and e.get("en") and e.get("valor") == "50", e)
+    k.execute("SELECT count(*) FROM nexus.fieldConfirmations")
+    n_conf = k.fetchone()[0]
+    rev("reabrir no borra nada: los «Está bien» siguen en la base", n_conf == 2, n_conf)
+    k.execute("SELECT eventKind, requested, pendingFields FROM nexus.documentVerifications dv JOIN nexus.documents d ON d.documentId = dv.documentId WHERE d.publicId = ?", d_h3)
+    rev("en la base, la reapertura es un renglón `reabre` sin pedir ni contar nada", [tuple(f) for f in k.fetchall()] == [("reabre", False, 0)])
+    rev("queda DOCUMENT_REOPENED en la bitácora", len(bitacora.eventos({"DOCUMENT_REOPENED"})) == 1)
+    rev("la lista de «Archivos procesados» dice lo mismo que el expediente", {d["id"]: d for d in c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(adm)).json()["documentos"]}[d_h3]["verificacion"]
+        == verificacion(adm, org, exp)[d_h3])
+
+    r = verificar(adm, org, d_h3)
+    rev("tras reabrir se puede volver a «Marcar como verificado»: cuenta lo que quedó abierto desde la reapertura (3)", r.status_code == 200 and r.json()["estado"] == "verificado"
+        and r.json()["pendientes"] == 3 and r.json()["reabiertoEn"], r.text)
+    r = reabrir(adm, org, d_h3)
+    rev("…y reabrirlo otra vez", r.status_code == 200 and r.json()["estado"] == "requiere_verificacion" and r.json()["pendientes"] == 3, r.text)
+    r = confirmar(adm, org, d_h3, "socios[2].acciones")
+    rev("«Está bien» a un valor ya corregido lo da por bueno tal cual (50)", r.status_code == 201 and r.json()["revision"]["como"] == "esta_bien" and r.json()["valor"] == "50", r.text)
+    corregir(adm, org, d_h3, "capital", "1000")
+    D = datos(adm, org, d_h3)
+    campos = {x["ruta"]: x for x in D["campos"]}
+    rev("corregir después de un «Está bien» deja «corregido» como lo último", campos["capital"]["revision"]["como"] == "corregido" and campos["capital"]["valor"] == "1000", campos["capital"])
+    rev("quedan pendientes solo los no resueltos desde la última reapertura (1)", D["verificacion"]["estado"] == "requiere_verificacion" and D["verificacion"]["pendientes"] == 1, D["verificacion"])
+
+    d_h3b = subir(adm, org, 15)
+    respuestas["proc-acta"] = LIMPIA
+    extraer(adm, org, d_h3b, acta, "proc-acta")
+    verificar(adm, org, d_h3b)
+    r = reabrir(adm, org, d_h3b)
+    rev("reabrir uno que nada pedía (verificado sin solicitud): vuelve a «Procesado»", r.status_code == 200 and r.json()["estado"] == "sin_pendientes" and r.json()["reabiertoEn"], r.text)
+
+    respuestas["proc-acta"] = ACTA
+    extraer(adm, org, d_h3, acta, "proc-acta")
+    D = datos(adm, org, d_h3)
+    campos = {x["ruta"]: x for x in D["campos"]}
+    rev("volver a extraer: los «Está bien» no pasan a la extracción nueva (se revisa otra vez)", campos["socios[2].nombre"]["revision"] is None, campos["socios[2].nombre"])
+    rev("…las correcciones sí (NEX-614), y la reapertura de la extracción anterior ya no las anula", (campos["capital"]["revision"] or {}).get("como") == "corregido"
+        and campos["capital"]["valor"] == "1000" and (campos["socios[2].acciones"]["revision"] or {}).get("como") == "corregido", {k: x["revision"] for k, x in campos.items()})
+    rev("lo nuevo pide revisión solo de lo no resuelto (1: socios[2].nombre)", D["verificacion"]["estado"] == "requiere_verificacion" and D["verificacion"]["pendientes"] == 1
+        and D["verificacion"]["reabiertoEn"] is None, D["verificacion"])
+    corregidos = [e for e in D["historialRevision"] if e["accion"] == "corregido" and e["campo"] == "capital"]
+    rev("el historial sigue completo; una corrección que se conservó al volver a extraer sale una vez", len(corregidos) == 1 and len(D["historialRevision"]) == 8,
+        [(e["accion"], e["campo"]) for e in D["historialRevision"]])
+
+    con = base()
+    k = con.cursor()
+    k.execute("SELECT documentId FROM nexus.documents WHERE publicId = ?", d_h3)
+    did = k.fetchone()[0]
+    try:
+        k.execute("DELETE FROM nexus.caseDocuments WHERE documentId = ?", did)  # está en el expediente
+        k.execute("DELETE FROM nexus.documents WHERE documentId = ?", did)
+        con.commit()
+        k.execute("SELECT count(*) FROM nexus.fieldConfirmations")
+        rev("borrar el documento se lleva sus «Está bien» (en cascada por sus datos)", k.fetchone()[0] == 0)
+    except Exception as exc:  # noqa: BLE001
+        rev("borrar el documento no lo impiden sus «Está bien»", False, exc)
+    con2 = base()
+    k2 = con2.cursor()
+    try:
+        k2.execute("INSERT INTO nexus.documentVerifications (documentId, runId, requested, pendingFields, verifiedBy, eventKind) "
+                   "SELECT TOP (1) documentId, runId, 1, 2, 'x', 'reabre' FROM nexus.documentVerifications")
+        con2.commit()
+        rev("la base no acepta una reapertura que pida o cuente campos", False)
+    except Exception:  # noqa: BLE001
+        con2.rollback()
+        rev("la base no acepta una reapertura que pida o cuente campos", True)
+    try:
+        k2.execute("INSERT INTO nexus.documentVerifications (documentId, runId, requested, pendingFields, verifiedBy, eventKind) "
+                   "SELECT TOP (1) documentId, runId, 0, 0, 'x', 'REABRE' FROM nexus.documentVerifications")
+        con2.commit()
+        rev("la base no acepta otra clase de renglón (ni en mayúsculas)", False)
+    except Exception:  # noqa: BLE001
+        con2.rollback()
+        rev("la base no acepta otra clase de renglón (ni en mayúsculas)", True)
 finally:
     shutil.rmtree(RAIZ, ignore_errors=True)
 

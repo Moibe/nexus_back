@@ -221,6 +221,10 @@ class Correccion(BaseModel):
         "apareció, y `correccionTrasladadaDe` cuando su corrección a mano se hizo en una extracción anterior y pasó a esta al reprocesar "
         "(NEX-614); un campo corregido trae además `corregidoPorNombre` (quién, con su nombre) y `motivoCorreccion`. `correccionesSinTrasladar`: las correcciones de la extracción anterior que NO pasaron a la vigente (`ruta`, `valor`, "
         "`motivo`: `campo_ausente`, `fila_distinta` u `otro_tipo`, `deExtraccion`, `corregidoPor`), para avisarlo. "
+        "HU 3 de HITL (0029): cada campo trae `pideRevision` (`sin_valor`, `confianza_baja` o null, según lo que LEYÓ la extracción) y `revision` "
+        "(`como`: `corregido` o `esta_bien`, `en`, `porNombre`; null si nadie lo ha revisado desde la última reapertura): pendiente es lo primero sin "
+        "lo segundo. `verificacion`: el estado del documento, el mismo de las listas. `historialRevision`: verificar, reabrir, correcciones y «Está "
+        "bien», de lo más reciente a lo más viejo (`accion`, `en`, `porNombre`, `campo`, `valor`, `motivo`, `pedia`). "
         "Todo `null`/vacío si el documento no se ha procesado desde que se guardan (migración 0007)."
     ),
 )
@@ -262,6 +266,11 @@ class Verificacion(BaseModel):
     tenant: str = Field(..., description="La organización")
 
 
+class Confirmacion(BaseModel):
+    tenant: str = Field(..., description="La organización")
+    ruta: str = Field(..., description="El campo, como lo da `campos[].ruta`")
+
+
 @router.post(
     "/documentos/{documento_id}/datos/verificacion",
     tags=["Expedientes"],
@@ -284,6 +293,59 @@ def verificar_documento(documento_id: str, entrada: Verificacion, authorization:
     except datos_extraidos.SinExtraccion as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ese documento todavía no tiene datos extraídos: no hay nada que verificar.") from exc
     _anotar(auditoria.DOCUMENT_VERIFIED, actor, entrada.tenant, documentoId=documento_id, solicitada=estado["estado"] == datos_extraidos.VERIFICADO, campos=estado["solicitados"])
+    return estado
+
+
+@router.post(
+    "/documentos/{documento_id}/datos/confirmaciones",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Expedientes"],
+    summary="«Está bien»: dar por bueno un campo que pide revisión",
+    description=(
+        "HU 3 de HITL (NEX-620, 0029). Una persona dice que el valor vigente de un campo que pide revisión (sin valor, o con confianza menor a su "
+        "umbral) es correcto, sin cambiarlo: queda quién, cuándo y el valor que tenía, y el campo deja de pedir revisión. NO es una corrección: el "
+        "valor no cambia. Cuando ya no queda ningún campo por revisar, el documento queda «Revisado». Devuelve el campo como queda. Un campo que no "
+        "pide revisión: 409. Solo vive en SQL: sin base responde 503."
+    ),
+)
+def confirmar_dato(documento_id: str, entrada: Confirmacion, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "documento")
+    try:
+        campo = datos_extraidos.confirmar(entrada.tenant, documento_id, entrada.ruta, actor.guid)
+    except datos_extraidos.SinBase as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except datos_extraidos.DocumentoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_EXISTE) from exc
+    except datos_extraidos.CampoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese documento no tiene ese campo en su extracción vigente.") from exc
+    except datos_extraidos.CampoSinDuda as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ese campo no pide revisión: no hace falta decir que está bien.") from exc
+    _anotar(auditoria.FIELD_CONFIRMED, actor, entrada.tenant, documentoId=documento_id, ruta=entrada.ruta)
+    return campo
+
+
+@router.post(
+    "/documentos/{documento_id}/datos/reapertura",
+    tags=["Expedientes"],
+    summary="Reabrir un documento revisado",
+    description=(
+        "HU 3 de HITL (NEX-620, 0029). Un documento «Revisado» vuelve a lo que digan sus campos: «En duda» (`requiere_verificacion`) si alguno pedía "
+        "revisión, o «Procesado» si ninguno. Nada se borra: la verificación, las correcciones y los «Está bien» de antes se quedan en el historial, "
+        "pero dejan de contar; los valores corregidos se conservan. Queda quién y cuándo. Devuelve el estado como queda, con `reabiertoEn` y "
+        "`reabiertoPorNombre`. Un documento que no está «Revisado»: 409. Solo vive en SQL: sin base responde 503."
+    ),
+)
+def reabrir_documento(documento_id: str, entrada: Verificacion, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "documento")
+    try:
+        estado = datos_extraidos.reabrir(entrada.tenant, documento_id, actor.guid)
+    except datos_extraidos.SinBase as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except datos_extraidos.DocumentoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_EXISTE) from exc
+    except datos_extraidos.NoRevisado as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ese documento no está revisado: no hay nada que reabrir.") from exc
+    _anotar(auditoria.DOCUMENT_REOPENED, actor, entrada.tenant, documentoId=documento_id, estado=estado["estado"], campos=estado["pendientes"])
     return estado
 
 

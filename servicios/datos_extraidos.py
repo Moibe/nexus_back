@@ -519,7 +519,7 @@ def de_documento(tenant: str, documento_id: object) -> dict:
     """Lo que se sabe hoy de un documento: su última clasificación, su última corrida (aunque haya fallado) y los campos VIGENTES.
 
     Sin base, o de un documento sin nada todavía, todo viene vacío. Un documento que no es de la organización: `DocumentoNoEncontrado`."""
-    vacio = {"documento": None, "clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": []}
+    vacio = {"documento": None, "clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": [], "verificacion": None, "historialRevision": []}
     if not SQLSERVER_HOST:
         return vacio
     tablas = _tablas()
@@ -550,15 +550,30 @@ def de_documento(tenant: str, documento_id: object) -> dict:
             "COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF(u.firstName, N''), NULLIF(u.lastName, N''), NULLIF(u.secondLastName, N'')), N''), u.email) AS corregidoPorNombre, "
             "m.reason AS motivoCorreccion, "
             # HU 1 de HITL (NEX-618, 2026-12-11): la línea del documento de donde salió el dato (0022), para resaltarla en el original.
-            "b.pageNumber AS zonaPagina, b.bboxX, b.bboxY, b.bboxW, b.bboxH "
+            "b.pageNumber AS zonaPagina, b.bboxX, b.bboxY, b.bboxW, b.bboxH, "
+            # HU 3 de HITL (NEX-620, 0029): su último «Está bien», con quién.
+            "k.confirmedAt, k.confirmedBy, " + _nombre_sql("uk") + " AS confirmadoPorNombre "
             "FROM nexus.vEntityFactCurrent v JOIN nexus.extractionRuns r ON r.runId = v.runId "
             "LEFT JOIN nexus.entityFacts f ON f.factId = v.factId LEFT JOIN nexus.ocrBlocks b ON b.ocrBlockId = f.ocrBlockId "
             "LEFT JOIN nexus.users u ON v.isCorrected = 1 AND u.guid = v.correctedBy "
             "OUTER APPLY (SELECT TOP (1) fc.reason FROM nexus.fieldCorrections fc WHERE v.isCorrected = 1 AND fc.factId = v.factId ORDER BY fc.correctionId DESC) m "
+            "OUTER APPLY (SELECT TOP (1) kc.confirmedAt, kc.confirmedBy FROM nexus.fieldConfirmations kc WHERE kc.factId = v.factId ORDER BY kc.confirmationId DESC) k "
+            "LEFT JOIN nexus.users uk ON uk.guid = k.confirmedBy "
             "WHERE v.documentId = ? ORDER BY v.factId",
             documento,
         )
         campos = tablas.filas(cur)
+        # HU 3 de HITL: lo resuelto antes de la última reapertura de ESTA extracción ya no cuenta como revisado.
+        corte = None
+        if campos:
+            cur.execute(
+                "SELECT TOP (1) runId, verifiedAt FROM nexus.documentVerifications WHERE documentId = ? AND eventKind = '" + _REABRE + "' ORDER BY verificationId DESC",
+                documento,
+            )
+            reapertura = cur.fetchone()
+            corte = reapertura[1] if reapertura and reapertura[0] == campos[0]["runId"] else None
+        verificacion = _leer_verificacion(tablas, cur, tenant, [archivo["publicId"]]).get(archivo["publicId"]) if archivo else None
+        historial = _historial_revision(tablas, cur, documento)
         correcciones = {"trasladadas": [], "sinTrasladar": []}
         umbrales: dict[str, float] = {}
         if campos:
@@ -570,6 +585,13 @@ def de_documento(tenant: str, documento_id: object) -> dict:
             correcciones = _correcciones_de(meta_json)
             umbrales = umbrales_de(tipo_json)
     trasladadas = {t["ruta"]: t.get("deExtraccion") for t in correcciones["trasladadas"]}
+
+    def revision_de(c: dict) -> dict | None:
+        # HU 3 de HITL: cómo quedó revisado el campo después de la última reapertura (corregido o «Está bien»), o `None`.
+        r = _resolucion(c, corte)
+        if r is None:
+            return None
+        return {"como": r["como"], "en": momento(r["en"]), "porNombre": c["corregidoPorNombre"] if r["como"] == CORREGIDO else c["confirmadoPorNombre"]}
 
     def trasladada_de(c: dict) -> str | None:
         # Una corrección trasladada conserva su fecha, que es de antes de la corrida que la tiene; una que se hizo después ya es nueva.
@@ -625,12 +647,19 @@ def de_documento(tenant: str, documento_id: object) -> dict:
                 "umbral": umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]),
                 # De qué parte de la página salió (fracciones 0-1 desde la esquina superior izquierda), o `None` si la extracción no lo dijo.
                 "zona": _zona(c),
+                # HU 3 de HITL (NEX-620): por qué pide revisión según lo que LEYÓ la extracción (`sin_valor`, `confianza_baja` o null) y, si ya se
+                # revisó después de la última reapertura, cómo (`corregido` o `esta_bien`), cuándo y quién. Pendiente = lo primero sin lo segundo.
+                "pideRevision": _motivo_de_revision(c, umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0])),
+                "revision": revision_de(c),
                 "corridaId": c["corridaId"],
             }
             for c in campos
         ],
         # NEX-614: lo que alguien corrigió a mano en la extracción anterior y NO pasó a la vigente, con su motivo. Para avisarlo.
         "correccionesSinTrasladar": correcciones["sinTrasladar"],
+        # HU 3 de HITL: el estado del documento (el mismo de las listas; null sin datos) y lo que ha pasado con su revisión.
+        "verificacion": verificacion,
+        "historialRevision": historial,
     }
 
 
@@ -690,6 +719,25 @@ class SinExtraccion(LookupError):
     """El documento no tiene una extracción vigente: no hay nada que verificar."""
 
 
+class CampoSinDuda(ValueError):
+    """«Está bien» es para un campo que pide revisión, y éste no la pide (HU 3 de HITL)."""
+
+
+class NoRevisado(ValueError):
+    """Solo se reabre un documento «Revisado» (HU 3 de HITL)."""
+
+
+#: Por qué un campo pide revisión (HU 2 y 3 de HITL), juzgando lo que LEYÓ la extracción.
+SIN_VALOR = "sin_valor"
+CONFIANZA_BAJA = "confianza_baja"
+#: Cómo quedó revisado un campo (HU 3 de HITL): corregido a mano o con «Está bien».
+CORREGIDO = "corregido"
+ESTA_BIEN = "esta_bien"
+#: Los dos renglones de `documentVerifications` desde la 0029.
+_VERIFICA = "verifica"
+_REABRE = "reabre"
+
+
 def _pide_revision(valor: Any, confianza: Any, umbral: float | None) -> bool:
     """¿Un campo pide revisión? Sin valor, o con confianza menor a su umbral (75 si no tiene). Igual que `revisionDeCampos` del front."""
     if valor is None or valor == "":
@@ -697,18 +745,46 @@ def _pide_revision(valor: Any, confianza: Any, umbral: float | None) -> bool:
     return confianza is not None and float(confianza) < (umbral if umbral is not None else UMBRAL_POR_OMISION)
 
 
+def _motivo_de_revision(c: dict, umbral: float | None) -> str | None:
+    """Por qué un campo pide revisión: `sin_valor`, `confianza_baja` o `None`. Se juzga lo que LEYÓ la extracción (`valueExtracted`), no lo que se
+    corrigió después: corregir es atender la petición, no borrarla (así lo cuenta `solicitados` desde la 0027)."""
+    extraido = c["valueExtracted"]
+    if extraido is None or extraido == "":
+        return SIN_VALOR
+    return CONFIANZA_BAJA if _pide_revision(extraido, c["confidence"], umbral) else None
+
+
+def _resolucion(c: dict, corte: datetime | None) -> dict | None:
+    """Cómo quedó revisado un campo DESPUÉS del corte (la última reapertura de su extracción; sin reapertura, desde siempre): la más reciente entre
+    su última corrección (`correctedAt`/`correctedBy`) y su último «Está bien» (`confirmedAt`/`confirmedBy`, HU 3 de HITL). `None` si nada lo
+    revisó después del corte. Lo de antes de reabrir se queda en la base (y en el historial), pero ya no cuenta."""
+    opciones = []
+    if c["isCorrected"] and c["correctedAt"] and (corte is None or c["correctedAt"] > corte):
+        opciones.append({"como": CORREGIDO, "en": c["correctedAt"], "por": c["correctedBy"]})
+    if c.get("confirmedAt") and (corte is None or c["confirmedAt"] > corte):
+        opciones.append({"como": ESTA_BIEN, "en": c["confirmedAt"], "por": c["confirmedBy"]})
+    return max(opciones, key=lambda o: o["en"]) if opciones else None
+
+
 def _nombre_sql(alias: str) -> str:
     return f"COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF({alias}.firstName, N''), NULLIF({alias}.lastName, N''), NULLIF({alias}.secondLastName, N'')), N''), {alias}.email)"
 
 
 def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
-    """El estado de verificación de varios documentos (ids públicos ya validados), con el cursor abierto."""
+    """El estado de verificación de varios documentos (ids públicos ya validados), con el cursor abierto.
+
+    HU 3 de HITL (NEX-620, 0029): un campo que pide revisión queda resuelto si se CORRIGIÓ o se le dijo «Está bien» después de la última reapertura
+    de su extracción (`_resolucion`); resolverlos todos deja el documento «Revisado» (`porCorrecciones`, aunque alguno fuera «Está bien»). El último
+    renglón `verifica` de la extracción vigente lo deja revisado; uno `reabre` posterior lo devuelve a lo que digan sus campos."""
     if not ids:
         return {}
     marcas = ", ".join("?" * len(ids))
     cur.execute(
-        "SELECT d.publicId, v.runId, v.fieldPath, v.valueNormalized, v.valueExtracted, v.confidence, v.isCorrected, v.correctedAt, v.correctedBy "
-        f"FROM nexus.vEntityFactCurrent v JOIN nexus.documents d ON d.documentId = v.documentId WHERE d.tenant = ? AND d.publicId IN ({marcas})",
+        "SELECT d.publicId, v.runId, v.fieldPath, v.valueNormalized, v.valueExtracted, v.confidence, v.isCorrected, v.correctedAt, v.correctedBy, "
+        "k.confirmedAt, k.confirmedBy "
+        "FROM nexus.vEntityFactCurrent v JOIN nexus.documents d ON d.documentId = v.documentId "
+        "OUTER APPLY (SELECT TOP (1) fc.confirmedAt, fc.confirmedBy FROM nexus.fieldConfirmations fc WHERE fc.factId = v.factId ORDER BY fc.confirmationId DESC) k "
+        f"WHERE d.tenant = ? AND d.publicId IN ({marcas})",
         tenant, *ids,
     )
     campos = tablas.filas(cur)
@@ -721,10 +797,16 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         *corridas,
     )
     umbrales = {fila[0]: umbrales_de(fila[1]) for fila in cur.fetchall()}
+    # El último renglón de la línea de tiempo (verificar o reabrir) y, aparte, la última reapertura: tras reabrir y volver a verificar, lo abierto se
+    # sigue contando desde la reapertura.
     cur.execute(
-        "SELECT d.publicId, x.runId, x.requested, x.verifiedAt, x.verifiedBy, x.nombre FROM nexus.documents d "
-        "CROSS APPLY (SELECT TOP (1) dv.runId, dv.requested, dv.verifiedAt, dv.verifiedBy, " + _nombre_sql("u") + " AS nombre "
+        "SELECT d.publicId, x.runId, x.requested, x.verifiedAt, x.verifiedBy, x.eventKind, x.nombre, "
+        "y.runId AS reabreRun, y.verifiedAt AS reabiertoEn, y.verifiedBy AS reabiertoPor, y.nombre AS reabiertoPorNombre FROM nexus.documents d "
+        "CROSS APPLY (SELECT TOP (1) dv.runId, dv.requested, dv.verifiedAt, dv.verifiedBy, dv.eventKind, " + _nombre_sql("u") + " AS nombre "
         "FROM nexus.documentVerifications dv LEFT JOIN nexus.users u ON u.guid = dv.verifiedBy WHERE dv.documentId = d.documentId ORDER BY dv.verificationId DESC) x "
+        "OUTER APPLY (SELECT TOP (1) dr.runId, dr.verifiedAt, dr.verifiedBy, " + _nombre_sql("ur") + " AS nombre "
+        "FROM nexus.documentVerifications dr LEFT JOIN nexus.users ur ON ur.guid = dr.verifiedBy "
+        "WHERE dr.documentId = d.documentId AND dr.eventKind = '" + _REABRE + "' ORDER BY dr.verificationId DESC) y "
         f"WHERE d.tenant = ? AND d.publicId IN ({marcas})",
         tenant, *ids,
     )
@@ -734,34 +816,54 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
     for c in campos:
         por_documento.setdefault(c["publicId"], []).append(c)
     resultado: dict[str, dict] = {}
-    correctores: set[str] = set()
+    revisores: set[str] = set()
     for doc, suyos in por_documento.items():
         corrida = suyos[0]["runId"]
         u = umbrales.get(corrida, {})
-        umbral = lambda c: u.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0])  # noqa: E731
-        abiertos = [c for c in suyos if not c["isCorrected"] and _pide_revision(c["valueNormalized"], c["confidence"], umbral(c))]
-        resueltos = [c for c in suyos if c["isCorrected"] and _pide_revision(c["valueExtracted"], c["confidence"], umbral(c))]
         v = verificaciones.get(doc)
-        # Cuántos campos pidieron revisión en esta extracción: los que la siguen pidiendo y los que ya se corrigieron.
+        reabierto = v if v and v["reabreRun"] == corrida else None
+        corte = reabierto["reabiertoEn"] if reabierto else None
+        abiertos: list[tuple[dict, str]] = []
+        resueltos: list[dict] = []
+        for c in suyos:
+            motivo_c = _motivo_de_revision(c, u.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]))
+            if motivo_c is None:
+                continue
+            resolucion = _resolucion(c, corte)
+            if resolucion is None:
+                abiertos.append((c, motivo_c))
+            else:
+                resueltos.append(resolucion)
+        # Cuántos campos pidieron revisión en esta extracción: los que la siguen pidiendo y los que ya se resolvieron.
         solicitados = len(abiertos) + len(resueltos)
         # El MOTIVO de lo abierto (HU 2 de HITL, NEX-619): cuántos vinieron sin valor y cuántos con confianza menor a su umbral.
-        sin_valor = sum(1 for c in abiertos if c["valueNormalized"] is None or c["valueNormalized"] == "")
+        sin_valor = sum(1 for _, m in abiertos if m == SIN_VALOR)
         motivo = {"sinValor": sin_valor, "confianzaBaja": len(abiertos) - sin_valor}
-        if v and v["runId"] == corrida:
+        # HU 3 de HITL: si se reabrió en esta extracción, cuándo y quién (la pantalla lo dice en «En duda»).
+        reapertura = {
+            "reabiertoEn": momento(reabierto["reabiertoEn"]) if reabierto else None,
+            "reabiertoPor": reabierto["reabiertoPor"] if reabierto else None,
+            "reabiertoPorNombre": reabierto["reabiertoPorNombre"] if reabierto else None,
+        }
+        if v and v["runId"] == corrida and v["eventKind"] == _VERIFICA:
             resultado[doc] = {"estado": VERIFICADO if v["requested"] else VERIFICADO_SIN_SOLICITUD, "pendientes": len(abiertos),
-                              "verificadoEn": momento(v["verifiedAt"]), "verificadoPor": v["verifiedBy"], "verificadoPorNombre": v["nombre"], "porCorrecciones": False, "solicitados": solicitados, **motivo}
+                              "verificadoEn": momento(v["verifiedAt"]), "verificadoPor": v["verifiedBy"], "verificadoPorNombre": v["nombre"], "porCorrecciones": False,
+                              "solicitados": solicitados, **motivo, **reapertura}
         elif abiertos:
-            resultado[doc] = {"estado": REQUIERE, "pendientes": len(abiertos), "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": solicitados, **motivo}
+            resultado[doc] = {"estado": REQUIERE, "pendientes": len(abiertos), "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False,
+                              "solicitados": solicitados, **motivo, **reapertura}
         elif resueltos:
-            # Pedía revisión y alguien corrigió TODO lo que la pedía: también está verificado (HU 3: «resolví todos los campos en duda → Revisado»).
-            ultimo = max(resueltos, key=lambda c: c["correctedAt"])
-            correctores.add(ultimo["correctedBy"])
-            resultado[doc] = {"estado": VERIFICADO, "pendientes": 0, "verificadoEn": momento(ultimo["correctedAt"]), "verificadoPor": ultimo["correctedBy"],
-                              "verificadoPorNombre": None, "porCorrecciones": True, "solicitados": solicitados, **motivo}
+            # Pedía revisión y alguien resolvió TODO lo que la pedía, corrigiendo o con «Está bien»: también está revisado (HU 3: «resolví todos los
+            # campos en duda → Revisado»). Quién y cuándo: lo último que se resolvió.
+            ultimo = max(resueltos, key=lambda r: r["en"])
+            revisores.add(ultimo["por"])
+            resultado[doc] = {"estado": VERIFICADO, "pendientes": 0, "verificadoEn": momento(ultimo["en"]), "verificadoPor": ultimo["por"],
+                              "verificadoPorNombre": None, "porCorrecciones": True, "solicitados": solicitados, **motivo, **reapertura}
         else:
-            resultado[doc] = {"estado": SIN_PENDIENTES, "pendientes": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False, "solicitados": 0, **motivo}
-    if correctores:
-        lista = sorted(correctores)
+            resultado[doc] = {"estado": SIN_PENDIENTES, "pendientes": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False,
+                              "solicitados": 0, **motivo, **reapertura}
+    if revisores:
+        lista = sorted(revisores)
         cur.execute(f"SELECT u.guid, {_nombre_sql('u')} AS nombre FROM nexus.users u WHERE u.guid IN ({', '.join('?' * len(lista))})", *lista)
         nombres = {str(f[0]).lower(): f[1] for f in cur.fetchall()}
         for r in resultado.values():
@@ -783,7 +885,8 @@ def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
     )
     return {
         f["publicId"]: {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None,
-                        "porCorrecciones": False, "motivo": f["errorDetail"] if f["status"] == "error" else None, "extraccion": f["status"]}
+                        "porCorrecciones": False, "reabiertoEn": None, "reabiertoPor": None, "reabiertoPorNombre": None,
+                        "motivo": f["errorDetail"] if f["status"] == "error" else None, "extraccion": f["status"]}
         for f in tablas.filas(cur)
     }
 
@@ -821,7 +924,101 @@ def verificar(tenant: str, documento_id: object, por: str) -> dict:
         # «Pedía verificación» si algún campo de esta extracción la pidió, aunque ya se haya corregido: corregir es atender la petición.
         solicitados = antes["solicitados"]
         cur.execute(
-            "INSERT INTO nexus.documentVerifications (documentId, runId, requested, pendingFields, verifiedBy) VALUES (?, ?, ?, ?, ?)",
-            documento, corrida, 1 if solicitados else 0, solicitados, por,
+            "INSERT INTO nexus.documentVerifications (documentId, runId, requested, pendingFields, verifiedBy, eventKind) VALUES (?, ?, ?, ?, ?, ?)",
+            documento, corrida, 1 if solicitados else 0, solicitados, por, _VERIFICA,
         )
         return _leer_verificacion(tablas, cur, tenant, [publico])[publico]
+
+
+def confirmar(tenant: str, documento_id: object, ruta: object, por: str) -> dict:
+    """«Está bien» (HU 3 de HITL, NEX-620, 0029): una persona dice que el valor VIGENTE de un campo que pide revisión es correcto, sin cambiarlo. Un
+    renglón nuevo en `fieldConfirmations` con el valor que tenía; el dato no se toca y NO cuenta como corrección (HU 8). Un campo sin valor también
+    se puede confirmar: el documento no lo trae. Devuelve el campo como queda.
+
+    Errores: el documento no es de la organización (`DocumentoNoEncontrado`), el campo no está en la extracción vigente (`CampoNoEncontrado`) o no pide
+    revisión (`CampoSinDuda`: lo que no está en duda no se confirma uno por uno; para eso está «Marcar como verificado»)."""
+    tablas = _tablas()
+    if not isinstance(ruta, str) or not ruta:
+        raise CampoNoEncontrado(ruta)
+    with tablas.transaccion() as cur:
+        documento = _documento(cur, tenant, documento_id)
+        cur.execute(
+            "SELECT v.factId, v.runId, v.fieldPath, v.valueNormalized, v.valueExtracted, v.confidence FROM nexus.vEntityFactCurrent v WHERE v.documentId = ? AND v.fieldPath = ?",
+            documento, ruta,
+        )
+        fila = tablas.una(cur)
+        if fila is None:
+            raise CampoNoEncontrado(ruta)
+        cur.execute("SELECT t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId WHERE r.runId = ?", fila["runId"])
+        tipo = cur.fetchone()
+        umbral = umbrales_de(tipo[0] if tipo else None).get(_RE_PRIMERA_LLAVE.split(ruta, 1)[0])
+        if _motivo_de_revision(fila, umbral) is None:
+            raise CampoSinDuda(ruta)
+        cur.execute(
+            "INSERT INTO nexus.fieldConfirmations (factId, valueConfirmed, confirmedBy) VALUES (?, ?, ?)",
+            fila["factId"], fila["valueNormalized"], por,
+        )
+    campo = next((c for c in de_documento(tenant, documento_id)["campos"] if c["ruta"] == ruta), None)
+    return campo or {}
+
+
+def reabrir(tenant: str, documento_id: object, por: str) -> dict:
+    """«Reabrir» (HU 3 de HITL, NEX-620, 0029): un documento «Revisado» vuelve a lo que digan sus campos —«En duda» si alguno pedía revisión—. Un
+    renglón `reabre` en `documentVerifications`, de quien reabre; nada se borra: la verificación, las correcciones y los «Está bien» de antes siguen
+    en la base y en el historial, pero dejan de contar como revisados. Los valores corregidos se quedan (son datos). Devuelve el estado como queda.
+
+    Errores: `DocumentoNoEncontrado`; `NoRevisado` si el documento no está «Revisado» (ni con «Marcar como verificado» ni con todos sus campos resueltos)."""
+    tablas = _tablas()
+    with tablas.transaccion() as cur:
+        documento = _documento(cur, tenant, documento_id)
+        cur.execute("SELECT publicId FROM nexus.documents WHERE documentId = ?", documento)
+        publico = cur.fetchone()[0]
+        antes = _leer_verificacion(tablas, cur, tenant, [publico]).get(publico)
+        if antes is None or antes["estado"] not in (VERIFICADO, VERIFICADO_SIN_SOLICITUD):
+            raise NoRevisado(publico)
+        cur.execute("SELECT TOP (1) runId FROM nexus.vEntityFactCurrent WHERE documentId = ?", documento)
+        corrida = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO nexus.documentVerifications (documentId, runId, requested, pendingFields, verifiedBy, eventKind) VALUES (?, ?, 0, 0, ?, ?)",
+            documento, corrida, por, _REABRE,
+        )
+        return _leer_verificacion(tablas, cur, tenant, [publico])[publico]
+
+
+def _historial_revision(tablas, cur, documento: int) -> list[dict]:
+    """Lo que ha pasado con la revisión del documento, de lo más reciente a lo más viejo (HU 3 de HITL: «conserva el historial de lo anterior»), de
+    todas sus extracciones: verificar, reabrir, cada corrección y cada «Está bien», con quién y cuándo. Una corrección que se conservó al volver a
+    extraer (NEX-614) es la misma (misma fecha, persona y valor): sale una vez. Las 100 más recientes."""
+    eventos: list[dict] = []
+    cur.execute(
+        "SELECT dv.eventKind, dv.requested, dv.pendingFields, dv.verifiedAt AS en, dv.verifiedBy AS por, " + _nombre_sql("u") + " AS nombre "
+        "FROM nexus.documentVerifications dv LEFT JOIN nexus.users u ON u.guid = dv.verifiedBy WHERE dv.documentId = ?",
+        documento,
+    )
+    for f in tablas.filas(cur):
+        reabre = f["eventKind"] == _REABRE
+        eventos.append({"accion": "reabierto" if reabre else "verificado", "en": f["en"], "porNombre": f["nombre"], "campo": None, "valor": None,
+                        "motivo": None, "pedia": None if reabre else f["pendingFields"]})
+    cur.execute(
+        "SELECT f.fieldPath, fc.valueNormalized AS valor, fc.reason, fc.correctedAt AS en, fc.correctedBy AS por, " + _nombre_sql("u") + " AS nombre "
+        "FROM nexus.fieldCorrections fc JOIN nexus.entityFacts f ON f.factId = fc.factId JOIN nexus.extractionRuns r ON r.runId = f.runId "
+        "LEFT JOIN nexus.users u ON u.guid = fc.correctedBy WHERE r.documentId = ?",
+        documento,
+    )
+    vistos: set[tuple] = set()
+    for f in tablas.filas(cur):
+        llave = (f["fieldPath"], f["valor"], f["en"], f["por"])
+        if llave in vistos:
+            continue
+        vistos.add(llave)
+        eventos.append({"accion": CORREGIDO, "en": f["en"], "porNombre": f["nombre"], "campo": f["fieldPath"], "valor": f["valor"], "motivo": f["reason"], "pedia": None})
+    cur.execute(
+        "SELECT f.fieldPath, fc.valueConfirmed AS valor, fc.confirmedAt AS en, " + _nombre_sql("u") + " AS nombre "
+        "FROM nexus.fieldConfirmations fc JOIN nexus.entityFacts f ON f.factId = fc.factId JOIN nexus.extractionRuns r ON r.runId = f.runId "
+        "LEFT JOIN nexus.users u ON u.guid = fc.confirmedBy WHERE r.documentId = ?",
+        documento,
+    )
+    for f in tablas.filas(cur):
+        eventos.append({"accion": ESTA_BIEN, "en": f["en"], "porNombre": f["nombre"], "campo": f["fieldPath"], "valor": f["valor"], "motivo": None, "pedia": None})
+    eventos.sort(key=lambda e: e["en"], reverse=True)
+    return [{**e, "en": momento(e["en"])} for e in eventos[:100]]
