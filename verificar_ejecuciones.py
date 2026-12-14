@@ -934,6 +934,69 @@ try:
     r = registrar(adm, cuerpo(procesoId=pid_sin_palabra, procesoRevision=rev_sin_palabra, resultado={"caso": "alerta", "texto": "Alerta"}))
     rev("NEX-650: con cable a «alerta» y sin palabra guardada, vale «Alerta» (la de siempre)", r.status_code == 201 and r.json()["resultado"] == {"caso": "alerta", "texto": "Alerta"}, r.text[:200])
     rev("NEX-650: …pero ninguna otra", registrar(adm, cuerpo(procesoId=pid_sin_palabra, procesoRevision=rev_sin_palabra, resultado={"caso": "alerta", "texto": "Alertas"})).status_code == 400)
+
+    titulo("18 · HU 6 de HITL (0033): ejecuciones con documentos sin revisar, y desactualizadas")
+    from servicios import expedientes as expedientes_servicio  # noqa: E402
+
+    rev_a = prep_alerta["proceso"]["revision"]
+
+    def con_detalle(**extra) -> dict:
+        b = cuerpo(procesoId=pid_alerta, procesoRevision=rev_a)
+        b["detalle"] = {**b["detalle"], "evidencia": [{"documentoId": ine1}, {"documentoId": comp}, {"documentoId": "documento-" + uuid.uuid4().hex}], **extra}
+        return b
+
+    r = registrar(adm, con_detalle(sinRevisar=[{"id": ine1, "nombre": "ine.pdf"}, {"id": comp, "nombre": "domicilio.pdf"}, {"id": ine1, "nombre": "ine.pdf"}]))
+    h1 = r.json() if r.status_code == 201 else {}
+    rev("HU 6: guarda cuántos documentos pedían revisión al ejecutarse, sin contar dos veces el mismo (`sinRevisar` = 2)", r.status_code == 201 and h1.get("sinRevisar") == 2, r.text[:200])
+    rev("HU 6: recién ejecutada no está desactualizada", h1.get("desactualizada") is None, str(h1.get("desactualizada")))
+    con6 = BASE["conectar"]("usrNexus", BASE["app"], BASE["base"])
+    k6 = con6.cursor()
+    k6.execute(
+        "SELECT d.publicId FROM nexus.processRunDocuments u JOIN nexus.processRuns r ON r.processRunId = u.processRunId "
+        "JOIN nexus.documents d ON d.documentId = u.documentId WHERE r.publicId = ?", h1.get("id"))
+    rev("HU 6: anota los documentos que usó (los de su evidencia que existen en la organización)", sorted(x[0] for x in k6.fetchall()) == sorted([ine1, comp]))
+    sin_lista = registrar(adm, con_detalle()).json()
+    rev("HU 6: sin `sinRevisar` en el detalle no se sabe: `null`", sin_lista["sinRevisar"] is None)
+    rev("HU 6: con la lista vacía, 0 (el expediente estaba Listo)", registrar(adm, con_detalle(sinRevisar=[])).json()["sinRevisar"] == 0)
+    rev("HU 6: una lista que no es de documentos no cuenta: `null`", registrar(adm, con_detalle(sinRevisar=["x"])).json()["sinRevisar"] is None)
+    en_lista = {e["id"]: e for e in historial(adm, org, proceso=pid_alerta, limite=200).json()["ejecuciones"]}
+    rev("HU 6: el historial trae `sinRevisar` y `desactualizada` en cada renglón",
+        en_lista[h1["id"]]["sinRevisar"] == 2 and en_lista[h1["id"]]["desactualizada"] is None and en_lista[sin_lista["id"]]["sinRevisar"] is None, str(en_lista.get(h1["id"]))[:300])
+    rev("HU 6: las ejecuciones de antes de la 0033 dicen `sinRevisar: null`", abrir(adm, org, e1["id"]).json()["sinRevisar"] is None)
+
+    datos_extraidos.corregir(org, comp, "titular", "Juan Pérez López", "le faltaba un apellido", guid_rita)
+    tras = abrir(adm, org, h1["id"]).json()["desactualizada"]
+    rev("HU 6: se corrige un documento que usó: la ejecución queda desactualizada, con cuál, qué le pasó y cuándo",
+        bool(tras) and [(d["id"], d["nombre"], d["cambio"]) for d in tras["documentos"]] == [(comp, "domicilio.pdf", "corregido")] and bool(tras["documentos"][0]["en"]), str(tras))
+    rev("HU 6: y lo dice igual el historial", {e["id"]: e for e in historial(adm, org, proceso=pid_alerta, limite=200).json()["ejecuciones"]}[h1["id"]]["desactualizada"] == tras)
+    h2 = registrar(adm, con_detalle(sinRevisar=[])).json()
+    rev("HU 6: una corrección de ANTES de ejecutarse no la desactualiza", h2["desactualizada"] is None, str(h2.get("desactualizada")))
+    dudoso = next(((d, c["ruta"]) for d in (ine1, comp) for c in datos_extraidos.de_documento(org, d)["campos"] if c.get("pideRevision") and not c.get("revision")), None)
+    rev("HU 6: (hay un campo en duda en un documento que usó, para darle «Está bien»)", dudoso is not None)
+    if dudoso:
+        datos_extraidos.confirmar(org, dudoso[0], dudoso[1], guid_rita)
+    rev("HU 6: un «Está bien» tampoco: no cambia ningún valor", abrir(adm, org, h2["id"]).json()["desactualizada"] is None)
+    expedientes_servicio.descartar(org, juan, [ine1], guid_rita, "manual", "es de otra persona")
+    tras2 = abrir(adm, org, h2["id"]).json()["desactualizada"]
+    rev("HU 6: se descarta del expediente un documento que usó: desactualizada", bool(tras2) and [(d["id"], d["cambio"]) for d in tras2["documentos"]] == [(ine1, "descartado")], str(tras2))
+    tras1 = abrir(adm, org, h1["id"]).json()["desactualizada"]
+    rev("HU 6: con dos documentos cambiados, los dos, del cambio más reciente al más viejo", [(d["id"], d["cambio"]) for d in tras1["documentos"]] == [(ine1, "descartado"), (comp, "corregido")], str(tras1))
+    expedientes_servicio.devolver(org, juan, ine1, guid_rita)
+    rev("HU 6: si se devuelve, ese descarte ya no cuenta", abrir(adm, org, h2["id"]).json()["desactualizada"] is None)
+    h3 = registrar(adm, con_detalle(sinRevisar=[])).json()
+    extraer(org, comp, td_comp, {"titular": hecho("Juan Pérez", 95, 1), "monto": hecho("$1,250.50", 90, 1)})
+    rev("HU 6: se vuelve a extraer un documento que usó: desactualizada («procesado»)", [(d["id"], d["cambio"]) for d in (abrir(adm, org, h3["id"]).json()["desactualizada"] or {}).get("documentos", [])] == [(comp, "procesado")])
+    h4 = registrar(adm, con_detalle(sinRevisar=[])).json()
+    clasificar(org, ine1, td_ine, 97)
+    rev("HU 6: se vuelve a clasificar: desactualizada («clasificado»)", [(d["id"], d["cambio"]) for d in (abrir(adm, org, h4["id"]).json()["desactualizada"] or {}).get("documentos", [])] == [(ine1, "clasificado")])
+    k6.execute("SELECT count(*) FROM nexus.processRuns WHERE unreviewedCount < 0")
+    rev("HU 6: la base no admite una cuenta negativa", k6.fetchone()[0] == 0)
+    try:
+        k6.execute("UPDATE nexus.processRuns SET unreviewedCount = -1 WHERE publicId = ?", h4["id"])
+        rev("HU 6: la base rechaza `unreviewedCount` negativo", False)
+    except Exception:  # noqa: BLE001
+        rev("HU 6: la base rechaza `unreviewedCount` negativo", True)
+    con6.close()
 except Exception:  # noqa: BLE001 — una excepción que no es una aserción (p. ej. un resultado sin la forma que se esperaba) se anota como falla, y la prueba llega a su resumen
     import traceback
 

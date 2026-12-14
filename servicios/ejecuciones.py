@@ -53,6 +53,14 @@ Lo extraído se guarda con los nombres de Google (`ano_de_registro`, `socios[2].
 `socios.nombre`). `esquema.nombres_en_google` los une con la misma regla con que se armó el esquema. `preparar` entrega los valores por el nombre de la
 biblioteca, que es el que usa el motor.
 
+## Con dudas pendientes y desactualizadas (HU 6 de HITL, NEX-623, migración 0033)
+
+Una ejecución guarda cuántos documentos del expediente pedían revisión al correrse (`processRuns.unreviewedCount`, de `detalle.sinRevisar`, que arma
+el BFF con la misma regla que cuenta «Con dudas · N») y qué documentos USÓ (`processRunDocuments`, de su evidencia). Al leerla, `sinRevisar` dice
+cuántos eran (`null` en las de antes de la 0033) y `desactualizada` dice si alguno de los documentos que usó se corrigió, se volvió a procesar o a
+clasificar, o salió del expediente DESPUÉS de correrse: `{documentos: [{id, nombre, cambio, en}]}`, el cambio más reciente de cada uno. Se calcula
+al leer; la foto no cambia. Un «Está bien» no la desactualiza: no cambia ningún valor.
+
 Solo SQL (decisión del 2026-10-28): sin base, escribir y leer levantan `SinBase`.
 """
 
@@ -95,6 +103,8 @@ LIMITE_POR_OMISION = 50
 LIMITE_MAXIMO = 200
 #: Cuántos valores acepta cada filtro de lista (proceso, persona, caso): un tope contra peticiones absurdas (SQL Server admite 2100 parámetros por consulta).
 MAX_FILTROS = 50
+#: Cuántos documentos usados (y sin revisar) se anotan por ejecución: uno por tipo documental del proceso, muy por debajo de esto.
+MAX_USADOS = 500
 
 
 class SinBase(RuntimeError):
@@ -426,6 +436,8 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
     detalle = entrada.get("detalle")
     if not isinstance(detalle, dict):
         raise EjecucionInvalida("El detalle de la ejecución no es válido.")
+    sin_revisar = _sin_revisar(detalle.get("sinRevisar"))
+    usados = sorted({e["documentoId"] for e in detalle.get("evidencia") or [] if isinstance(e, dict) and isinstance(e.get("documentoId"), str)})[:MAX_USADOS]
     detalle_json = json.dumps(detalle, ensure_ascii=False)
     if len(detalle_json.encode("utf-8")) > MAX_DETALLE_BYTES:
         raise EjecucionInvalida("El detalle de la ejecución es demasiado grande.")
@@ -437,12 +449,20 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
         # y lo que exige `CK_processRuns_virtual` para una corrida sin virtual.
         cur.execute(
             "INSERT INTO nexus.processRuns (publicId, tenant, caseId, caseName, processId, processName, "
-            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy) OUTPUT INSERTED.processRunId "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy, unreviewedCount) OUTPUT INSERTED.processRunId "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             publico, tenant, expediente["id"], expediente["nombre"],
             proceso["id"], datos["nombre"], proceso["revision"], caso, texto, "incompleta" if caso == "sin" else "completa", detalle_json, definicion_json, por,
+            sin_revisar,
         )
         corrida = cur.fetchone()[0]
+        # HU 6 de HITL (0033): los documentos que usó, para saber después si alguno cambió. Solo los de su organización.
+        if usados:
+            cur.execute(
+                "INSERT INTO nexus.processRunDocuments (processRunId, documentId) "
+                f"SELECT DISTINCT ?, documentId FROM nexus.documents WHERE tenant = ? AND publicId IN ({', '.join('?' * len(usados))})",
+                corrida, tenant, *usados,
+            )
         for f in finales:
             cur.execute(
                 "INSERT INTO nexus.processRunFinalValues (processRunId, position, nodeId, name, kind, family, status, valueText, valueJson, origin) "
@@ -456,7 +476,7 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
 
 _COLUMNAS = (
     "r.processRunId, r.publicId, r.caseId, r.caseName, r.virtualCaseId, r.virtualCaseName, r.virtualCaseTypeName, r.processId, r.processName, "
-    "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy"
+    "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy, r.unreviewedCount"
 )
 _RESUMEN = f"SELECT {_COLUMNAS} FROM nexus.processRuns r"
 
@@ -476,7 +496,52 @@ def _quien(guid: str, cache: dict[str, dict]) -> dict:
     return cache[guid]
 
 
-def _resumen(f: dict, cache: dict[str, dict]) -> dict:
+def _sin_revisar(valor: Any) -> int | None:
+    """Cuántos documentos pedían revisión al ejecutarse, de `detalle.sinRevisar` (una lista de `{id, nombre}`). Sin ella, `None`: no se sabe."""
+    if not isinstance(valor, list) or len(valor) > MAX_USADOS or not all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in valor):
+        return None
+    return len({x["id"] for x in valor})
+
+
+#: El orden en que se dice un cambio cuando dos pasaron en el mismo instante (volver a procesar clasifica y extrae casi a la vez).
+_CAMBIOS = ("descartado", "corregido", "procesado", "clasificado")
+
+
+def _desactualizadas(cur, filas: list[dict]) -> dict[int, dict]:
+    """HU 6 de HITL: de cada ejecución, los documentos que usó y que cambiaron DESPUÉS de correrse, con su cambio más reciente: `corregido` (alguien
+    corrigió un campo), `procesado` (se volvió a extraer), `clasificado` (se volvió a clasificar) o `descartado` (salió de ESE expediente y no ha
+    vuelto). Las que no tienen nada no aparecen."""
+    ids = [int(f["processRunId"]) for f in filas]
+    if not ids:
+        return {}
+    cur.execute(
+        "SELECT u.processRunId, d.publicId, d.originalName, ev.cambio, ev.en "
+        "FROM nexus.processRunDocuments u JOIN nexus.processRuns r ON r.processRunId = u.processRunId "
+        "JOIN nexus.documents d ON d.documentId = u.documentId "
+        "CROSS APPLY ("
+        "  SELECT 'descartado' AS cambio, x.discardedAt AS en FROM nexus.caseDocumentDiscards x JOIN nexus.cases c ON c.caseId = x.caseId "
+        "    WHERE x.documentId = u.documentId AND c.publicId = r.caseId AND c.tenant = r.tenant AND x.discardedAt > r.executedAt AND x.restoredAt IS NULL "
+        "  UNION ALL SELECT 'corregido', fc.correctedAt FROM nexus.fieldCorrections fc JOIN nexus.entityFacts f ON f.factId = fc.factId "
+        "    JOIN nexus.extractionRuns er ON er.runId = f.runId WHERE er.documentId = u.documentId AND fc.correctedAt > r.executedAt "
+        "  UNION ALL SELECT 'procesado', er.finishedAt FROM nexus.extractionRuns er "
+        "    WHERE er.documentId = u.documentId AND er.status IN ('ok', 'no_reconocido') AND er.finishedAt > r.executedAt "
+        "  UNION ALL SELECT 'clasificado', cl.classifiedAt FROM nexus.documentClassifications cl WHERE cl.documentId = u.documentId AND cl.classifiedAt > r.executedAt"
+        f") ev WHERE u.processRunId IN ({', '.join('?' * len(ids))})",
+        *ids,
+    )
+    por_corrida: dict[int, dict[str, dict]] = {}
+    for corrida, doc_id, nombre, cambio, en in cur.fetchall():
+        docs = por_corrida.setdefault(int(corrida), {})
+        antes = docs.get(doc_id)
+        if antes is None or en > antes["_en"] or (en == antes["_en"] and _CAMBIOS.index(cambio) < _CAMBIOS.index(antes["cambio"])):
+            docs[doc_id] = {"id": doc_id, "nombre": nombre, "cambio": cambio, "_en": en}
+    return {
+        corrida: {"documentos": [{"id": x["id"], "nombre": x["nombre"], "cambio": x["cambio"], "en": momento(x["_en"])} for x in sorted(docs.values(), key=lambda x: x["_en"], reverse=True)]}
+        for corrida, docs in por_corrida.items()
+    }
+
+
+def _resumen(f: dict, cache: dict[str, dict], desactualizadas: dict[int, dict] | None = None) -> dict:
     return {
         "id": f["publicId"],
         "ejecutadaEn": momento(f["executedAt"]),
@@ -487,6 +552,9 @@ def _resumen(f: dict, cache: dict[str, dict]) -> dict:
         "proceso": {"id": f["processId"], "nombre": f["processName"], "revision": int(f["processRevision"])},
         "resultado": {"caso": f["outcomeCase"], "texto": f["outcomeText"]},
         "estado": f["status"],
+        # HU 6 de HITL (0033): cuántos documentos pedían revisión al correrla (`null`: de antes, no se sabe) y si ya no refleja el expediente.
+        "sinRevisar": int(f["unreviewedCount"]) if f.get("unreviewedCount") is not None else None,
+        "desactualizada": (desactualizadas or {}).get(int(f["processRunId"])),
     }
 
 
@@ -556,8 +624,9 @@ def listar(
             extra, extra_parametros = " AND r.processRunId < (SELECT processRunId FROM nexus.processRuns WHERE publicId = ? AND tenant = ?)", [antes[:63], tenant]
         cur.execute(f"{_RESUMEN} WHERE {donde}{extra} ORDER BY r.processRunId DESC OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY", *parametros, *extra_parametros, limite + 1)
         filas = tablas.filas(cur)
+        desactualizadas = _desactualizadas(cur, filas[:limite])
     cache: dict[str, dict] = {}
-    return {"ejecuciones": [_resumen(f, cache) for f in filas[:limite]], "total": total, "hayMas": len(filas) > limite}
+    return {"ejecuciones": [_resumen(f, cache, desactualizadas) for f in filas[:limite]], "total": total, "hayMas": len(filas) > limite}
 
 
 def _sin_acentos(texto: str) -> str:
@@ -607,8 +676,9 @@ def obtener(tenant: str, ejecucion_id: object) -> dict | None:
             f["processRunId"],
         )
         finales = tablas.filas(cur)
+        desactualizadas = _desactualizadas(cur, [f])
     return {
-        **_resumen(f, {}),
+        **_resumen(f, {}, desactualizadas),
         "valoresFinales": [
             {
                 "nodoId": v["nodeId"],
