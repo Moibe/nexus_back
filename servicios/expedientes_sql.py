@@ -111,6 +111,26 @@ def _a_resumen(f: dict) -> dict:
     }
 
 
+#: HU 7 de HITL (0034): las ejecuciones que dejan un expediente «Por decidir»: terminaron en una salida que pedía decisión humana, nadie ha decidido y
+#: son la más reciente de su proceso en ese expediente (correrlo otra vez y que salga otra cosa lo saca de «Por decidir»).
+_POR_DECIDIR = (
+    "SELECT r.caseId, r.publicId, r.processName, r.outcomeText FROM nexus.processRuns r "
+    "WHERE r.tenant = ? AND r.decisionRequired = 1 {filtro} "
+    "AND NOT EXISTS (SELECT 1 FROM nexus.processRunDecisions x WHERE x.processRunId = r.processRunId) "
+    "AND NOT EXISTS (SELECT 1 FROM nexus.processRuns n WHERE n.tenant = r.tenant AND n.caseId = r.caseId AND n.processId = r.processId "
+    "AND n.processRunId > r.processRunId) ORDER BY r.processRunId DESC"
+)
+
+
+def _por_decidir(cur, tenant: str, expediente_id: str | None = None) -> dict[str, list[dict]]:
+    """Por expediente (su id público), las ejecuciones que lo dejan «Por decidir»: `{ejecucionId, proceso, resultado}`, la más reciente primero."""
+    cur.execute(_POR_DECIDIR.format(filtro="AND r.caseId = ?" if expediente_id else ""), tenant, *([expediente_id] if expediente_id else []))
+    fuera: dict[str, list[dict]] = {}
+    for f in tablas.filas(cur):
+        fuera.setdefault(f["caseId"], []).append({"ejecucionId": f["publicId"], "proceso": f["processName"], "resultado": f["outcomeText"]})
+    return fuera
+
+
 def expediente_bloqueado(cur, tenant: str, expediente_id: str) -> dict | None:
     """La fila del expediente, bloqueada hasta el final de la transacción: nadie lo borra ni le mete o le saca un documento en medio."""
     cur.execute("SELECT caseId, name FROM nexus.cases WITH (UPDLOCK, HOLDLOCK) WHERE publicId = ? AND tenant = ?", expediente_id, tenant)
@@ -131,7 +151,9 @@ def expedientes_crear(tenant: str, nombre: str, por: str) -> dict:
 def expedientes_listar(tenant: str) -> list[dict]:
     with tablas.lectura() as cur:
         cur.execute(_RESUMEN.format(filtro=""), tenant)
-        return [_a_resumen(f) for f in tablas.filas(cur)]
+        filas = tablas.filas(cur)
+        por_decidir = _por_decidir(cur, tenant)
+    return [{**_a_resumen(f), "porDecidir": len(por_decidir.get(f["publicId"], []))} for f in filas]
 
 
 def expedientes_obtener(tenant: str, expediente_id: str) -> dict | None:
@@ -147,7 +169,8 @@ def expedientes_obtener(tenant: str, expediente_id: str) -> dict | None:
             f["caseId"],
         )
         docs = [a_documento(x) for x in tablas.filas(cur)]
-    return {**_a_resumen(f), "documentos": docs}
+        por_decidir = _por_decidir(cur, tenant, expediente_id).get(expediente_id, [])
+    return {**_a_resumen(f), "documentos": docs, "porDecidir": por_decidir}
 
 
 def expedientes_agregar_documento(tenant: str, expediente_id: str, documento_id: str, por: str, maximo: int) -> bool:

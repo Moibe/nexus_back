@@ -26,7 +26,9 @@ no se compara más y que pertenecerá a un listado de valores finales de la corr
 la que termina el proceso: recibe una regla y guarda tres textos libres, `si`, `no` y `sin`, para cuando la regla pasa, no pasa o no se puede
 evaluar por falta de datos; «Aprobado», «Certificado»…). Desde el 2026-12-10 (NEX-650 «BS-25») puede traer una cuarta, `alerta`, para cuando la
 regla pasa pero la que llega a su segunda entrada («Alerta», el punto `alerta`) no; solo la traen los que la usan. Un proceso tiene a lo más UN `resultado-final`. Ninguno de los dos entrega nada a otro
-nodo: solo reciben cable.
+nodo: solo reciben cable. Desde el 2026-12-14 (HU 7 de HITL, NEX-624) el Resultado puede marcar salidas que «Requieren decisión humana»: `decidir`, la
+lista de casos marcados (`si`, `no`, `sin`, `alerta`). Una ejecución que termina en una de ellas deja el expediente «Por decidir» (ver
+`servicios/ejecuciones.py`). Solo la traen los que marcan algo: un Resultado sin marcas se guarda igual que antes.
 
 Guardado, un proceso es su `nombre`, su `descripcion` y el dibujo: `nodos` y `aristas`. Es lo mismo que maneja el lienzo del
 front, así que el back lo trata como una caja y NO interpreta las reglas: no sabe qué es «igual» ni qué campo es de qué tipo
@@ -91,6 +93,8 @@ CASOS_DEL_RESULTADO = ("si", "no", "sin")
 #: Desde el 2026-12-10 (NEX-650 «BS-25») un cuarto caso, OPCIONAL: `alerta`, cuando la condición se cumple pero la regla que llega a la entrada
 #: «Alerta» del Resultado no se cumple (o le faltan datos). Su palabra solo la traen los procesos que la usan.
 CASO_ALERTA = "alerta"
+#: HU 7 de HITL (NEX-624): los casos que una salida marcada «Requiere decisión humana» puede ser (`decidir` del nodo Resultado).
+CASOS_DECIDIBLES = (*CASOS_DEL_RESULTADO, CASO_ALERTA)
 
 #: Topes. Un proceso normal tiene unas decenas de nodos; esto es para que un cliente descontrolado no llene el disco.
 MAX_NODOS = 300
@@ -247,6 +251,13 @@ def _nodo(n: object) -> dict:
         # SOLO si viene, como la manda el lienzo (cuando esa entrada tiene cable o la palabra no es la de siempre): un Resultado de antes se guarda igual.
         if "alerta" in datos:
             limpio_datos["alerta"] = _texto(datos.get("alerta"), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
+        # HU 7 de HITL (NEX-624): las salidas marcadas «Requiere decisión humana». Se guarda SOLO si marca alguna, en el orden de los casos y sin repetir.
+        if "decidir" in datos and datos.get("decidir") is not None:
+            marcadas = datos.get("decidir")
+            if not isinstance(marcadas, list) or not all(isinstance(c, str) and c in CASOS_DECIDIBLES for c in marcadas):
+                raise ProcesoInvalido("Las salidas que requieren decisión humana no son válidas.")
+            if marcadas:
+                limpio_datos["decidir"] = [c for c in CASOS_DECIDIBLES if c in marcadas]
     else:
         limpio_datos["operador"] = _texto(datos.get("operador"), "El operador de un nodo", 40)
         # NEX-613: el nombre de negocio de la regla («Vigencia de la INE»). Se guarda SOLO si tiene algo (sin espacios de más), para que una regla

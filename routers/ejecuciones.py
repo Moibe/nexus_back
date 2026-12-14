@@ -15,10 +15,14 @@ Todas las rutas van detrás de la llave de servicio y exigen TAMBIÉN el JWT de 
 - **Ejecutar** (preparar y guardar): `roles.PUEDEN_ORGANIZAR` (Administrador, Supervisor, Analista y Operador), igual que subir archivos a un expediente;
   Compliance, Auditor y Viewer reciben 403 `sin_permiso`. Confirmado por Moibe el 2026-11-03 («no hace falta confirmarlo con César, así está ok»).
 
+- **Decidir el resultado final** de una ejecución (HU 7 de HITL, NEX-624): `roles.PUEDEN_DECIDIR` (Administrador, Supervisor y Analista); los demás
+  ven la ejecución y su decisión, pero reciben 403 `sin_permiso` al decidir.
+
 ## Qué se anota
 
 `PROCESS_RUN_RECORDED` cuando una ejecución queda en el historial, con quién, qué proceso, sobre qué expediente y cómo terminó (sin expediente virtual:
-ya no lo hay). Preparar, o una ejecución que no se corrió por duplicados, no dejan rastro.
+ya no lo hay). Preparar, o una ejecución que no se corrió por duplicados, no dejan rastro. `PROCESS_RUN_DECIDED` cuando alguien decide (o cuestiona) el
+resultado de una ejecución.
 
 ## Las ejecuciones de antes del 2026-11-05
 
@@ -53,6 +57,12 @@ class NuevaEjecucion(BaseModel):
     resultado: dict = Field(..., description="Con qué palabra terminó: `{caso: si|no|sin|alerta, texto}`; el texto tiene que ser el que el proceso tiene para ese caso")
     valoresFinales: list[dict] = Field(default_factory=list, description="La lista de valores finales que entregó, uno por cada nodo «Valor final» del proceso")
     detalle: dict = Field(..., description="La foto de cómo salió cada regla y de qué documentos y campos se tomó cada dato")
+
+
+class NuevaDecision(BaseModel):
+    tenant: str = Field(..., description="La organización")
+    caso: str = Field(..., description="El resultado final: uno de los casos de las salidas del proceso (`si`, `no`, `sin` o `alerta`) que no pida decisión y no sea el original")
+    justificacion: str = Field(..., description="Por qué se elige ese resultado (obligatoria, hasta 1000 caracteres)")
 
 
 def _anotar(accion: str, actor: aislamiento.Actor, tenant: str, **datos) -> None:
@@ -239,4 +249,47 @@ def ver(ejecucion_id: str, tenant: str = Query(..., description="La organizació
         raise _sin_base(exc) from exc
     if ejecucion is None:
         raise _no_existe(ejecuciones.NoEncontrado("ejecucion"))
+    return ejecucion
+
+
+@router.post(
+    "/{ejecucion_id}/decision",
+    tags=["Ejecuciones"],
+    summary="Decidir el resultado final de una ejecución (o cuestionarlo)",
+    description=(
+        "HU 7 de HITL: `{tenant, caso, justificacion}`. El caso es una de las `salidas` de la ejecución (las del proceso tal como estaba al correrse) que no "
+        "requiera decisión y no sea el resultado original. Si la ejecución terminó en una salida marcada «Requiere decisión humana» queda como `decision`; si no, "
+        "como `cuestionamiento`. Devuelve la ejecución con su `decision`. Una por ejecución: 409 `ya_decidida` si ya tiene. 400 si el caso o la justificación no "
+        "sirven; 404 `ejecucion_no_existe`; 403 `sin_permiso` si el rol no puede decidir (solo Administrador, Supervisor y Analista)."
+    ),
+)
+def decidir(ejecucion_id: str, entrada: NuevaDecision, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_decidir(authorization, entrada.tenant, "ejecucion")
+    try:
+        ejecucion = ejecuciones.decidir(entrada.tenant, actor.guid, ejecucion_id, entrada.caso, entrada.justificacion)
+    except ejecuciones.NoEncontrado as exc:
+        raise _no_existe(exc) from exc
+    except ejecuciones.YaDecidida as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail={"codigo": "ya_decidida", "mensaje": "Esta ejecución ya tiene un resultado decidido."}
+        ) from exc
+    except ejecuciones.DecisionInvalida as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ejecuciones.SinBase as exc:
+        raise _sin_base(exc) from exc
+    decision = ejecucion.get("decision") or {}
+    _anotar(
+        auditoria.PROCESS_RUN_DECIDED,
+        actor,
+        entrada.tenant,
+        ejecucionId=ejecucion["id"],
+        procesoId=ejecucion["proceso"]["id"],
+        expedienteId=ejecucion["expediente"]["id"],
+        tipo=decision.get("tipo"),
+        casoOriginal=ejecucion["resultado"]["caso"],
+        original=ejecucion["resultado"]["texto"],
+        caso=(decision.get("final") or {}).get("caso"),
+        resultado=(decision.get("final") or {}).get("texto"),
+        justificacion=decision.get("justificacion"),
+    )
     return ejecucion

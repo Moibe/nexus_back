@@ -197,6 +197,34 @@ def exigir_organizar(authorization: str | None, tenant: str, recurso: str) -> Ac
     return actor
 
 
+def puede_decidir(actor: Actor, tenant: str) -> bool:
+    """¿Su rol en ESA organización permite decidir el resultado final de una ejecución? (`roles.PUEDEN_DECIDIR`, HU 7 de HITL). El administrador
+    de plataforma sí, en su espacio."""
+    if actor.es_admin_plataforma:
+        return True
+    return any(r in roles.PUEDEN_DECIDIR for r in _roles_en(actor, tenant))
+
+
+def exigir_decidir(authorization: str | None, tenant: str, recurso: str) -> Actor:
+    """`exigir` y, además, que el rol de la persona pueda decidir resultados (HU 7 de HITL). Como `exigir_organizar`: 403 `sin_permiso` con
+    `ROLE_DENIED` en la bitácora, sin decir qué rol sí puede."""
+    actor = exigir(authorization, tenant, recurso)
+    if not puede_decidir(actor, tenant):
+        try:
+            auditoria.registrar(
+                auditoria.ROLE_DENIED,
+                usuario_guid=actor.guid,
+                sesionGuid=actor.sesion,
+                tenant=tenant,
+                recurso=recurso,
+                roles=_roles_en(actor, tenant),
+            )
+        except (ErrorAlmacen, OSError) as exc:
+            logger.warning("No se pudo registrar el ROLE_DENIED en la bitácora de auditoría: %s", exc)
+        raise _error(status.HTTP_403_FORBIDDEN, "sin_permiso", "Tu rol no puede decidir el resultado de una ejecución.")
+    return actor
+
+
 def intento_cruzado(actor: Actor, recurso: str, recurso_id: str | None = None, tenant_pedido: str | None = None, via: str = "id") -> None:
     """Anota `CROSS_TENANT_ACCESS`. No levanta nada: es un rastro, no una decisión (ver el docstring del módulo)."""
     try:

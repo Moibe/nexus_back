@@ -88,6 +88,12 @@ PUEDEN_ADMINISTRAR = frozenset({ADMIN, "SUPERVISOR"})
 #: plataforma siempre puede (en su espacio).
 PUEDEN_ORGANIZAR = frozenset({ADMIN, "SUPERVISOR", "ANALISTA", "OPERADOR"})
 
+#: Los roles que pueden DECIDIR el resultado final de una ejecución (HU 7 de HITL, NEX-624): elegirlo cuando el proceso terminó en una salida que
+#: «Requiere decisión humana», o cuestionar uno que no la pedía. Administrador y Supervisor, y el Analista, que según el catálogo «resuelve casos
+#: estándar». El Operador carga documentos; Compliance, Auditor y Viewer consultan. Decisión mía del 2026-12-14, por confirmar con Moibe; el
+#: administrador de plataforma siempre puede (en su espacio).
+PUEDEN_DECIDIR = frozenset({ADMIN, "SUPERVISOR", "ANALISTA"})
+
 ASIGNABLES = frozenset(r["codigo"] for r in CATALOGO)
 #: Todos los que puede llevar una membresía, incluido el administrador.
 VALIDOS = ASIGNABLES | {ADMIN}

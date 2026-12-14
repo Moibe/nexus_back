@@ -401,7 +401,8 @@ try:
     rev("ni grupo (`grupoId`, `grupoNombre`)", len(creado_e1) == 1 and "grupoId" not in creado_e1[0] and "grupoNombre" not in creado_e1[0], str(creado_e1))
     rev("el detalle de un expediente no trae `grupo`", "grupo" not in detalle_e1 and "grupoId" not in detalle_e1 and "grupoNombre" not in detalle_e1, str(sorted(detalle_e1)))
     fila_e1 = next(e for e in listar(a_admin, org_a).json()["expedientes"] if e["id"] == e1)
-    rev("tampoco la fila de la lista, que solo trae lo suyo: id, nombre, quién lo creó, cuándo y cuánto tiene", sorted(fila_e1) == ["creadoEn", "creadoPor", "id", "nombre", "tamanoBytes", "totalDocumentos"], str(sorted(fila_e1)))
+    rev("tampoco la fila de la lista, que solo trae lo suyo: id, nombre, quién lo creó, cuándo, cuánto tiene y cuántas ejecuciones esperan decisión (HU 7 de HITL)",
+        sorted(fila_e1) == ["creadoEn", "creadoPor", "id", "nombre", "porDecidir", "tamanoBytes", "totalDocumentos"] and fila_e1["porDecidir"] == 0, str(sorted(fila_e1)))
     inexistente_v = "expediente-virtual-" + "0" * 32
     inexistente_t = "tipo-expediente-" + "0" * 32
     quitadas = {

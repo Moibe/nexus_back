@@ -61,6 +61,15 @@ cuántos eran (`null` en las de antes de la 0033) y `desactualizada` dice si alg
 clasificar, o salió del expediente DESPUÉS de correrse: `{documentos: [{id, nombre, cambio, en}]}`, el cambio más reciente de cada uno. Se calcula
 al leer; la foto no cambia. Un «Está bien» no la desactualiza: no cambia ningún valor.
 
+## Decidir sobre el resultado (HU 7 de HITL, NEX-624, migración 0034)
+
+El nodo Resultado puede marcar salidas que «Requieren decisión humana» (`decidir`, la lista de casos marcados; ver `servicios/procesos.py`). Una
+ejecución que termina en una de ellas guarda `processRuns.decisionRequired` (con el dibujo que tenía el proceso al correrse) y, mientras nadie decida,
+está «Por decidir»: `porDecidir` en el resumen, y el expediente la cuenta si es la más reciente de ese proceso en él (`expedientes_sql`). `decidir` guarda
+UNA decisión por ejecución (`processRunDecisions`): el resultado final, elegido entre las salidas del propio proceso (las de su foto, `definitionJson`),
+que no puede ser una marcada ni la original, con su justificación, quién y cuándo. Si la ejecución no pedía decisión es un «cuestionamiento» y queda
+registrado igual. La foto no cambia: `resultado` sigue siendo el original y `decision` dice el final. Decidir es de `roles.PUEDEN_DECIDIR`.
+
 Solo SQL (decisión del 2026-10-28): sin base, escribir y leer levantan `SinBase`.
 """
 
@@ -105,6 +114,8 @@ LIMITE_MAXIMO = 200
 MAX_FILTROS = 50
 #: Cuántos documentos usados (y sin revisar) se anotan por ejecución: uno por tipo documental del proceso, muy por debajo de esto.
 MAX_USADOS = 500
+#: Lo que cabe en la justificación de una decisión (HU 7 de HITL).
+MAX_JUSTIFICACION = 1000
 
 
 class SinBase(RuntimeError):
@@ -129,6 +140,14 @@ class NoSePuedeEjecutar(ValueError):
 
 class EjecucionInvalida(ValueError):
     """Lo que llegó para guardar no es una ejecución guardable."""
+
+
+class YaDecidida(Exception):
+    """La ejecución ya tiene una decisión: es historial y no se cambia."""
+
+
+class DecisionInvalida(ValueError):
+    """Lo que llegó no es una decisión que se pueda guardar (un resultado que no es del proceso, el mismo que ya tenía, sin justificación…)."""
 
 
 class Conflicto(Exception):
@@ -425,6 +444,8 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
         palabra = PALABRA_ALERTA_POR_OMISION
     if palabra is None or palabra.strip() != texto:
         raise EjecucionInvalida("La palabra del resultado no es la que el proceso tiene para ese caso.")
+    # HU 7 de HITL (0034): ¿terminó en una salida que el proceso marcó «Requiere decisión humana»?
+    requiere_decision = caso in _marcadas(datos)
 
     ids_finales = {n["id"] for n in _nodos(datos, "valor-final")}
     crudos = entrada.get("valoresFinales")
@@ -449,11 +470,11 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
         # y lo que exige `CK_processRuns_virtual` para una corrida sin virtual.
         cur.execute(
             "INSERT INTO nexus.processRuns (publicId, tenant, caseId, caseName, processId, processName, "
-            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy, unreviewedCount) OUTPUT INSERTED.processRunId "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy, unreviewedCount, decisionRequired) "
+            "OUTPUT INSERTED.processRunId VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             publico, tenant, expediente["id"], expediente["nombre"],
             proceso["id"], datos["nombre"], proceso["revision"], caso, texto, "incompleta" if caso == "sin" else "completa", detalle_json, definicion_json, por,
-            sin_revisar,
+            sin_revisar, 1 if requiere_decision else 0,
         )
         corrida = cur.fetchone()[0]
         # HU 6 de HITL (0033): los documentos que usó, para saber después si alguno cambió. Solo los de su organización.
@@ -476,9 +497,12 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
 
 _COLUMNAS = (
     "r.processRunId, r.publicId, r.caseId, r.caseName, r.virtualCaseId, r.virtualCaseName, r.virtualCaseTypeName, r.processId, r.processName, "
-    "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy, r.unreviewedCount"
+    "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy, r.unreviewedCount, r.decisionRequired, "
+    "dd.kind AS decisionKind, dd.finalCase, dd.finalText, dd.justification, dd.decidedBy, dd.decidedAt"
 )
-_RESUMEN = f"SELECT {_COLUMNAS} FROM nexus.processRuns r"
+#: La ejecución con su decisión, si la tiene (HU 7 de HITL, 0034: a lo más una).
+_DESDE = "nexus.processRuns r LEFT JOIN nexus.processRunDecisions dd ON dd.processRunId = r.processRunId"
+_RESUMEN = f"SELECT {_COLUMNAS} FROM {_DESDE}"
 
 
 def _quien(guid: str, cache: dict[str, dict]) -> dict:
@@ -555,7 +579,52 @@ def _resumen(f: dict, cache: dict[str, dict], desactualizadas: dict[int, dict] |
         # HU 6 de HITL (0033): cuántos documentos pedían revisión al correrla (`null`: de antes, no se sabe) y si ya no refleja el expediente.
         "sinRevisar": int(f["unreviewedCount"]) if f.get("unreviewedCount") is not None else None,
         "desactualizada": (desactualizadas or {}).get(int(f["processRunId"])),
+        # HU 7 de HITL (0034): si terminó en una salida que pedía decisión, la decisión (o el cuestionamiento) que se tomó, y si sigue por decidir.
+        "requiereDecision": bool(f.get("decisionRequired")),
+        "decision": _decision(f, cache),
+        "porDecidir": bool(f.get("decisionRequired")) and f.get("decisionKind") is None,
     }
+
+
+def _decision(f: dict, cache: dict[str, dict]) -> dict | None:
+    """La decisión de una ejecución, como se lee: el tipo, el resultado original (el de la foto) y el final, la justificación, quién y cuándo."""
+    if f.get("decisionKind") is None:
+        return None
+    return {
+        "tipo": f["decisionKind"],
+        "original": {"caso": f["outcomeCase"], "texto": f["outcomeText"]},
+        "final": {"caso": f["finalCase"], "texto": f["finalText"]},
+        "justificacion": f["justification"],
+        "por": _quien(f["decidedBy"], cache),
+        "en": momento(f["decidedAt"]),
+    }
+
+
+def _marcadas(datos: dict) -> list[str]:
+    """Las salidas del Resultado marcadas «Requiere decisión humana» (`decidir`), de un dibujo de proceso. Sin Resultado o sin marcas, ninguna."""
+    nodos = _nodos(datos, "resultado-final")
+    if len(nodos) != 1:
+        return []
+    marcadas = (nodos[0].get("data") or {}).get("decidir")
+    return [c for c in CASOS if isinstance(marcadas, list) and c in marcadas]
+
+
+def salidas(datos: dict) -> list[dict]:
+    """Las salidas que tenía el proceso (de su foto): cada caso con su palabra y si pedía decisión humana. `alerta` solo si el proceso la usaba
+    (su palabra guardada o el cable a la entrada «Alerta»)."""
+    nodos = _nodos(datos, "resultado-final")
+    if len(nodos) != 1:
+        return []
+    data = nodos[0].get("data") or {}
+    marcadas = _marcadas(datos)
+    fuera: list[dict] = []
+    for caso in ("si", "alerta", "no", "sin"):
+        palabra = data.get(caso)
+        if caso == "alerta" and palabra is None and _tiene_entrada_alerta(datos, nodos[0].get("id")):
+            palabra = PALABRA_ALERTA_POR_OMISION
+        if isinstance(palabra, str) and palabra.strip():
+            fuera.append({"caso": caso, "texto": palabra.strip(), "requiereDecision": caso in marcadas})
+    return fuera
 
 
 def _valores(nombre: str, valor: object, largo: int = 63) -> list[str]:
@@ -665,7 +734,7 @@ def obtener(tenant: str, ejecucion_id: object) -> dict | None:
     tablas = _tablas()
     with tablas.lectura() as cur:
         cur.execute(
-            f"SELECT {_COLUMNAS}, r.detailJson, r.definitionJson FROM nexus.processRuns r WHERE r.tenant = ? AND r.publicId = ?", tenant, ejecucion_id[:63]
+            f"SELECT {_COLUMNAS}, r.detailJson, r.definitionJson FROM {_DESDE} WHERE r.tenant = ? AND r.publicId = ?", tenant, ejecucion_id[:63]
         )
         f = tablas.una(cur)
         if f is None:
@@ -693,5 +762,51 @@ def obtener(tenant: str, ejecucion_id: object) -> dict | None:
             for v in finales
         ],
         "detalle": json.loads(f["detailJson"]),
-        "definicion": json.loads(f["definitionJson"]),
+        "definicion": (definicion := json.loads(f["definitionJson"])),
+        # HU 7 de HITL: las salidas del proceso tal como estaba, para elegir el resultado final.
+        "salidas": salidas(definicion) if isinstance(definicion, dict) else [],
     }
+
+
+def decidir(tenant: str, por: str, ejecucion_id: object, caso: object, justificacion: object) -> dict:
+    """HU 7 de HITL (0034): guarda el resultado final de una ejecución y la devuelve como se ve al abrirla. `caso` es una de las salidas del proceso
+    (de su foto), que no puede ser una marcada «Requiere decisión humana» ni la misma con que terminó; `justificacion` es obligatoria. Si la ejecución
+    pedía decisión queda como `decision`; si no, como `cuestionamiento`. `NoEncontrado("ejecucion")` si no es de la organización; `YaDecidida` si ya
+    tiene una; `DecisionInvalida` si el caso o la justificación no sirven."""
+    if not isinstance(ejecucion_id, str):
+        raise NoEncontrado("ejecucion")
+    if not isinstance(justificacion, str) or not " ".join(justificacion.split()):
+        raise DecisionInvalida("Escribe por qué eliges ese resultado.")
+    limpia = justificacion.strip()
+    if len(limpia) > MAX_JUSTIFICACION:
+        raise DecisionInvalida(f"La justificación admite hasta {MAX_JUSTIFICACION} caracteres.")
+    tablas = _tablas()
+    with tablas.transaccion() as cur:
+        cur.execute(
+            "SELECT r.processRunId, r.outcomeCase, r.decisionRequired, r.definitionJson FROM nexus.processRuns r WITH (UPDLOCK, HOLDLOCK) "
+            "WHERE r.tenant = ? AND r.publicId = ?",
+            tenant, ejecucion_id[:63],
+        )
+        f = tablas.una(cur)
+        if f is None:
+            raise NoEncontrado("ejecucion")
+        cur.execute("SELECT 1 FROM nexus.processRunDecisions WHERE processRunId = ?", f["processRunId"])
+        if cur.fetchone() is not None:
+            raise YaDecidida()
+        try:
+            definicion = json.loads(f["definitionJson"])
+        except (TypeError, ValueError):
+            definicion = None
+        opciones = {s["caso"]: s for s in (salidas(definicion) if isinstance(definicion, dict) else [])}
+        elegida = opciones.get(caso) if isinstance(caso, str) else None
+        if elegida is None:
+            raise DecisionInvalida("Ese resultado no es una de las salidas del proceso.")
+        if elegida["requiereDecision"]:
+            raise DecisionInvalida("Ese resultado también requiere decisión: elige uno que la resuelva.")
+        if caso == f["outcomeCase"]:
+            raise DecisionInvalida("Ese ya es el resultado de la ejecución: elige otro.")
+        cur.execute(
+            "INSERT INTO nexus.processRunDecisions (processRunId, kind, finalCase, finalText, justification, decidedBy) VALUES (?, ?, ?, ?, ?, ?)",
+            f["processRunId"], "decision" if f["decisionRequired"] else "cuestionamiento", caso, elegida["texto"], limpia, por,
+        )
+    return obtener(tenant, ejecucion_id) or {}

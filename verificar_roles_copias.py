@@ -4,7 +4,7 @@
 
 Las reglas de quién puede qué viven en TRES lugares y hay que cambiarlas en los tres:
 
-- `servicios/roles.py` (este repo), que es quien MANDA: `PUEDEN_ADMINISTRAR`, `PUEDEN_ORGANIZAR`, `PUEDEN_DESCARTAR`. El servidor responde
+- `servicios/roles.py` (este repo), que es quien MANDA: `PUEDEN_ADMINISTRAR`, `PUEDEN_ORGANIZAR`, `PUEDEN_DESCARTAR`, `PUEDEN_DECIDIR`. El servidor responde
   403 `sin_permiso` aunque una pantalla le ofrezca algo a quien no le toca.
 - `src/lib/usuarios/permisos.ts` (nexus_poc_svelte): decide qué se le OFRECE a la persona (el engrane, los botones).
 - `src/lib/roles.ts` (nexus_monitor): la tabla de la sección «Roles», que es lo que se le enseña a César para confirmar las reglas.
@@ -71,6 +71,8 @@ else:
     administran, organizan = conjunto_ts(front, "ROLES_QUE_ADMINISTRAN"), conjunto_ts(front, "ROLES_QUE_ORGANIZAN")
     rev("quién ADMINISTRA: ROLES_QUE_ADMINISTRAN = roles.PUEDEN_ADMINISTRAR", administran == set(roles.PUEDEN_ADMINISTRAR), f"front={mostrar(administran)} back={sorted(roles.PUEDEN_ADMINISTRAR)}")
     rev("quién ORGANIZA: ROLES_QUE_ORGANIZAN = roles.PUEDEN_ORGANIZAR", organizan == set(roles.PUEDEN_ORGANIZAR), f"front={mostrar(organizan)} back={sorted(roles.PUEDEN_ORGANIZAR)}")
+    deciden = conjunto_ts(front, "ROLES_QUE_DECIDEN")
+    rev("quién DECIDE: ROLES_QUE_DECIDEN = roles.PUEDEN_DECIDIR", deciden == set(roles.PUEDEN_DECIDIR), f"front={mostrar(deciden)} back={sorted(roles.PUEDEN_DECIDIR)}")
     rev("organizar y descartar son hoy el mismo conjunto (si se separan, la tabla de Roles necesita una fila con su propio conjunto)", roles.PUEDEN_ORGANIZAR == roles.PUEDEN_DESCARTAR)
     m = re.search(r"export function puedeVerOpcionDelEngrane\(.*?\{\s*return (.*?);\s*\}", front, re.S)
     regla = re.sub(r"\s+", " ", m.group(1)) if m else ""
@@ -92,6 +94,7 @@ else:
         "todos": set(roles.VALIDOS),
         "administran": set(roles.PUEDEN_ADMINISTRAR),
         "organizan": set(roles.PUEDEN_ORGANIZAR) | set(roles.PUEDEN_DESCARTAR),
+        "deciden": set(roles.PUEDEN_DECIDIR),
         "soloAdmin": {roles.ADMIN},
         "ninguno": set(),
     }

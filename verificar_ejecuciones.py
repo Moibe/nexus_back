@@ -997,6 +997,114 @@ try:
     except Exception:  # noqa: BLE001
         rev("HU 6: la base rechaza `unreviewedCount` negativo", True)
     con6.close()
+
+    titulo("19 · HU 7 de HITL (0034): decidir sobre el resultado")
+
+    def decidir(bearer: str, tenant: str, eid: str, caso: str, justificacion: str = "Revisé el expediente completo"):
+        return c.post(f"/ejecuciones/{eid}/decision", json={"tenant": tenant, "caso": caso, "justificacion": justificacion}, headers=cab(bearer))
+
+    pid_dec = "proceso-" + uuid.uuid4().hex
+    base_dec = proceso_base(nombre="Validar identidad con decisión")
+    res_dec = n_res(si="Certificado", no="Requiere revisión", sin="Pendiente")
+    res_dec["data"]["decidir"] = ["x"]
+    base_dec["nodos"] = [n for n in base_dec["nodos"] if n["type"] != "resultado-final"] + [res_dec]
+    rev("HU 7: una salida marcada que no es un caso del Resultado: 400", guardar_proceso(adm, org, pid_dec, base_dec, 0).status_code == 400)
+    res_dec["data"]["decidir"] = ["no", "no"]
+    rev("HU 7: un proceso con una salida marcada «Requiere decisión humana» se guarda", guardar_proceso(adm, org, pid_dec, base_dec, 0).status_code == 200)
+    from servicios import procesos as procesos_servicio  # noqa: E402
+
+    guardado = procesos_servicio.obtener(org, pid_dec) or {}
+    res_guardado = next((n for n in guardado.get("datos", {}).get("nodos", []) if n["type"] == "resultado-final"), {})
+    rev("HU 7: la marca se guarda sin repetir", res_guardado.get("data", {}).get("decidir") == ["no"], str(res_guardado.get("data")))
+    sin_marca = procesos_servicio.obtener(org, pid_alerta) or {}
+    rev("HU 7: un Resultado sin marcas se guarda como antes (sin `decidir`)",
+        all("decidir" not in (n.get("data") or {}) for n in sin_marca.get("datos", {}).get("nodos", []) if n["type"] == "resultado-final"))
+    rev_dec = preparar(adm, org, juan, pid_dec).json()["proceso"]["revision"]
+
+    def corrida(caso: str, texto: str, exp: str = juan) -> dict:
+        r = registrar(adm, cuerpo(procesoId=pid_dec, procesoRevision=rev_dec, expedienteId=exp, resultado={"caso": caso, "texto": texto}))
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    d1 = corrida("no", "Requiere revisión")
+    rev("HU 7: termina en la salida marcada: `requiereDecision` y `porDecidir`, sin decisión",
+        d1["requiereDecision"] is True and d1["porDecidir"] is True and d1["decision"] is None, str({k: d1.get(k) for k in ("requiereDecision", "porDecidir", "decision")}))
+    rev("HU 7: trae las salidas del proceso tal como estaba, con cuál pide decisión",
+        d1.get("salidas") == [{"caso": "si", "texto": "Certificado", "requiereDecision": False}, {"caso": "no", "texto": "Requiere revisión", "requiereDecision": True},
+                              {"caso": "sin", "texto": "Pendiente", "requiereDecision": False}], str(d1.get("salidas")))
+    exp_juan = ver_exp(adm, org, juan)
+    rev("HU 7: el expediente queda «Por decidir» con esa ejecución", [x["ejecucionId"] for x in exp_juan.get("porDecidir", [])] == [d1["id"]]
+        and exp_juan["porDecidir"][0]["proceso"] == "Validar identidad con decisión" and exp_juan["porDecidir"][0]["resultado"] == "Requiere revisión", str(exp_juan.get("porDecidir")))
+    lista_exp = {e["id"]: e for e in c.get("/expedientes/", params={"tenant": org}, headers=cab(adm)).json().get("expedientes", [])}
+    rev("HU 7: y el listado de expedientes lo cuenta", lista_exp.get(juan, {}).get("porDecidir") == 1, str(lista_exp.get(juan))[:300])
+    rev("HU 7: el historial dice lo mismo", {e["id"]: e for e in historial(adm, org, proceso=pid_dec).json()["ejecuciones"]}[d1["id"]]["porDecidir"] is True)
+    rev("HU 7: las de antes no piden decisión", abrir(adm, org, e1["id"]).json()["requiereDecision"] is False and abrir(adm, org, e1["id"]).json()["decision"] is None)
+
+    rev("HU 7: el Viewer ve, pero no decide: 403", decidir(P["VIEWER"], org, d1["id"], "si").status_code == 403)
+    rev("HU 7: el Auditor tampoco: 403", decidir(P["AUDITOR"], org, d1["id"], "si").status_code == 403)
+    rev("HU 7: de otra organización no existe: 404", decidir(adm_b, otra, d1["id"], "si").status_code == 404)
+    rev("HU 7: elegir otra salida que también pide decisión: 400", decidir(adm, org, d1["id"], "no").status_code == 400)
+    rev("HU 7: un caso que el proceso no tiene: 400", decidir(adm, org, d1["id"], "alerta").status_code == 400)
+    rev("HU 7: sin justificación: 400", decidir(adm, org, d1["id"], "si", "   ").status_code == 400)
+    rev("HU 7: una justificación de más de 1000 caracteres: 400", decidir(adm, org, d1["id"], "si", "x" * 1001).status_code == 400)
+    rev("HU 7: nada de eso dejó decisión", abrir(adm, org, d1["id"]).json()["decision"] is None)
+    antes_dec = len(auditoria("PROCESS_RUN_DECIDED"))
+    r = decidir(P["ANALISTA"], org, d1["id"], "si", "  La INE es legible y coincide con la póliza  ")
+    dec = r.json().get("decision") if r.status_code == 200 else None
+    guid_analista = usuarios.para_login("analista@ejemplo.com")["guid"]
+    rev("HU 7: la Analista decide: 200, con el original, el final, quién, cuándo y la justificación",
+        r.status_code == 200 and dec is not None and dec["tipo"] == "decision" and dec["original"] == {"caso": "no", "texto": "Requiere revisión"}
+        and dec["final"] == {"caso": "si", "texto": "Certificado"} and dec["por"]["id"] == guid_analista and bool(dec["en"])
+        and dec["justificacion"] == "La INE es legible y coincide con la póliza", r.text[:300])
+    rev("HU 7: la foto no cambia: `resultado` sigue siendo el original, y ya no está por decidir",
+        r.json().get("resultado") == {"caso": "no", "texto": "Requiere revisión"} and r.json().get("porDecidir") is False)
+    rev("HU 7: una sola decisión: decidir otra vez es 409 `ya_decidida`", decidir(adm, org, d1["id"], "sin").status_code == 409 and "ya_decidida" in decidir(adm, org, d1["id"], "sin").text)
+    rev("HU 7: el historial trae la decisión", {e["id"]: e for e in historial(adm, org, proceso=pid_dec).json()["ejecuciones"]}[d1["id"]]["decision"] == dec)
+    rev("HU 7: el expediente ya no está «Por decidir»", ver_exp(adm, org, juan).get("porDecidir") == [])
+    ev = auditoria("PROCESS_RUN_DECIDED")
+    ult = ev[-1] if len(ev) > antes_dec else {}
+    rev("HU 7: queda PROCESS_RUN_DECIDED con quién, qué, el original, el final y la justificación",
+        len(ev) == antes_dec + 1 and ult.get("ejecucionId") == d1["id"] and ult.get("tipo") == "decision" and ult.get("casoOriginal") == "no" and ult.get("caso") == "si"
+        and ult.get("resultado") == "Certificado" and ult.get("justificacion") == "La INE es legible y coincide con la póliza", str(ult)[:300])
+
+    d2 = corrida("si", "Certificado")
+    rev("HU 7: una ejecución que termina en una salida sin marca no pide decisión", d2["requiereDecision"] is False and d2["porDecidir"] is False)
+    rev("HU 7: cuestionarla eligiendo el mismo resultado: 400", decidir(adm, org, d2["id"], "si").status_code == 400)
+    r = decidir(adm, org, d2["id"], "sin", "Falta el comprobante original")
+    rev("HU 7: «Cuestionar resultado»: se registra igual, como `cuestionamiento`",
+        r.status_code == 200 and r.json()["decision"]["tipo"] == "cuestionamiento" and r.json()["decision"]["final"] == {"caso": "sin", "texto": "Pendiente"}, r.text[:300])
+
+    d3 = corrida("no", "Requiere revisión")
+    rev("HU 7: otra ejecución por decidir vuelve a dejar el expediente «Por decidir»", [x["ejecucionId"] for x in ver_exp(adm, org, juan)["porDecidir"]] == [d3["id"]])
+    corrida("si", "Certificado")
+    rev("HU 7: si después el mismo proceso se corre y sale otra cosa, ya no está «Por decidir» (cuenta la más reciente)", ver_exp(adm, org, juan)["porDecidir"] == [])
+    rev("HU 7: …y la que quedó sin decidir sigue diciendo `porDecidir` en el historial", abrir(adm, org, d3["id"]).json()["porDecidir"] is True)
+
+    res_al = n_res(si="Certificado", no="Rechazado", sin="Pendiente")
+    res_al["data"].update(alerta="Con observaciones", decidir=["alerta"])
+    base_al = proceso_base(nombre="Con alerta por decidir")
+    base_al["nodos"] = [n for n in base_al["nodos"] if n["type"] != "resultado-final"] + [res_al]
+    base_al["aristas"] = base_al["aristas"] + [cable("operador-1", "resultado", "resultado-final", "alerta")]
+    pid_al = "proceso-" + uuid.uuid4().hex
+    rev("HU 7: se puede marcar la salida «alerta»", guardar_proceso(adm, org, pid_al, base_al, 0).status_code == 200)
+    r = registrar(adm, cuerpo(procesoId=pid_al, procesoRevision=preparar(adm, org, juan, pid_al).json()["proceso"]["revision"], resultado={"caso": "alerta", "texto": "Con observaciones"}))
+    da = r.json()
+    rev("HU 7: termina en alerta marcada: por decidir, y las salidas traen las cuatro, la alerta junto a «se cumple»",
+        da.get("porDecidir") is True and [s["caso"] for s in da.get("salidas", [])] == ["si", "alerta", "no", "sin"], str(da.get("salidas")))
+    rev("HU 7: se decide por «Rechazado»", decidir(adm, org, da["id"], "no", "La diferencia de ingresos es mayor a la permitida").status_code == 200)
+
+    con7 = BASE["conectar"]("usrNexus", BASE["app"], BASE["base"])
+    k7 = con7.cursor()
+    k7.execute("SELECT count(*) FROM nexus.processRunDecisions d JOIN nexus.processRuns r ON r.processRunId = d.processRunId WHERE r.publicId = ?", d1["id"])
+    rev("HU 7: una fila de decisión por ejecución", k7.fetchone()[0] == 1)
+    for sql, que in (("UPDATE nexus.processRunDecisions SET kind = 'otra' WHERE finalCase = 'si'", "un tipo que no existe"),
+                     ("UPDATE nexus.processRunDecisions SET justification = '  ' WHERE finalCase = 'si'", "una justificación vacía")):
+        try:
+            k7.execute(sql)
+            rev(f"HU 7: la base rechaza {que}", False)
+        except Exception:  # noqa: BLE001
+            rev(f"HU 7: la base rechaza {que}", True)
+    con7.close()
 except Exception:  # noqa: BLE001 — una excepción que no es una aserción (p. ej. un resultado sin la forma que se esperaba) se anota como falla, y la prueba llega a su resumen
     import traceback
 
