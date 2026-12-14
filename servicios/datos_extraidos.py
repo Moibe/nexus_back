@@ -198,14 +198,97 @@ def registrar_clasificacion(tenant: str, documento_id: object, respuesta: dict[s
     with tablas.transaccion() as cur:
         documento = _documento(cur, tenant, documento_id)
         tipo = None
+        alternativas: list[dict[str, Any]] = []
         if categoria:
             cur.execute("SELECT documentTypeId, publicId, name FROM nexus.documentTypes WHERE tenant = ?", tenant)
-            tipo = next((f for f in cur.fetchall() if normalizar_nombre(f[1]) == categoria), None)
+            todos = cur.fetchall()
+            tipo = next((f for f in todos if normalizar_nombre(f[1]) == categoria), None)
+            # HU 4 de HITL (0031): los tipos cercanos, de la organización y distintos del ganador; `otro` y los que ya no existen no cuentan.
+            for alt in respuesta.get("alternativas") or []:
+                if len(alternativas) >= MAX_ALTERNATIVAS or not isinstance(alt, dict):
+                    break
+                cercano = next((f for f in todos if normalizar_nombre(f[1]) == alt.get("categoria")), None)
+                if cercano and (tipo is None or cercano[0] != tipo[0]) and all(a["tipoId"] != cercano[1] for a in alternativas):
+                    alternativas.append({"tipoId": cercano[1], "nombre": cercano[2], "confianza": _confianza(alt.get("confianza"))})
         cur.execute(
-            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy, alternativesJson) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             documento, categoria[:120] if categoria else None, tipo[0] if tipo else None, confianza, procesador_id[:120], por,
+            json.dumps(alternativas, ensure_ascii=False) if alternativas else None,
         )
-    return {"tipoId": tipo[1] if tipo else None, "tipoNombre": tipo[2] if tipo else None, "confianza": confianza}
+    return {"tipoId": tipo[1] if tipo else None, "tipoNombre": tipo[2] if tipo else None, "confianza": confianza, "alternativas": alternativas}
+
+
+#: Cuántos tipos cercanos se guardan de cada clasificación (HU 4 de HITL: «los tipos alternativos cercanos»).
+MAX_ALTERNATIVAS = 2
+#: Debajo de esta confianza, una clasificación del modelo es DUDOSA (HU 4 de HITL): el mismo umbral por omisión de los campos.
+UMBRAL_CLASIFICACION = 75.0
+
+
+def clasificar_a_mano(tenant: str, documento_id: object, tipo_id: str, por: str) -> dict[str, Any]:
+    """Una persona dice de qué tipo es el documento (HU 4 de HITL, 0031): confirma el que propuso el modelo o elige otro. Queda como una
+    clasificación más, `source = 'persona'`, sin confianza: es la última palabra y la clasificación deja de ser dudosa. El tipo tiene que ser de la
+    organización. Devuelve `{"tipoId", "tipoNombre"}`; levanta `TipoNoEncontrado` si no existe."""
+    from servicios.esquema import normalizar_nombre
+
+    tablas = _tablas()
+    with tablas.transaccion() as cur:
+        documento = _documento(cur, tenant, documento_id)
+        cur.execute("SELECT documentTypeId, publicId, name FROM nexus.documentTypes WHERE publicId = ? AND tenant = ?", tipo_id, tenant)
+        tipo = cur.fetchone()
+        if tipo is None:
+            raise TipoNoEncontrado(tipo_id)
+        cur.execute(
+            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy, source) "
+            "VALUES (?, ?, ?, NULL, '', ?, 'persona')",
+            documento, normalizar_nombre(tipo[1])[:120], tipo[0], por,
+        )
+    return {"tipoId": tipo[1], "tipoNombre": tipo[2]}
+
+
+def clasificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
+    """La ÚLTIMA clasificación de varios documentos (HU 4 de HITL, 0031): `{tipoId, tipoNombre, confianza, porPersona, alternativas, dudosa}`.
+    `alternativas` con el nombre VIGENTE de cada tipo (los borrados se omiten). `dudosa`: es del modelo, reconoció un tipo y su confianza es menor a
+    `UMBRAL_CLASIFICACION`. Un documento sin clasificar no aparece. Sin base: `{}`."""
+    ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]
+    if not SQLSERVER_HOST or not ids:
+        return {}
+    tablas = _tablas()
+    resultado: dict[str, dict] = {}
+    with tablas.lectura() as cur:
+        cur.execute("SELECT publicId, name FROM nexus.documentTypes WHERE tenant = ?", tenant)
+        nombres = {f[0]: f[1] for f in cur.fetchall()}
+        for i in range(0, len(ids), 500):
+            lote = ids[i : i + 500]
+            cur.execute(
+                "SELECT d.publicId, x.tipoId, x.confianza, x.origen, x.alternativas, x.por FROM nexus.documents d "
+                "CROSS APPLY (SELECT TOP (1) t.publicId AS tipoId, c.confidence AS confianza, c.source AS origen, c.alternativesJson AS alternativas, "
+                "c.classifiedBy AS por FROM nexus.documentClassifications c LEFT JOIN nexus.documentTypes t ON t.documentTypeId = c.documentTypeId "
+                "WHERE c.documentId = d.documentId ORDER BY c.classificationId DESC) x "
+                f"WHERE d.tenant = ? AND d.publicId IN ({', '.join('?' * len(lote))})",
+                tenant, *lote,
+            )
+            for f in tablas.filas(cur):
+                try:
+                    crudas = json.loads(f["alternativas"]) if f["alternativas"] else []
+                except ValueError:
+                    crudas = []
+                alternativas = [
+                    {"id": a["tipoId"], "nombre": nombres[a["tipoId"]], "confianza": _numero(a.get("confianza"))}
+                    for a in crudas
+                    if isinstance(a, dict) and a.get("tipoId") in nombres
+                ]
+                confianza = _numero(f["confianza"])
+                por_persona = f["origen"] == "persona"
+                resultado[f["publicId"]] = {
+                    "tipoId": f["tipoId"],
+                    "tipoNombre": nombres.get(f["tipoId"]) if f["tipoId"] else None,
+                    "confianza": confianza,
+                    "porPersona": por_persona,
+                    "alternativas": alternativas,
+                    "dudosa": (not por_persona) and bool(f["tipoId"]) and confianza is not None and confianza < UMBRAL_CLASIFICACION,
+                }
+    return resultado
 
 
 def registrar_extraccion(

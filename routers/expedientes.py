@@ -66,6 +66,11 @@ No renombra expedientes (borrarlos sí, desde el 2026-11-10: `DELETE /expediente
 Sacar un documento es DESCARTARLO: sale del expediente pero queda a la vista en `descartados`, con quién, cuándo, por qué y, si se eligió otro o se
 reemplazó, a favor de cuál; «devolución» lo vuelve a meter. Con un tipo documental repetido, «eleccion» dice cuál se usa y descarta los demás. Un
 documento que no se pudo leer se puede volver a procesar («reproceso», desde el archivo guardado) o reemplazar por otro archivo («reemplazo»).
+
+## Clasificación dudosa (HU 4 de HITL, entrega 2, migración 0031)
+
+Cada documento del detalle trae `clasificacion` (la última: tipo, confianza, `porPersona`, los tipos `alternativas` cercanos y `dudosa`, que es del
+modelo con menos de 75 %). «tipo» la resuelve una persona: confirma el tipo que tiene o elige otro, y con otro se vuelve a extraer.
 """
 
 import asyncio
@@ -444,12 +449,27 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
     except Exception:  # noqa: BLE001
         logger.exception("No se pudieron leer los descartados del expediente")
         fuera = []
+    clasificaciones = _clasificaciones(tenant, docs)
     return {
         **detalle,
-        "documentos": [{**d, "duplicado": d["id"] in marcados, "verificacion": verificacion.get(d["id"])} for d in docs],
+        "documentos": [
+            {**d, "duplicado": d["id"] in marcados, "verificacion": verificacion.get(d["id"]), "clasificacion": clasificaciones.get(d["id"])} for d in docs
+        ],
         "duplicados": repetidos,
         "descartados": fuera,
     }
+
+
+def _clasificaciones(tenant: str, docs: list[dict]) -> dict[str, dict]:
+    """La última clasificación de cada documento (HU 4 de HITL, 0031), para la clasificación DUDOSA. Solo es dudosa si el tipo que propuso el modelo
+    es el que el documento tiene hoy (una extracción posterior con otro tipo ya decidió). Si la lectura falla, ninguna: nada queda en duda por eso."""
+    try:
+        leidas = datos_extraidos.clasificaciones_de(tenant, [d["id"] for d in docs])
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la clasificación de los documentos")
+        return {}
+    tipos = {d["id"]: (d.get("tipoDocumental") or {}).get("id") for d in docs}
+    return {i: {**c, "dudosa": c["dudosa"] and c["tipoId"] == tipos.get(i)} for i, c in leidas.items()}
 
 
 @router.put(
@@ -925,6 +945,79 @@ async def reprocesar_documento(expediente_id: str, documento_id: str, entrada: S
         extraccion=extraccion["estado"],
     )
     return {"clasificacion": clasificacion, "extraccion": extraccion}
+
+
+class EleccionDeTipo(BaseModel):
+    tenant: str = Field(..., description="La organización")
+    tipo: str = Field(..., description="El tipo documental (`tipo-…`): el que ya tiene el documento para confirmarlo, u otro para cambiarlo")
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/tipo",
+    tags=["Expedientes"],
+    summary="Confirmar el tipo documental de un documento, o elegir otro",
+    description=(
+        "HU 4 de HITL (0031): una persona decide de qué tipo es el documento. Si `tipo` es el que ya tiene, lo CONFIRMA (queda anotado quién y cuándo, y "
+        "la clasificación deja de ser dudosa; no se gasta nada). Si es otro, lo anota y vuelve a EXTRAER el archivo guardado con ese tipo, igual que al "
+        "subirlo (cuesta lo mismo, Document AI). Devuelve `{confirmado, tipo, extraccion}` (`extraccion` es `null` al confirmar). 404 si el documento no "
+        "está en el expediente o el tipo no es de la organización; 409 `tipo_no_activo` si se elige otro tipo que no está activo con su procesador."
+    ),
+)
+async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDeTipo, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    tenant = entrada.tenant
+    try:
+        detalle = await run_in_threadpool(expedientes.obtener, tenant, expediente_id)
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    if detalle is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
+    documento = next((d for d in detalle["documentos"] if d["id"] == documento_id), None)
+    if documento is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_ESTA)
+    try:
+        vigente = (await run_in_threadpool(datos_extraidos.tipos_de, tenant, [documento_id])).get(documento_id) or {}
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer el tipo documental del documento %s", documento_id)
+        vigente = {}
+    confirmar = vigente.get("id") == entrada.tipo
+    if not confirmar:
+        tipo = await run_in_threadpool(tipos_documentales.obtener, tenant, entrada.tipo)
+        datos_tipo = (tipo or {}).get("datos") or {}
+        if tipo is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese tipo documental no existe en tu organización.")
+        if datos_tipo.get("estado") != "activo" or not str(datos_tipo.get("procesadorId") or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"codigo": "tipo_no_activo", "mensaje": "Ese tipo documental no está activo: actívalo en Configuración para poder usarlo."},
+            )
+    try:
+        anotado = await run_in_threadpool(datos_extraidos.clasificar_a_mano, tenant, documento_id, entrada.tipo, actor.guid)
+    except datos_extraidos.TipoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese tipo documental no existe en tu organización.") from exc
+    extraccion = None
+    if not confirmar:
+        try:
+            contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
+        except ErrorAlmacen as exc:
+            raise almacen_no_disponible(exc) from exc
+        clasificacion = {"estado": "clasificado", "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "confianza": None}
+        extraccion = await _extraer_al_subir(actor, tenant, documento, contenido, clasificacion)
+    _anotar(
+        auditoria.DOCUMENT_TYPE_CONFIRMED if confirmar else auditoria.DOCUMENT_RECLASSIFIED,
+        actor,
+        tenant,
+        expedienteId=expediente_id,
+        nombre=detalle["nombre"],
+        documentoId=documento_id,
+        nombreOriginal=documento.get("nombreOriginal"),
+        tipoAnterior=vigente.get("id"),
+        tipo=anotado["tipoId"],
+        **({"extraccion": extraccion["estado"]} if extraccion else {}),
+    )
+    return {"confirmado": confirmar, "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "extraccion": extraccion}
 
 
 @router.post(

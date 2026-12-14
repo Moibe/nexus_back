@@ -122,13 +122,16 @@ async def _estructura_falsa(procesador_id):
 
 
 reclasificar_como: dict[str, str] = {}
+#: Sección 6b (0031): la confianza y los tipos cercanos que dice el clasificador de mentiras para un tipo (sin entrada: 91 % y ninguno).
+confianza_de: dict[str, float] = {}
+alternativas_de: dict[str, list] = {}
 
 
 async def _clasificar_falso(contenido: bytes, mime_type: str, tenant: str) -> dict:
     llamadas["clasificar"] += 1
     marca = contenido.split(b"#TIPO=")[-1].split(b"\n")[0].decode() if b"#TIPO=" in contenido else ""
     marca = reclasificar_como.get(marca, marca)
-    return {"categoria": normalizar_nombre(marca) if marca else "otro", "confianza": 91.0}
+    return {"categoria": normalizar_nombre(marca) if marca else "otro", "confianza": confianza_de.get(marca, 91.0), "alternativas": alternativas_de.get(marca, [])}
 
 
 ia._procesar = _procesar_falso  # type: ignore[assignment]
@@ -357,6 +360,69 @@ try:
         nuevo in ids(e["documentos"]) and f1 not in ids(e["documentos"]) and d.get("descarte", {}).get("tipo") == "reemplazado"
         and d["descarte"]["aFavorDe"] == {"id": nuevo, "nombre": "ine-nueva.pdf"}, (ids(e["documentos"]), d))
     rev("descartados del más reciente al más viejo", ids(e["descartados"])[0] == f1, ids(e["descartados"]))
+
+    titulo("6b · Clasificación dudosa: confirmar el tipo o elegir otro (criterios 4 y 5, 0031)")
+    confianza_de[ine] = 62.0
+    alternativas_de[ine] = [
+        {"categoria": normalizar_nombre(ine), "confianza": 62.0},  # el ganador repetido: no cuenta
+        {"categoria": "otro", "confianza": 30.0},  # «otro» no es un tipo
+        {"categoria": normalizar_nombre(edc), "confianza": 21.0},
+        {"categoria": "tipo-que-ya-no-existe", "confianza": 5.0},
+    ]
+    du = subir(adm, org, exp, 8, ine)["documento"]["id"]
+    du2 = subir(adm, org, exp, 9, ine)["documento"]["id"]
+    confianza_de.clear()
+    alternativas_de.clear()
+    claro = subir(adm, org, exp, 10, edc)["documento"]["id"]
+
+    def clasif(i):
+        return next(d for d in ver(adm, org, exp)["documentos"] if d["id"] == i)["clasificacion"]
+
+    cl = clasif(du)
+    rev("con 62 %: dudosa, del modelo, con su tipo cercano (sin el ganador, sin «otro», sin los que no existen)",
+        cl["dudosa"] is True and cl["porPersona"] is False and cl["confianza"] == 62.0 and cl["tipoId"] == ine
+        and cl["alternativas"] == [{"id": edc, "nombre": "Estado de cuenta", "confianza": 21.0}], cl)
+    rev("con 91 %: no es dudosa", clasif(claro)["dudosa"] is False, clasif(claro))
+
+    def elegir(bearer, i, tipo):
+        return c.post(f"/expedientes/{exp}/documentos/{i}/tipo", json={"tenant": org, "tipo": tipo}, headers=cab(bearer))
+
+    rev("quien solo lee no decide el tipo: 403", elegir(viewer, du, ine).status_code == 403)
+    rev("un tipo que no existe: 404", elegir(adm, du, "tipo-" + "9" * 32).status_code == 404)
+    rev("un documento que no está en el expediente: 404", c.post(f"/expedientes/{exp}/documentos/{'documento-' + '4' * 32}/tipo", json={"tenant": org, "tipo": ine}, headers=cab(adm)).status_code == 404)
+    antes = dict(llamadas)
+    r = elegir(adm, du, ine)
+    rev("confirmar el propuesto: 200, sin volver a extraer ni clasificar", r.status_code == 200 and r.json()["confirmado"] is True and r.json()["extraccion"] is None
+        and llamadas == antes, (r.text, llamadas, antes))
+    cl = clasif(du)
+    rev("…y deja de ser dudosa: la última palabra es de una persona", cl["dudosa"] is False and cl["porPersona"] is True and cl["tipoId"] == ine, cl)
+    antes = dict(llamadas)
+    r = elegir(adm, du2, edc)
+    j = r.json() if r.status_code == 200 else {}
+    rev("elegir otro: 200, se vuelve a extraer con ese tipo (una extracción, ninguna clasificación)", r.status_code == 200 and j["confirmado"] is False
+        and j["tipo"] == {"id": edc, "nombre": "Estado de cuenta"} and j["extraccion"]["estado"] == "extraido"
+        and llamadas["extraer"] == antes["extraer"] + 1 and llamadas["clasificar"] == antes["clasificar"], (r.text, llamadas, antes))
+    d2 = next(d for d in ver(adm, org, exp)["documentos"] if d["id"] == du2)
+    rev("…y el documento ya es de ese tipo, sin duda", d2["tipoDocumental"]["id"] == edc and d2["clasificacion"]["dudosa"] is False, d2)
+    ev = [x for x in bitacora.eventos({"DOCUMENT_TYPE_CONFIRMED", "DOCUMENT_RECLASSIFIED"})]
+    rev("bitácora: DOCUMENT_TYPE_CONFIRMED y DOCUMENT_RECLASSIFIED con el tipo de antes y el nuevo",
+        len(ev) == 2 and ev[0].get("tipo") == ine and ev[-1].get("tipoAnterior") == ine and ev[-1].get("tipo") == edc, ev)
+    con = base()
+    k = con.cursor()
+    try:
+        k.execute("UPDATE TOP (1) nexus.documentClassifications SET source = 'Persona'")
+        con.rollback()
+        rev("source en mayúsculas: rechazado", False)
+    except Exception:  # noqa: BLE001
+        con.rollback()
+        rev("source en mayúsculas: rechazado", True)
+    try:
+        k.execute("UPDATE TOP (1) nexus.documentClassifications SET alternativesJson = 'no es json'")
+        con.rollback()
+        rev("alternativesJson que no es JSON: rechazado", False)
+    except Exception:  # noqa: BLE001
+        con.rollback()
+        rev("alternativesJson que no es JSON: rechazado", True)
 
     titulo("7 · La base")
     con = base()
