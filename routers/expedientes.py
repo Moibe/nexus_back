@@ -59,7 +59,13 @@ sus documentos). Es solo una marca informativa que se calcula al leer (`expedien
 
 ## Lo que NO hace todavía
 
-No renombra expedientes (borrarlos sí, desde el 2026-11-10: `DELETE /expedientes/{id}`), no tiene estado ni folio, y un documento no se descarta desde aquí. Se agregan cuando haga falta.
+No renombra expedientes (borrarlos sí, desde el 2026-11-10: `DELETE /expedientes/{id}`) y no tiene estado ni folio. Se agregan cuando haga falta.
+
+## Descartes (HU 4 de HITL, NEX-621, migración 0030)
+
+Sacar un documento es DESCARTARLO: sale del expediente pero queda a la vista en `descartados`, con quién, cuándo, por qué y, si se eligió otro o se
+reemplazó, a favor de cuál; «devolución» lo vuelve a meter. Con un tipo documental repetido, «eleccion» dice cuál se usa y descarta los demás. Un
+documento que no se pudo leer se puede volver a procesar («reproceso», desde el archivo guardado) o reemplazar por otro archivo («reemplazo»).
 """
 
 import asyncio
@@ -76,7 +82,7 @@ from routers.archivos import guardar_subida
 from routers import ia as ia_router
 from routers.bandeja import MIME_BANDEJA
 from routers.errores import almacen_no_disponible
-from servicios import aislamiento, auditoria, clasificadores, datos_extraidos, documentos, expedientes, ia, tipos_documentales
+from servicios import aislamiento, almacen, auditoria, clasificadores, datos_extraidos, documentos, expedientes, ia, tipos_documentales
 from servicios.almacen import ErrorAlmacen
 from servicios.subidas import normalizar_tipo
 
@@ -189,6 +195,15 @@ def listar_documentos(
         logger.exception("No se pudo leer la verificación de los documentos")
         verificacion = {}
     return {"documentos": [{**d, "verificacion": verificacion.get(d["id"])} for d in docs]}
+
+
+def _que_admiten_varios(tenant: str) -> frozenset[str]:
+    """Los tipos que admiten varios documentos por expediente (HU 4 de HITL). Si la lectura falla, ninguno: se marcan repetidos como antes."""
+    try:
+        return tipos_documentales.que_admiten_varios(tenant)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudieron leer los tipos documentales")
+        return frozenset()
 
 
 def _con_tipo(tenant: str, docs: list[dict]) -> list[dict]:
@@ -395,7 +410,10 @@ def registrar_documento_manual(
         "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`, `sin_pendientes` o `no_se_pudo_leer`: se intentó extraer y no quedó ningún "
         "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `sinValor` y `confianzaBaja` (el motivo de "
         "los pendientes), `verificadoEn`, "
-        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer."
+        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer. Un tipo documental que admite varios "
+        "documentos por expediente (`admiteVarios`) no se marca repetido. HU 4 de HITL (0030): `descartados` son los documentos que salieron del "
+        "expediente y siguen a la vista, cada uno con su `descarte` (`tipo`: `manual`, `otro_elegido` o `reemplazado`; `motivo`, `descartadoEn`, "
+        "`descartadoPor`, `descartadoPorNombre` y `aFavorDe` `{id, nombre}`), del más reciente al más viejo."
     ),
 )
 def ver(expediente_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
@@ -410,8 +428,9 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
     docs = _con_tipo(tenant, detalle.get("documentos") or [])
     # Duplicados (Moibe, 2026-11-03, sobre el expediente entero desde el 2026-11-05): dos documentos del mismo tipo y no se sabe cuál es «el INE».
-    # Cada documento dice si es uno de ellos y el expediente dice cuáles tipos tiene repetidos. Se calcula al leer: no se guarda nada.
-    repetidos = expedientes.duplicados(docs)
+    # Cada documento dice si es uno de ellos y el expediente dice cuáles tipos tiene repetidos. Se calcula al leer: no se guarda nada. Un tipo que
+    # admite varios documentos por expediente (HU 4 de HITL) no cuenta.
+    repetidos = expedientes.duplicados(docs, _que_admiten_varios(tenant))
     marcados = {d["id"] for grupo in repetidos for d in grupo["documentos"]}
     # Verificación (0027, Moibe, 2026-12-08): la columna del expediente. Si la lectura falla, los documentos se entregan igual, sin ella.
     try:
@@ -419,10 +438,17 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo leer la verificación de los documentos")
         verificacion = {}
+    # Los descartados (HU 4 de HITL, 0030): ya no están en el expediente, pero se enseñan aparte, con quién, cuándo y por qué, y se pueden devolver.
+    try:
+        fuera = expedientes.descartados(tenant, expediente_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudieron leer los descartados del expediente")
+        fuera = []
     return {
         **detalle,
         "documentos": [{**d, "duplicado": d["id"] in marcados, "verificacion": verificacion.get(d["id"])} for d in docs],
         "duplicados": repetidos,
+        "descartados": fuera,
     }
 
 
@@ -513,7 +539,7 @@ def _releer(archivo: UploadFile) -> bytes:
     return archivo.file.read()
 
 
-async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento: dict, archivo: UploadFile) -> dict:
+async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento: dict, contenido: bytes) -> dict:
     """Clasifica el archivo recién subido y anota lo que dijo el clasificador: esa clasificación es lo que dice de qué tipo es el documento. Devuelve
     `clasificacion`; NUNCA levanta: el archivo ya está subido y esto es una consecuencia, así que cualquier falla (sin clasificador, Document AI caído
     o lento, la base) solo deja el documento sin tipo y se dice en `estado`: `clasificado`, `sin_tipo` (el clasificador dijo que no es ninguno de los
@@ -526,7 +552,6 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
     if not SQLSERVER_HOST:
         return resultado("no_clasificado")
     try:
-        contenido = await run_in_threadpool(_releer, archivo)
         respuesta = await asyncio.wait_for(ia.clasificar_documento(contenido, documento["mime"], tenant), timeout=ESPERA_CLASIFICAR_AL_SUBIR)
     except SinClasificador:
         return resultado("sin_clasificador")
@@ -548,7 +573,7 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
     return resultado("clasificado", {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, anotado["confianza"])
 
 
-async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: dict, archivo: UploadFile, clasificacion: dict) -> dict:
+async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: dict, contenido: bytes, clasificacion: dict) -> dict:
     """Extrae los datos del archivo recién subido, DESPUÉS de clasificarlo (Moibe, 2026-11-06: «cuando corremos los archivos en las bandejas sí se
     extraen los datos, pero en expedientes no»). Es la MISMA extracción del pipeline (`ia.extraer_con_procesador`) y se hace si el clasificador reconoció un
     tipo y ese tipo está ACTIVO y tiene su procesador: nada más. Desde el 2026-11-06 no existe el paso «Calibrar» de los tipos documentales (antes se exigía
@@ -583,7 +608,6 @@ async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: di
 
     iniciada = datetime.now(timezone.utc).replace(tzinfo=None)
     try:
-        contenido = await run_in_threadpool(_releer, archivo)
         extraido = await asyncio.wait_for(ia.extraer_con_procesador(procesador, contenido, documento["mime"], version), timeout=ESPERA_EXTRAER_AL_SUBIR)
     except asyncio.TimeoutError:
         logger.warning("La extracción tardó más de %s s con el documento %s: queda subido y sin datos", ESPERA_EXTRAER_AL_SUBIR, documento["id"])
@@ -641,8 +665,9 @@ async def subir_documento(
     if mime not in MIME_BANDEJA:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Formato no admitido. Se aceptan PDF, JPEG, PNG y TIFF.")
     documento = await run_in_threadpool(_recibir_en_expediente, actor, tenant, expediente_id, archivo, sha256, mime)
-    clasificacion = await _clasificar_al_subir(actor, tenant, documento, archivo)
-    extraccion = await _extraer_al_subir(actor, tenant, documento, archivo, clasificacion)
+    contenido = await run_in_threadpool(_releer, archivo)
+    clasificacion = await _clasificar_al_subir(actor, tenant, documento, contenido)
+    extraccion = await _extraer_al_subir(actor, tenant, documento, contenido, clasificacion)
     return {"agregado": True, "documento": documento, "clasificacion": clasificacion, "extraccion": extraccion}
 
 
@@ -672,8 +697,11 @@ def borrar(expediente_id: str, tenant: str = Query(..., description="La organiza
 @router.delete(
     "/{expediente_id}/documentos/{documento_id}",
     tags=["Expedientes"],
-    summary="Sacar un documento de un expediente",
-    description="El documento NO se borra: si era su único expediente, vuelve al void.",
+    summary="Sacar (descartar) un documento de un expediente",
+    description=(
+        "El documento NO se borra: si era su único expediente, vuelve al void. Desde la HU 4 de HITL (0030) sacarlo es DESCARTARLO a mano, sin motivo: "
+        "queda en `descartados` del expediente, con quién y cuándo, y se puede devolver (`POST …/devolucion`). Para dar un motivo, `POST …/descarte`."
+    ),
 )
 def quitar_documento(
     expediente_id: str,
@@ -703,5 +731,239 @@ def quitar_documento(
             nombre=antes["nombre"],
             documentoId=documento_id,
             nombreOriginal=documento["nombreOriginal"],
+            descarte=expedientes.DESCARTE_MANUAL,
         )
     return {"quitado": True}
+
+
+# ── HU 4 de HITL (NEX-621, 0030): descartar, devolver, elegir entre un tipo repetido, volver a procesar y reemplazar ─────────────────────────────────
+
+
+class Descarte(BaseModel):
+    tenant: str = Field(..., description="La organización")
+    motivo: str | None = Field(None, description="Opcional. Por qué se descarta (hasta 500 caracteres)")
+
+
+class SoloTenant(BaseModel):
+    tenant: str = Field(..., description="La organización")
+
+
+class Eleccion(BaseModel):
+    tenant: str = Field(..., description="La organización")
+    documento: str = Field(..., description="El documento que SE USA (`documento-…`); los demás de su mismo tipo se descartan")
+
+
+def _descartar(actor: aislamiento.Actor, tenant: str, expediente_id: str, ids: list[str], tipo: str, motivo: str | None = None, a_favor_de: str | None = None) -> dict:
+    """Descarta `ids` del expediente (todo o nada) y deja `CASE_DOCUMENT_REMOVED` por cada uno, con el descarte. Devuelve el expediente de antes."""
+    try:
+        antes = expedientes.obtener(tenant, expediente_id)
+        if antes is None:
+            raise expedientes.NoEncontrado(expediente_id)
+        nombres = {d["id"]: d.get("nombreOriginal") for d in antes["documentos"]}
+        expedientes.descartar(tenant, expediente_id, ids, actor.guid, tipo, motivo, a_favor_de)
+    except expedientes.NoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE) from exc
+    except expedientes.DocumentoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_ESTA) from exc
+    except expedientes.ExpedienteInvalido as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    for documento_id in ids:
+        _anotar(
+            auditoria.CASE_DOCUMENT_REMOVED,
+            actor,
+            tenant,
+            expedienteId=expediente_id,
+            nombre=antes["nombre"],
+            documentoId=documento_id,
+            nombreOriginal=nombres.get(documento_id),
+            descarte=tipo,
+            **({"motivo": motivo.strip()} if isinstance(motivo, str) and motivo.strip() else {}),
+            **({"aFavorDe": a_favor_de} if a_favor_de else {}),
+        )
+    return antes
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/descarte",
+    tags=["Expedientes"],
+    summary="Descartar un documento del expediente",
+    description=(
+        "HU 4 de HITL (NEX-621): el documento sale del expediente y queda «Descartado» (en `descartados` del detalle), con quién, cuándo y el `motivo` "
+        "si se da. Deja de contar para el estado del expediente, los procesos y el tipo documental repetido. El archivo no se borra y se puede devolver. "
+        "Solo quien organiza. 404 si el expediente no es de la organización o el documento no está en él."
+    ),
+)
+def descartar_documento(expediente_id: str, documento_id: str, entrada: Descarte, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    _descartar(actor, entrada.tenant, expediente_id, [documento_id], expedientes.DESCARTE_MANUAL, entrada.motivo)
+    return {"descartado": True}
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/devolucion",
+    tags=["Expedientes"],
+    summary="Devolver al expediente un documento descartado",
+    description=(
+        "HU 4 de HITL: el documento vuelve a contar en el expediente, con la fecha y la persona de entrada que tenía; su descarte queda cerrado con quién "
+        "y cuándo lo devolvió. 404 si no está descartado de ese expediente; 400 si el expediente ya tiene el máximo de documentos."
+    ),
+)
+def devolver_documento(expediente_id: str, documento_id: str, entrada: SoloTenant, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    try:
+        expedientes.devolver(entrada.tenant, expediente_id, documento_id, actor.guid)
+        detalle = expedientes.obtener(entrada.tenant, expediente_id)
+        documento = documentos.obtener(entrada.tenant, documento_id)
+    except expedientes.NoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE) from exc
+    except expedientes.DocumentoNoEncontrado as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese documento no está descartado de este expediente.") from exc
+    except expedientes.ExpedienteInvalido as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    _anotar(
+        auditoria.CASE_DOCUMENT_RESTORED,
+        actor,
+        entrada.tenant,
+        expedienteId=expediente_id,
+        nombre=(detalle or {}).get("nombre"),
+        documentoId=documento_id,
+        nombreOriginal=(documento or {}).get("nombreOriginal"),
+    )
+    return {"devuelto": True}
+
+
+@router.post(
+    "/{expediente_id}/tipos-repetidos/eleccion",
+    tags=["Expedientes"],
+    summary="Elegir cuál documento de un tipo repetido se usa",
+    description=(
+        "HU 4 de HITL: con dos o más documentos del mismo tipo documental (y el tipo no admite varios), `documento` es el que se usa y los demás de su "
+        "tipo quedan descartados con `tipo: otro_elegido` y `aFavorDe` ese documento, con quién y cuándo. Devuelve `{usado, descartados, tipo}`. 404 si "
+        "el expediente no existe o el documento no está en él; 409 `sin_repetidos` si ese documento no tiene otro de su mismo tipo en el expediente."
+    ),
+)
+def elegir_entre_repetidos(expediente_id: str, entrada: Eleccion, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    try:
+        detalle = expedientes.obtener(entrada.tenant, expediente_id)
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    if detalle is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
+    if not any(d["id"] == entrada.documento for d in detalle["documentos"]):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_ESTA)
+    repetidos = expedientes.duplicados(_con_tipo(entrada.tenant, detalle["documentos"]), _que_admiten_varios(entrada.tenant))
+    grupo = next((g for g in repetidos if any(d["id"] == entrada.documento for d in g["documentos"])), None)
+    if grupo is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"codigo": "sin_repetidos", "mensaje": "Ese documento ya no tiene otro de su mismo tipo en el expediente: no hay nada que elegir."},
+        )
+    otros = [d["id"] for d in grupo["documentos"] if d["id"] != entrada.documento]
+    _descartar(actor, entrada.tenant, expediente_id, otros, expedientes.DESCARTE_OTRO_ELEGIDO, None, entrada.documento)
+    return {"usado": entrada.documento, "descartados": otros, "tipo": {"id": grupo["tipoId"], "nombre": grupo["tipoNombre"]}}
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/reproceso",
+    tags=["Expedientes"],
+    summary="Volver a procesar un documento del expediente",
+    description=(
+        "HU 4 de HITL: vuelve a procesar el archivo GUARDADO del documento, igual que al subirlo. Si el documento ya tiene tipo documental (el de su "
+        "última extracción o, si no, el de su última clasificación) solo vuelve a EXTRAER con ese tipo; si no lo tiene, primero lo CLASIFICA. Cuesta lo "
+        "mismo que subirlo (Document AI). Devuelve `{clasificacion, extraccion}` con la misma forma que la subida; `clasificacion.reclasificado` dice si se "
+        "volvió a clasificar. Nunca falla por Document AI: cómo terminó cada paso lo dicen sus `estado`. 404 si el documento no está en el expediente."
+    ),
+)
+async def reprocesar_documento(expediente_id: str, documento_id: str, entrada: SoloTenant, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    tenant = entrada.tenant
+    try:
+        detalle = await run_in_threadpool(expedientes.obtener, tenant, expediente_id)
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    if detalle is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
+    documento = next((d for d in detalle["documentos"] if d["id"] == documento_id), None)
+    if documento is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_ESTA)
+    try:
+        contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    try:
+        vigente = (await run_in_threadpool(datos_extraidos.tipos_de, tenant, [documento_id])).get(documento_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer el tipo documental del documento %s", documento_id)
+        vigente = None
+    if vigente and vigente.get("id"):
+        clasificacion = {"estado": "clasificado", "tipo": {"id": vigente["id"], "nombre": vigente.get("nombre")}, "confianza": None, "reclasificado": False}
+    else:
+        clasificacion = {**await _clasificar_al_subir(actor, tenant, documento, contenido), "reclasificado": True}
+    extraccion = await _extraer_al_subir(actor, tenant, documento, contenido, clasificacion)
+    _anotar(
+        auditoria.CASE_DOCUMENT_REPROCESSED,
+        actor,
+        tenant,
+        expedienteId=expediente_id,
+        nombre=detalle["nombre"],
+        documentoId=documento_id,
+        nombreOriginal=documento.get("nombreOriginal"),
+        clasificacion=clasificacion["estado"],
+        extraccion=extraccion["estado"],
+    )
+    return {"clasificacion": clasificacion, "extraccion": extraccion}
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/reemplazo",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Expedientes"],
+    summary="Reemplazar el archivo de un documento del expediente",
+    description=(
+        "HU 4 de HITL: sube `archivo` a este expediente (igual que `POST /{id}/documentos`: se clasifica y se extrae) y DESCARTA el documento "
+        "`documento_id` con `tipo: reemplazado` y `aFavorDe` el nuevo. El documento de antes no se borra: queda en `descartados` y se puede devolver. "
+        "Todo se comprueba antes de guardar: el rol, el formato y que `documento_id` esté en el expediente (404 si no). "
+        "Devuelve `{documento, reemplazado, clasificacion, extraccion}`."
+    ),
+)
+async def reemplazar_documento(
+    expediente_id: str,
+    documento_id: str,
+    archivo: UploadFile = File(...),
+    tenant: str = Form(..., description="La organización"),
+    sha256: str | None = Form(None, description="Opcional. El SHA-256 del archivo, para verificar la transferencia.", examples=[""]),
+    authorization: str | None = Header(default=None),
+):
+    actor = aislamiento.exigir_organizar(authorization, tenant, "expediente")
+    mime = normalizar_tipo(archivo.content_type)
+    if mime not in MIME_BANDEJA:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Formato no admitido. Se aceptan PDF, JPEG, PNG y TIFF.")
+    try:
+        antes = await run_in_threadpool(expedientes.obtener, tenant, expediente_id)
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    if antes is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
+    if not any(d["id"] == documento_id for d in antes["documentos"]):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_ESTA)
+    nuevo = await run_in_threadpool(_recibir_en_expediente, actor, tenant, expediente_id, archivo, sha256, mime)
+    await run_in_threadpool(_descartar, actor, tenant, expediente_id, [documento_id], expedientes.DESCARTE_REEMPLAZADO, None, nuevo["id"])
+    contenido = await run_in_threadpool(_releer, archivo)
+    clasificacion = await _clasificar_al_subir(actor, tenant, nuevo, contenido)
+    extraccion = await _extraer_al_subir(actor, tenant, nuevo, contenido, clasificacion)
+    return {"documento": nuevo, "reemplazado": documento_id, "clasificacion": clasificacion, "extraccion": extraccion}

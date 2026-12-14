@@ -210,7 +210,8 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
 def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
     """Todo lo que una ejecución necesita (ver el docstring del módulo): `expediente`, `proceso` (con su dibujo completo y su revisión), `tipos` (los tipos
     documentales que usa, con sus campos), `documentos` (por cada tipo: los documentos del EXPEDIENTE que lo cubren y, si es uno solo, sus valores) y
-    `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos).
+    `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos). Un tipo que admite varios documentos por expediente (HU 4 de HITL)
+    nunca es duplicado: se usa el que entró más recientemente, va primero en `encontrados` y su id va en `usado`.
 
     Levanta `NoEncontrado` (el expediente o el proceso no son de la organización) o `NoSePuedeEjecutar` (inactivo, sin Resultado o con el Resultado sin
     regla). Con duplicados NO levanta nada: los entrega, y quien ejecuta decide no seguir (la pantalla los enseña)."""
@@ -265,11 +266,18 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
             if (d["tipoDocumental"] or {}).get("id") == tipo_id
         ]
         valores = None
-        if len(encontrados) == 1:
+        varios = len(encontrados) >= 2 and tipos_documentales.admite_varios(tipo)
+        if varios:
+            # HU 4 de HITL (NEX-621): un tipo que ADMITE VARIOS documentos por expediente no es «repetido»: el proceso toma el que entró al expediente
+            # más recientemente (el expediente los da en el orden en que entraron) y lo pone PRIMERO, que es el que la ejecución anota como evidencia.
+            encontrados = [encontrados[-1], *encontrados[:-1]]
+        if len(encontrados) == 1 or varios:
             valores = _valores_de(campos, datos_extraidos.de_documento(tenant, encontrados[0]["id"])["campos"])
         elif len(encontrados) >= 2:
             duplicados.append({"tipoId": tipo_id, "tipoNombre": nombre, "documentos": [{"id": e["id"], "nombre": e["nombre"]} for e in encontrados]})
-        por_tipo.append({"tipoId": tipo_id, "tipoNombre": nombre, "encontrados": encontrados, "valores": valores})
+        por_tipo.append(
+            {"tipoId": tipo_id, "tipoNombre": nombre, "encontrados": encontrados, "valores": valores, **({"usado": encontrados[0]["id"]} if varios else {})}
+        )
 
     return {
         "expediente": {"id": expediente["id"], "nombre": expediente["nombre"]},

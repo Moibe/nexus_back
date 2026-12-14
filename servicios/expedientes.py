@@ -63,6 +63,14 @@ from servicios import almacen, expedientes_sql
 MAX_NOMBRE = 200
 #: Tope de documentos por expediente: un expediente normal tiene unas decenas; esto es para que un cliente descontrolado no lo infle.
 MAX_DOCUMENTOS = 1000
+#: Tope del motivo de un descarte (HU 4 de HITL).
+MAX_MOTIVO = 500
+
+#: Por qué salió un documento de un expediente (0030): alguien lo descartó, se eligió otro del mismo tipo, o se subió otro archivo en su lugar.
+DESCARTE_MANUAL = "manual"
+DESCARTE_OTRO_ELEGIDO = "otro_elegido"
+DESCARTE_REEMPLAZADO = "reemplazado"
+TIPOS_DE_DESCARTE = (DESCARTE_MANUAL, DESCARTE_OTRO_ELEGIDO, DESCARTE_REEMPLAZADO)
 
 _RE_ID = re.compile(r"^expediente-[0-9a-f]{32}$")
 
@@ -88,18 +96,21 @@ def _limpiar_nombre(nombre: object) -> str:
     return limpio
 
 
-def duplicados(documentos: list[dict]) -> list[dict]:
+def duplicados(documentos: list[dict], admiten_varios: frozenset[str] | set[str] = frozenset()) -> list[dict]:
     """Los tipos documentales que tienen DOS O MÁS documentos entre `documentos` (cada uno con su `id`, su `nombreOriginal` y su `tipoDocumental`,
     el de su última extracción o, si no se ha extraído, el de su última clasificación; uno sin tipo no cuenta). Moibe, 2026-11-03: con dos INE no se
     sabe cuál es «el INE», así que un proceso que lo usa NO corre sobre el expediente y los documentos quedan marcados; el 2026-11-05 se mantuvo, ahora
     sobre el expediente entero (ya no hay virtuales que lo acoten).
 
     Devuelve `[{"tipoId", "tipoNombre", "documentos": [{"id", "nombre"}]}]` en el orden en que aparece el primer documento de cada tipo, con los
-    documentos en el orden en que vienen. Es una función pura: no guarda nada, se calcula al leer, así que sacar uno de los dos quita la marca sola."""
+    documentos en el orden en que vienen. Es una función pura: no guarda nada, se calcula al leer, así que sacar uno de los dos quita la marca sola.
+
+    HU 4 de HITL (NEX-621): un tipo que ADMITE VARIOS documentos por expediente (`admiten_varios`, los ids de los tipos con `admiteVarios` en su
+    configuración) no se marca nunca: varios estados de cuenta en un expediente son lo esperado."""
     por_tipo: dict[str, dict] = {}
     for d in documentos:
         tipo = d.get("tipoDocumental") or {}
-        if not tipo.get("id"):
+        if not tipo.get("id") or tipo["id"] in admiten_varios:
             continue
         grupo = por_tipo.setdefault(tipo["id"], {"tipoId": tipo["id"], "tipoNombre": tipo.get("nombre"), "documentos": []})
         grupo["documentos"].append({"id": d["id"], "nombre": d.get("nombreOriginal")})
@@ -137,14 +148,57 @@ def agregar_documento(tenant: str, expediente_id: str, documento_id: str, por: s
 
 
 def quitar_documento(tenant: str, expediente_id: str, documento_id: str, por: str) -> None:
-    """Saca un documento de un expediente (el documento no se borra: si era su único expediente, vuelve al void).
+    """Saca un documento de un expediente (el documento no se borra: si era su único expediente, vuelve al void). Desde la HU 4 de HITL (0030) es
+    DESCARTARLO a mano, sin motivo: queda «Descartado», con quién y cuándo, y se puede devolver.
 
     `NoEncontrado` si el expediente no es de esa organización; `DocumentoNoEncontrado` si el documento no estaba en él."""
+    descartar(tenant, expediente_id, [documento_id], por, DESCARTE_MANUAL)
+
+
+def _motivo(motivo: object) -> str | None:
+    if motivo is None:
+        return None
+    if not isinstance(motivo, str):
+        raise ExpedienteInvalido("El motivo no es válido.")
+    limpio = " ".join(motivo.split())
+    if len(limpio) > MAX_MOTIVO or not limpio.isprintable():
+        raise ExpedienteInvalido(f"El motivo no es válido (hasta {MAX_MOTIVO} caracteres).")
+    return limpio or None
+
+
+def descartar(tenant: str, expediente_id: str, documento_ids: list[str], por: str, tipo: str, motivo: object = None, a_favor_de: str | None = None) -> int:
+    """DESCARTA documentos de un expediente (HU 4 de HITL, NEX-621): salen de él y queda el registro de quién, cuándo, por qué (`tipo`: `manual`,
+    `otro_elegido`, `reemplazado`) y, en los dos últimos, a favor de cuál. Todo o nada. Ver la migración 0030.
+
+    `NoEncontrado`, `DocumentoNoEncontrado` (alguno no está en el expediente) o `ExpedienteInvalido` (motivo inválido)."""
+    if not isinstance(expediente_id, str) or not _RE_ID.match(expediente_id):
+        raise NoEncontrado(expediente_id)
+    if tipo not in TIPOS_DE_DESCARTE:
+        raise ValueError(tipo)
+    ids = list(dict.fromkeys(documento_ids))
+    if not ids or not all(isinstance(d, str) for d in ids):
+        raise DocumentoNoEncontrado(documento_ids)
+    if (tipo == DESCARTE_MANUAL) != (a_favor_de is None) or (a_favor_de is not None and a_favor_de in ids):
+        raise ValueError("a_favor_de")
+    return expedientes_sql.expedientes_descartar(almacen._validar_tenant(tenant), expediente_id, ids, por, tipo, _motivo(motivo), a_favor_de)
+
+
+def devolver(tenant: str, expediente_id: str, documento_id: str, por: str) -> None:
+    """«Devolver al expediente» un documento descartado: vuelve a contar, con su fecha de entrada de antes. `NoEncontrado`, `DocumentoNoEncontrado`
+    (no está descartado de ese expediente) o `ExpedienteInvalido` (el expediente está lleno)."""
     if not isinstance(expediente_id, str) or not _RE_ID.match(expediente_id):
         raise NoEncontrado(expediente_id)
     if not isinstance(documento_id, str):
         raise DocumentoNoEncontrado(documento_id)
-    return expedientes_sql.expedientes_quitar_documento(almacen._validar_tenant(tenant), expediente_id, documento_id)
+    expedientes_sql.expedientes_devolver(almacen._validar_tenant(tenant), expediente_id, documento_id, por, MAX_DOCUMENTOS)
+
+
+def descartados(tenant: str, expediente_id: str) -> list[dict]:
+    """Los documentos descartados de un expediente, con su descarte (`tipo`, `motivo`, `descartadoEn`, `descartadoPor`, `descartadoPorNombre`,
+    `aFavorDe`), del más reciente al más viejo."""
+    if not isinstance(expediente_id, str) or not _RE_ID.match(expediente_id):
+        return []
+    return expedientes_sql.expedientes_descartados(almacen._validar_tenant(tenant), expediente_id)
 
 
 def borrar(tenant: str, expediente_id: str, por: str) -> dict:

@@ -79,6 +79,18 @@ def obtener(tenant: str, tipo_id: str) -> dict | None:
     return _almacenamiento().obtener(tenant, tipo_id)
 
 
+def admite_varios(tipo: dict | None) -> bool:
+    """¿El tipo ADMITE VARIOS documentos en un mismo expediente? (HU 4 de HITL, NEX-621: el interruptor «Admite varios por expediente» de la tarjeta del
+    tipo, `admiteVarios` en sus datos; apagado si no lo trae.) Un tipo así nunca se marca «Tipo documental repetido», y un proceso que lo usa toma el
+    documento que entró al expediente más recientemente. No es parte de la DEFINICIÓN del tipo: se puede cambiar con el tipo activo."""
+    return isinstance(tipo, dict) and (tipo.get("datos") or {}).get("admiteVarios") is True
+
+
+def que_admiten_varios(tenant: str) -> frozenset[str]:
+    """Los ids de los tipos de la organización que admiten varios documentos por expediente."""
+    return frozenset(t["id"] for t in listar(tenant) if admite_varios(t))
+
+
 def guardar(tenant: str, tipo_id: str, datos: object, revision: int, por: str) -> tuple[dict, dict | None]:
     """Crea (`revision == 0`) o actualiza (`revision` = la que se editó) un tipo.
 
