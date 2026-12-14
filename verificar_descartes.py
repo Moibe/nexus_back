@@ -424,6 +424,75 @@ try:
         con.rollback()
         rev("alternativesJson que no es JSON: rechazado", True)
 
+    titulo("6c · Documento sin tipo: detectar campos, aceptar como genérico; separar por páginas (criterios 1, 2 y 9, 0032)")
+    from servicios import almacen
+    from servicios import generico as srv_generico
+
+    detectados = {"n": 0}
+
+    async def _detectar_falso(contenido, mime):
+        detectados["n"] += 1
+        return {"campos": srv_generico.limpiar([{"nombre": "Folio", "valor": "A-123", "pagina": 1}, {"nombre": "folio", "valor": "A-123"},
+                                                {"nombre": "Fecha", "valor": " 01/02/2026 ", "pagina": 1}, {"nombre": "", "valor": "x"}]), "modelo": "gemini-prueba"}
+
+    srv_generico.detectar = _detectar_falso  # type: ignore[assignment]
+    suelto = subir(adm, org, exp, 11, None)["documento"]["id"]
+
+    def post(bearer, i, que, cuerpo=None):
+        return c.post(f"/expedientes/{exp}/documentos/{i}/{que}", json={"tenant": org, **(cuerpo or {})}, headers=cab(bearer))
+
+    def doc(i):
+        return next(d for d in ver(adm, org, exp)["documentos"] if d["id"] == i)
+
+    rev("sin tipo y sin detectar: no trae «generico»", doc(suelto).get("generico") is None, doc(suelto))
+    r = post(adm, suelto, "generico")
+    rev("aceptar sin haber detectado: 409 sin_deteccion", r.status_code == 409 and r.json()["detail"]["codigo"] == "sin_deteccion", r.text)
+    rev("quien solo lee no detecta: 403", post(viewer, suelto, "deteccion").status_code == 403)
+    r = post(adm, du2, "deteccion")
+    rev("un documento CON tipo no se detecta: 409 ya_tiene_tipo (y no se gasta)", r.status_code == 409 and r.json()["detail"]["codigo"] == "ya_tiene_tipo" and detectados["n"] == 0, r.text)
+    r = post(adm, suelto, "deteccion")
+    g = r.json().get("generico", {}) if r.status_code == 200 else {}
+    rev("detectar: 200, los pares limpios (sin repetidos ni vacíos) y aún no aceptado", r.status_code == 200 and detectados["n"] == 1
+        and g["campos"] == [{"nombre": "Folio", "valor": "A-123", "pagina": 1}, {"nombre": "Fecha", "valor": "01/02/2026", "pagina": 1}]
+        and g["aceptado"] is False and g["modelo"] == "gemini-prueba", r.text)
+    rev("detectar no cambia el estado del documento", (doc(suelto).get("verificacion") or {}).get("generico") is None)
+    r = post(adm, suelto, "generico")
+    rev("aceptar como genérico: 200 y aceptado", r.status_code == 200 and r.json()["generico"]["aceptado"] is True, r.text)
+    v = doc(suelto)["verificacion"]
+    rev("…y queda «Revisado» con la marca genérico y quién", v["estado"] == "verificado_sin_solicitud" and v["generico"] is True and v["verificadoPor"], v)
+    rev("bitácora: DOCUMENT_FIELDS_DETECTED y DOCUMENT_ACCEPTED_AS_GENERIC",
+        len(bitacora.eventos({"DOCUMENT_FIELDS_DETECTED"})) == 1 and len(bitacora.eventos({"DOCUMENT_ACCEPTED_AS_GENERIC"})) == 1)
+
+    import io as _io
+
+    import pypdf
+
+    w = pypdf.PdfWriter()
+    for _ in range(5):
+        w.add_blank_page(width=200, height=200)
+    buf = _io.BytesIO()
+    w.write(buf)
+    r = c.post(f"/expedientes/{exp}/documentos", files={"archivo": ("lote.pdf", buf.getvalue(), "application/pdf")}, data={"tenant": org}, headers=cab(adm))
+    lote = r.json()["documento"]["id"]
+    rev("separar con rangos encimados: 400 con el motivo", (lambda x: x.status_code == 400 and "encimarse" in x.text)(post(adm, lote, "separacion", {"paginas": "1-3, 3-5"})))
+    rev("separar fuera del documento: 400", (lambda x: x.status_code == 400 and "5 páginas" in x.text)(post(adm, lote, "separacion", {"paginas": "1-2, 4-9"})))
+    rev("separar en el documento entero: 400", post(adm, lote, "separacion", {"paginas": "1-5"}).status_code == 400)
+    rev("separar algo que no es PDF de varias páginas (una sola página): 400", post(adm, suelto, "separacion", {"paginas": "1"}).status_code == 400)
+    antes_docs = len(ver(adm, org, exp)["documentos"])
+    r = post(adm, lote, "separacion", {"paginas": "1-2, 3-5"})
+    j = r.json() if r.status_code == 200 else {}
+    rev("separar «1-2, 3-5»: dos documentos nuevos, con su nombre y sus páginas, clasificados", r.status_code == 200 and len(j["partes"]) == 2
+        and j["partes"][0]["documento"]["nombreOriginal"] == "lote (págs. 1-2).pdf" and j["partes"][1]["paginas"] == [3, 5]
+        and all(p_["clasificacion"]["estado"] for p_ in j["partes"]), r.text)
+    e = ver(adm, org, exp)
+    d = next((x for x in e["descartados"] if x["id"] == lote), {})
+    rev("el original sale como «separado» a favor de la primera parte, con el motivo; las partes están en el expediente",
+        len(e["documentos"]) == antes_docs + 1 and lote not in ids(e["documentos"]) and d.get("descarte", {}).get("tipo") == "separado"
+        and d["descarte"]["aFavorDe"]["id"] == j["partes"][0]["documento"]["id"] and d["descarte"]["motivo"] == "Se separó en 2 documentos", (d, len(e["documentos"]), antes_docs))
+    paginas = [len(pypdf.PdfReader(_io.BytesIO(almacen.leer(x["rutaRelativa"]))).pages) for x in e["documentos"] if x["id"] in [p_["documento"]["id"] for p_ in j["partes"]]]
+    rev("cada parte tiene sus páginas (2 y 3)", sorted(paginas) == [2, 3], paginas)
+    rev("bitácora: CASE_DOCUMENT_SPLIT con las partes", (lambda ev: len(ev) == 1 and len(ev[0]["partes"]) == 2)(bitacora.eventos({"CASE_DOCUMENT_SPLIT"})))
+
     titulo("7 · La base")
     con = base()
     k = con.cursor()

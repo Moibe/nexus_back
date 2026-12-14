@@ -70,7 +70,9 @@ MAX_MOTIVO = 500
 DESCARTE_MANUAL = "manual"
 DESCARTE_OTRO_ELEGIDO = "otro_elegido"
 DESCARTE_REEMPLAZADO = "reemplazado"
-TIPOS_DE_DESCARTE = (DESCARTE_MANUAL, DESCARTE_OTRO_ELEGIDO, DESCARTE_REEMPLAZADO)
+#: Entrega 3 (0032): el archivo se partió por páginas en varios documentos; sale a favor del primero.
+DESCARTE_SEPARADO = "separado"
+TIPOS_DE_DESCARTE = (DESCARTE_MANUAL, DESCARTE_OTRO_ELEGIDO, DESCARTE_REEMPLAZADO, DESCARTE_SEPARADO)
 
 _RE_ID = re.compile(r"^expediente-[0-9a-f]{32}$")
 

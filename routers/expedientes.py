@@ -71,15 +71,23 @@ documento que no se pudo leer se puede volver a procesar («reproceso», desde e
 
 Cada documento del detalle trae `clasificacion` (la última: tipo, confianza, `porPersona`, los tipos `alternativas` cercanos y `dudosa`, que es del
 modelo con menos de 75 %). «tipo» la resuelve una persona: confirma el tipo que tiene o elige otro, y con otro se vuelve a extraer.
+
+## Documento sin tipo y archivo con varios documentos (HU 4 de HITL, entrega 3, migración 0032)
+
+Un documento sin tipo trae `generico`: lo que «deteccion» le leyó con Gemini (pares campo: valor), y si alguien lo aceptó («generico»), quedó
+«Revisado · Genérico» con esos valores, que ya no se editan ni entran a procesos. «separacion» parte un PDF por rangos de páginas en documentos nuevos
+(se clasifican y se extraen) y descarta el original como `separado`.
 """
 
 import asyncio
+import io
 import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 
 from config import SQLSERVER_HOST
 from errores import SinClasificador
@@ -88,7 +96,9 @@ from routers import ia as ia_router
 from routers.bandeja import MIME_BANDEJA
 from routers.errores import almacen_no_disponible
 from servicios import aislamiento, almacen, auditoria, clasificadores, datos_extraidos, documentos, expedientes, ia, tipos_documentales
+from servicios import generico, separar
 from servicios.almacen import ErrorAlmacen
+from servicios.ubicar_campos import ErrorUbicar
 from servicios.subidas import normalizar_tipo
 
 logger = logging.getLogger(__name__)
@@ -450,13 +460,44 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
         logger.exception("No se pudieron leer los descartados del expediente")
         fuera = []
     clasificaciones = _clasificaciones(tenant, docs)
+    genericos = _genericos(tenant, docs)
     return {
         **detalle,
         "documentos": [
-            {**d, "duplicado": d["id"] in marcados, "verificacion": verificacion.get(d["id"]), "clasificacion": clasificaciones.get(d["id"])} for d in docs
+            {
+                **d,
+                "duplicado": d["id"] in marcados,
+                "verificacion": _verificacion_generica(genericos.get(d["id"])) or verificacion.get(d["id"]),
+                "clasificacion": clasificaciones.get(d["id"]),
+                "generico": genericos.get(d["id"]),
+            }
+            for d in docs
         ],
         "duplicados": repetidos,
         "descartados": fuera,
+    }
+
+
+def _genericos(tenant: str, docs: list[dict]) -> dict[str, dict]:
+    """Lo detectado de los documentos SIN tipo (entrega 3, 0032): con tipo, lo genérico ya no aplica. Si la lectura falla, ninguno."""
+    sin_tipo = [d["id"] for d in docs if not d.get("tipoDocumental")]
+    if not sin_tipo:
+        return {}
+    try:
+        return generico.genericos_de(tenant, sin_tipo)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer lo detectado de los documentos sin tipo")
+        return {}
+
+
+def _verificacion_generica(g: dict | None) -> dict | None:
+    """Un documento aceptado como genérico está «Revisado» (`verificado`, con `generico`), con quién y cuándo lo aceptó."""
+    if not g or not g.get("aceptado"):
+        return None
+    return {
+        "estado": datos_extraidos.VERIFICADO_SIN_SOLICITUD, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0,
+        "verificadoEn": g["aceptadoEn"], "verificadoPor": g["aceptadoPor"], "verificadoPorNombre": g["aceptadoPorNombre"], "porCorrecciones": False,
+        "generico": True,
     }
 
 
@@ -945,6 +986,155 @@ async def reprocesar_documento(expediente_id: str, documento_id: str, entrada: S
         extraccion=extraccion["estado"],
     )
     return {"clasificacion": clasificacion, "extraccion": extraccion}
+
+
+async def _del_expediente(tenant: str, expediente_id: str, documento_id: str) -> tuple[dict, dict]:
+    """El expediente y uno de sus documentos, o la `HTTPException` que toca (404 si no está)."""
+    try:
+        detalle = await run_in_threadpool(expedientes.obtener, tenant, expediente_id)
+    except ValueError as exc:
+        raise _tenant_invalido(exc) from exc
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    if detalle is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
+    documento = next((d for d in detalle["documentos"] if d["id"] == documento_id), None)
+    if documento is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_ESTA)
+    return detalle, documento
+
+
+async def _sin_tipo(tenant: str, documento_id: str) -> None:
+    """Lo genérico es para un documento SIN tipo: con uno, 409 `ya_tiene_tipo`."""
+    try:
+        vigente = (await run_in_threadpool(datos_extraidos.tipos_de, tenant, [documento_id])).get(documento_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer el tipo documental del documento %s", documento_id)
+        vigente = None
+    if vigente and vigente.get("id"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"codigo": "ya_tiene_tipo", "mensaje": f"Este documento ya es «{vigente.get('nombre') or 'de un tipo'}»: sus datos se leen con ese tipo."},
+        )
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/deteccion",
+    tags=["Expedientes"],
+    summary="Detectar los campos de un documento sin tipo",
+    description=(
+        "HU 4 de HITL (0032): a un documento que no es de ningún tipo activo, Gemini le lee los pares «campo: valor» (nombre, valor, página). Se guarda "
+        "como la detección vigente y NO cambia el estado del documento: para eso está «generico». Cuesta (Gemini); solo corre con esta llamada. "
+        "Devuelve `{generico}`. 409 `ya_tiene_tipo` si el documento tiene tipo; 503/502/429 si Gemini no está disponible, falla o está saturado."
+    ),
+)
+async def detectar_campos(expediente_id: str, documento_id: str, entrada: SoloTenant, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    tenant = entrada.tenant
+    detalle, documento = await _del_expediente(tenant, expediente_id, documento_id)
+    await _sin_tipo(tenant, documento_id)
+    try:
+        contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    try:
+        leido = await generico.detectar(contenido, documento["mime"])
+    except ErrorUbicar as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    guardado = await run_in_threadpool(generico.guardar, tenant, documento_id, leido["campos"], leido["modelo"], actor.guid)
+    _anotar(
+        auditoria.DOCUMENT_FIELDS_DETECTED, actor, tenant, expedienteId=expediente_id, nombre=detalle["nombre"], documentoId=documento_id,
+        nombreOriginal=documento.get("nombreOriginal"), campos=len(leido["campos"]), modelo=leido["modelo"],
+    )
+    return {"generico": guardado}
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/generico",
+    tags=["Expedientes"],
+    summary="Aceptar lo detectado como genérico",
+    description=(
+        "HU 4 de HITL (0032): la última detección queda aceptada y el documento, «Revisado · Genérico»: sus valores se quedan tal como se detectaron, no "
+        "se editan y no entran a los procesos. Aceptar otra vez no cambia nada. Devuelve `{generico}`. 409 `sin_deteccion` si nunca se detectaron "
+        "campos; 409 `ya_tiene_tipo` si el documento tiene tipo."
+    ),
+)
+async def aceptar_generico(expediente_id: str, documento_id: str, entrada: SoloTenant, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    tenant = entrada.tenant
+    detalle, documento = await _del_expediente(tenant, expediente_id, documento_id)
+    await _sin_tipo(tenant, documento_id)
+    try:
+        aceptado = await run_in_threadpool(generico.aceptar, tenant, documento_id, actor.guid)
+    except generico.SinDeteccion as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail={"codigo": "sin_deteccion", "mensaje": "Primero detecta los campos del documento."}
+        ) from exc
+    _anotar(
+        auditoria.DOCUMENT_ACCEPTED_AS_GENERIC, actor, tenant, expedienteId=expediente_id, nombre=detalle["nombre"], documentoId=documento_id,
+        nombreOriginal=documento.get("nombreOriginal"), campos=len(aceptado.get("campos") or []),
+    )
+    return {"generico": aceptado}
+
+
+class Separacion(BaseModel):
+    tenant: str = Field(..., description="La organización")
+    paginas: str = Field(..., max_length=500, description="Las páginas de cada documento, en orden y sin encimarse: «1-2, 3-5, 6»")
+
+
+@router.post(
+    "/{expediente_id}/documentos/{documento_id}/separacion",
+    tags=["Expedientes"],
+    summary="Separar un PDF por páginas en varios documentos",
+    description=(
+        "HU 4 de HITL (0032): parte el PDF del documento en uno por rango de `paginas` («1-2, 3-5»). Cada parte nace como un documento nuevo del "
+        "expediente, se clasifica y se extrae como al subirla (cuesta lo mismo que subir cada una); el original sale del expediente como `separado`, a "
+        "favor de la primera parte, y se puede devolver. Devuelve `{partes: [{documento, paginas, clasificacion, extraccion}], separado}`. 400 si no es "
+        "un PDF de dos o más páginas o los rangos no sirven (el mensaje dice por qué); 503 si el servidor no puede partir PDF."
+    ),
+)
+async def separar_documento(expediente_id: str, documento_id: str, entrada: Separacion, authorization: str | None = Header(default=None)):
+    actor = aislamiento.exigir_organizar(authorization, entrada.tenant, "expediente")
+    tenant = entrada.tenant
+    detalle, documento = await _del_expediente(tenant, expediente_id, documento_id)
+    if documento.get("mime") != "application/pdf":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Solo un PDF se puede separar por páginas.")
+    try:
+        contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    try:
+        total = await run_in_threadpool(separar.paginas_de, contenido)
+        if total < 2:
+            raise separar.SepararInvalido("El documento tiene una sola página: no hay qué separar.")
+        rangos = separar.leer_rangos(entrada.paginas, total)
+        if len(detalle["documentos"]) + len(rangos) > expedientes.MAX_DOCUMENTOS:
+            raise separar.SepararInvalido(f"No caben {len(rangos)} documentos más: el expediente admite hasta {expedientes.MAX_DOCUMENTOS}.")
+        pedazos = await run_in_threadpool(separar.partir, contenido, rangos)
+    except separar.SepararNoDisponible as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except separar.SepararInvalido as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    nombre = documento.get("nombreOriginal") or "documento.pdf"
+    partes = []
+    for (desde, hasta), bytes_parte in zip(rangos, pedazos):
+        subida = UploadFile(
+            file=io.BytesIO(bytes_parte), filename=separar.nombre_de_parte(nombre, desde, hasta), headers=Headers({"content-type": "application/pdf"})
+        )
+        nuevo = await run_in_threadpool(_recibir_en_expediente, actor, tenant, expediente_id, subida, None, "application/pdf")
+        partes.append({"documento": nuevo, "paginas": [desde, hasta], "contenido": bytes_parte})
+    await run_in_threadpool(
+        _descartar, actor, tenant, expediente_id, [documento_id], expedientes.DESCARTE_SEPARADO, f"Se separó en {len(partes)} documentos", partes[0]["documento"]["id"]
+    )
+    for parte in partes:
+        contenido_parte = parte.pop("contenido")
+        parte["clasificacion"] = await _clasificar_al_subir(actor, tenant, parte["documento"], contenido_parte)
+        parte["extraccion"] = await _extraer_al_subir(actor, tenant, parte["documento"], contenido_parte, parte["clasificacion"])
+    _anotar(
+        auditoria.CASE_DOCUMENT_SPLIT, actor, tenant, expedienteId=expediente_id, nombre=detalle["nombre"], documentoId=documento_id,
+        nombreOriginal=nombre, partes=[{"documentoId": p["documento"]["id"], "paginas": p["paginas"]} for p in partes],
+    )
+    return {"partes": partes, "separado": documento_id}
 
 
 class EleccionDeTipo(BaseModel):
