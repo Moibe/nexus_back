@@ -151,14 +151,23 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
     `valor`, `confianza`, `pagina`). Cada punto trae `forma` (`valor`: uno solo; `lista`: varios, en el orden del documento; `filas`: las filas de
     un grupo que se repite, con sus números en `valores` y, desde NEX-651, lo que trae cada una por columna en `filas`), sus `valores` como texto, la
     `confianza` más baja y la `pagina` de la primera.
-    Un campo que el documento no trae queda con `valores` vacío: la regla que lo use dirá «sin valores»."""
+    Un campo que el documento no trae queda con `valores` vacío: la regla que lo use dirá «sin valores».
+
+    HU 5 de HITL (NEX-622): un punto lleva además `enDuda: True` si alguno de sus campos (con valor o sin él) sigue pidiendo revisión: la extracción lo
+    leyó sin valor o con poca confianza (`pideRevision`) y nadie lo ha revisado desde entonces (`revision`). Así la ejecución puede decir por qué faltó."""
     nombres = esquema.nombres_en_google(campos)
     por_ruta = {h["ruta"]: h for h in hechos}
 
-    def resumir(forma: str, usados: list[dict], valores: list[str]) -> dict:
+    def pendiente(h: dict | None) -> bool:
+        return h is not None and bool(h.get("pideRevision")) and not h.get("revision")
+
+    def resumir(forma: str, usados: list[dict], valores: list[str], revisar: list[dict | None] | None = None) -> dict:
         confianzas = [h["confianza"] for h in usados if h.get("confianza") is not None]
         paginas = [h["pagina"] for h in usados if h.get("pagina") is not None]
-        return {"forma": forma, "valores": valores, "confianza": min(confianzas) if confianzas else None, "pagina": paginas[0] if paginas else None}
+        salida = {"forma": forma, "valores": valores, "confianza": min(confianzas) if confianzas else None, "pagina": paginas[0] if paginas else None}
+        if any(pendiente(h) for h in (revisar if revisar is not None else usados)):
+            salida["enDuda"] = True
+        return salida
 
     def con_valor(h: dict | None) -> bool:
         return h is not None and h.get("valor") is not None
@@ -176,7 +185,7 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
             if multiple:
                 # Una fila existe si Document AI devolvió ALGO de ella (aunque algún subcampo haya quedado ausente).
                 filas = sorted({h["registro"] for h in hechos if h.get("registro") and h["ruta"].startswith(f"{grupo}[")})
-                salida[punto] = resumir("filas", [], [str(i) for i in filas])
+                salida[punto] = resumir("filas", [], [str(i) for i in filas], [h for h in hechos if h["ruta"].startswith(f"{grupo}[")])
                 # NEX-651 «BS-26»: lo que trae CADA fila, por el nombre de su columna (el del subcampo en la biblioteca; `None` si esa fila no lo
                 # trae). Lo usa «Alguna fila coincide», que compara valores en la MISMA fila: las listas de las columnas no sirven para eso porque se
                 # saltan lo que falta y pierden de qué fila es cada valor.
@@ -190,20 +199,21 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
                 for clave, _ in subs:
                     hijo = nombres[clave][1]
                     usados = [por_ruta[f"{grupo}[{i}].{hijo}"] for i in filas if con_valor(por_ruta.get(f"{grupo}[{i}].{hijo}"))]
-                    salida[clave] = resumir("lista", usados, [h["valor"] for h in usados])
+                    salida[clave] = resumir("lista", usados, [h["valor"] for h in usados], [por_ruta.get(f"{grupo}[{i}].{hijo}") for i in filas])
             else:
                 for clave, _ in subs:
                     h = por_ruta.get(f"{grupo}.{nombres[clave][1]}")
-                    salida[clave] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [])
+                    salida[clave] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [], [h])
         elif multiple:
             usados = sorted(
                 (h for r, h in por_ruta.items() if con_valor(h) and r.startswith(f"{grupo}[") and r.endswith("]") and r[len(grupo) + 1 : -1].isdigit()),
                 key=lambda h: h.get("registro") or 0,
             )
-            salida[punto] = resumir("lista", usados, [h["valor"] for h in usados])
+            todos = [h for r, h in por_ruta.items() if r.startswith(f"{grupo}[") and r.endswith("]") and r[len(grupo) + 1 : -1].isdigit()]
+            salida[punto] = resumir("lista", usados, [h["valor"] for h in usados], todos)
         else:
             h = por_ruta.get(grupo)
-            salida[punto] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [])
+            salida[punto] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [], [h])
     return salida
 
 
@@ -211,7 +221,8 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
     """Todo lo que una ejecución necesita (ver el docstring del módulo): `expediente`, `proceso` (con su dibujo completo y su revisión), `tipos` (los tipos
     documentales que usa, con sus campos), `documentos` (por cada tipo: los documentos del EXPEDIENTE que lo cubren y, si es uno solo, sus valores) y
     `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos). Un tipo que admite varios documentos por expediente (HU 4 de HITL)
-    nunca es duplicado: se usa el que entró más recientemente, va primero en `encontrados` y su id va en `usado`.
+    nunca es duplicado: se usa el que entró más recientemente, va primero en `encontrados` y su id va en `usado`. El documento que se usa trae además
+    su `estado` (HU 5 de HITL: el de la verificación, `None` si nunca se extrajo) y sus valores, `enDuda` en los puntos que siguen pidiendo revisión.
 
     Levanta `NoEncontrado` (el expediente o el proceso no son de la organización) o `NoSePuedeEjecutar` (inactivo, sin Resultado o con el Resultado sin
     regla). Con duplicados NO levanta nada: los entrega, y quien ejecuta decide no seguir (la pantalla los enseña)."""
@@ -272,7 +283,11 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
             # más recientemente (el expediente los da en el orden en que entraron) y lo pone PRIMERO, que es el que la ejecución anota como evidencia.
             encontrados = [encontrados[-1], *encontrados[:-1]]
         if len(encontrados) == 1 or varios:
-            valores = _valores_de(campos, datos_extraidos.de_documento(tenant, encontrados[0]["id"])["campos"])
+            leido = datos_extraidos.de_documento(tenant, encontrados[0]["id"])
+            valores = _valores_de(campos, leido["campos"])
+            # HU 5 de HITL (NEX-622): el estado del documento que se usa (`requiere_verificacion`, `no_se_pudo_leer`…; `None` si nunca se extrajo), para
+            # que la ejecución diga por qué le faltó un dato: no se pudo leer, todavía no se lee, está en duda o el documento no lo trae.
+            encontrados[0] = {**encontrados[0], "estado": (leido.get("verificacion") or {}).get("estado")}
         elif len(encontrados) >= 2:
             duplicados.append({"tipoId": tipo_id, "tipoNombre": nombre, "documentos": [{"id": e["id"], "nombre": e["nombre"]} for e in encontrados]})
         por_tipo.append(

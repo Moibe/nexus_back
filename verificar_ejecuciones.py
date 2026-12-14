@@ -305,14 +305,16 @@ try:
     rev("lo que trae es exactamente lo del contrato: expediente, proceso, tipos, documentos y duplicados", set(prep) == {"expediente", "proceso", "tipos", "documentos", "duplicados"}, str(sorted(prep)))
     rev("trae los tipos documentales que el proceso usa, con sus campos tal como están en la biblioteca", {t["id"] for t in prep["tipos"]} == {td_ine, td_comp} and next(t for t in prep["tipos"] if t["id"] == td_ine)["campos"][2]["nombre"] == "Año de registro")
     docs = {d["tipoId"]: d for d in prep["documentos"]}
-    rev("por cada tipo, los documentos del EXPEDIENTE que lo cubren (uno) y de qué se supo su tipo", docs[td_ine]["encontrados"] == [{"id": ine1, "nombre": "ine.pdf", "origenTipo": "extraccion"}] and [e["id"] for e in docs[td_comp]["encontrados"]] == [comp], str(docs))
+    sin_estado = lambda es: [{k: v for k, v in e.items() if k != "estado"} for e in es]  # noqa: E731
+    rev("por cada tipo, los documentos del EXPEDIENTE que lo cubren (uno) y de qué se supo su tipo", sin_estado(docs[td_ine]["encontrados"]) == [{"id": ine1, "nombre": "ine.pdf", "origenTipo": "extraccion"}] and [e["id"] for e in docs[td_comp]["encontrados"]] == [comp], str(docs))
+    rev("HU 5 de HITL: el documento que se usa trae su `estado` (el de la verificación)", docs[td_ine]["encontrados"][0].get("estado") in ("sin_pendientes", "requiere_verificacion"), str(docs[td_ine]["encontrados"]))
     rev("un documento de un tipo que el proceso NO usa (el estado de cuenta del expediente) no aparece entre lo que se entrega", td_otro not in docs and cuenta1 not in json.dumps(prep["documentos"]))
     rev("sin duplicados", prep["duplicados"] == [])
     v = docs[td_ine]["valores"]
     rev("un campo suelto: su valor, su confianza y su página", v["Nombre"] == {"forma": "valor", "valores": ["Juan Pérez"], "confianza": 95.0, "pagina": 1}, str(v.get("Nombre")))
     rev("el campo con ñ y mayúsculas («Año de registro») se encuentra aunque Google lo guarde como ano_de_registro", v["Año de registro"]["valores"] == ["2015"] and v["Año de registro"]["pagina"] == 2 and v["Año de registro"]["confianza"] == 70.0, str(v.get("Año de registro")))
     rev("«Fecha de nacimiento» y «CURP», por su nombre de la biblioteca", v["Fecha de nacimiento"]["valores"] == ["1980-01-01"] and v["CURP"]["valores"] == ["PEPJ800101HDFRRN09"])
-    rev("un campo «1 a N» es una LISTA en el orden del documento, con la confianza MÁS BAJA", v["Teléfonos"] == {"forma": "lista", "valores": ["5511", "5522"], "confianza": 60.0, "pagina": 1}, str(v.get("Teléfonos")))
+    rev("un campo «1 a N» es una LISTA en el orden del documento, con la confianza MÁS BAJA (y `enDuda`: el 60 % queda bajo el umbral)", v["Teléfonos"] == {"forma": "lista", "valores": ["5511", "5522"], "confianza": 60.0, "pagina": 1, "enDuda": True}, str(v.get("Teléfonos")))
     rev("un grupo que se repite entrega sus FILAS (cuántas son)", v["Socios"]["forma"] == "filas" and v["Socios"]["valores"] == ["1", "2"], str(v.get("Socios")))
     rev("NEX-651: y lo que trae cada fila, por el nombre de su columna en la biblioteca (para «Alguna fila coincide»)",
         v["Socios"].get("filas") == [{"Nombre": "Ana", "Acciones": "50"}, {"Nombre": "Luis", "Acciones": "50"}], str(v.get("Socios")))
@@ -364,6 +366,13 @@ try:
     extraer(org, ine1, td_ine, {"nombre": hecho("Juan Pérez", 95, 1), "curp": hecho("PEPJ800101HDFRRN09", 80, 1), "_metadata": {"campos_ausentes": ["ano_de_registro"]}})
     v = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]["valores"]
     rev("una reextracción manda (la última corrida): lo que ya no trae queda sin valores y las listas, vacías", v["Año de registro"]["valores"] == [] and v["Teléfonos"]["valores"] == [] and v["Socios"]["valores"] == [] and v["Nombre"]["valores"] == ["Juan Pérez"], str(v))
+    d_ine = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]
+    rev("HU 5 de HITL: el campo que la extracción dejó sin valor sigue pidiendo revisión (`enDuda`); los demás no lo traen",
+        d_ine["valores"]["Año de registro"].get("enDuda") is True and "enDuda" not in d_ine["valores"]["Nombre"] and "enDuda" not in d_ine["valores"]["Teléfonos"], str(d_ine["valores"]["Año de registro"]))
+    rev("HU 5 de HITL: y el documento dice que está en duda", d_ine["encontrados"][0].get("estado") == "requiere_verificacion", str(d_ine["encontrados"]))
+    datos_extraidos.confirmar(org, ine1, "ano_de_registro", guid_rita)
+    d_ine = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]
+    rev("HU 5 de HITL: con «Está bien» ya no está en duda, y el documento tampoco", "enDuda" not in d_ine["valores"]["Año de registro"] and d_ine["encontrados"][0].get("estado") != "requiere_verificacion", str(d_ine))
     datos_extraidos.corregir(org, ine1, "curp", "CORREGIDO", "lo escribió mal", "prueba")
     v = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]["valores"]
     rev("una corrección a mano es el valor vigente", v["CURP"]["valores"] == ["CORREGIDO"], str(v.get("CURP")))
@@ -375,7 +384,7 @@ try:
     clasificar(org, sin_extraer, td_comp)
     prep_solo = preparar(adm, org, ana, pid).json()
     d_comp = {d["tipoId"]: d for d in prep_solo["documentos"]}[td_comp]
-    rev("un documento solo CLASIFICADO cubre su tipo pero no trae valores (y dice que su tipo salió de la clasificación)", d_comp["encontrados"] == [{"id": sin_extraer, "nombre": "sin-extraer.pdf", "origenTipo": "clasificacion"}] and d_comp["valores"]["Monto"]["valores"] == [] and d_comp["valores"]["Titular"]["valores"] == [], str(d_comp))
+    rev("un documento solo CLASIFICADO cubre su tipo pero no trae valores (y dice que su tipo salió de la clasificación; sin estado: nunca se extrajo)", d_comp["encontrados"] == [{"id": sin_extraer, "nombre": "sin-extraer.pdf", "origenTipo": "clasificacion", "estado": None}] and d_comp["valores"]["Monto"]["valores"] == [] and d_comp["valores"]["Titular"]["valores"] == [], str(d_comp))
     prep_vacio = preparar(adm, org, vacio, pid).json()
     d_comp = {d["tipoId"]: d for d in prep_vacio["documentos"]}[td_comp]
     rev("un tipo que el expediente no cubre queda sin documentos y sin valores (el alcance es el expediente: el comprobante de OTRO expediente no cuenta)", d_comp["encontrados"] == [] and d_comp["valores"] is None, str(d_comp))
