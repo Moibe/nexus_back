@@ -424,6 +424,9 @@ rev("…y nada de los procesos de la otra organización", "Proceso de Beta" not 
 huella_antes = k.execute("SELECT TOP (1) catalogHash FROM nexus.searchQuestions ORDER BY questionId DESC").fetchone()[0]
 rev("sin procesos, el catálogo lo dice", busqueda._procesos_en_texto([]) == "La organización todavía no tiene procesos del motor de reglas."
     and "todavía sin Resultado" in busqueda._procesos_en_texto([{"nombre": "X", "activo": False, "resultados": None, "valoresFinales": [], "tipos": []}]))
+rev("NEX-650: un proceso con palabra de «alerta» la dice (con su caso); los demás, igual que antes",
+    "- «Solvencia» (activo): termina en «Aprobada» si se cumple, «Con observaciones» si se cumple pero con alerta (caso alerta), «Revisión» si no se cumple y "
+    "«Sin datos» si faltan datos" in busqueda._procesos_en_texto([{"nombre": "Solvencia", "activo": True, "resultados": {"si": "Aprobada", "no": "Revisión", "sin": "Sin datos", "alerta": "Con observaciones"}, "valoresFinales": [], "tipos": []}]))
 g = k.execute("SELECT TOP (1) caseId FROM nexus.searchQuestions ORDER BY questionId DESC").fetchone()[0]
 rev("la bitácora guarda desde qué expediente se preguntó", g == E_JUAN, str(g))
 with tablas.transaccion() as cur:

@@ -346,6 +346,35 @@ try:
         {"id": "operador-10", "type": "operador", "position": {"x": 3100, "y": 10}, "data": {"operador": "igual", "a": "ABC-123-D", "b": "abc123d", "ignorarEscritura": True}},
         {"id": "operador-11", "type": "operador", "position": {"x": 3400, "y": 10}, "data": {"operador": "igual", "a": "x", "b": "y", "ignorarEscritura": False}},
         {"id": "operador-12", "type": "operador", "position": {"x": 3700, "y": 10}, "data": {"operador": "distinto", "a": "x", "b": "y", "ignorarEscritura": True}},
+        # «Fechas con tolerancia» (NEX-646, 2026-12-10): guarda su `tolerancia` en días (0 si no trae); otro operador que la mande no la guarda.
+        {"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3, "c": "no va", "maximo": 5, "hoy": "2026-11-04"}},
+        {"id": "operador-14", "type": "operador", "position": {"x": 4300, "y": 10}, "data": {"operador": "fechas_tolerancia"}},
+        {"id": "operador-15", "type": "operador", "position": {"x": 4600, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 0}},
+        {"id": "operador-16", "type": "operador", "position": {"x": 4900, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 9999}},
+        {"id": "operador-17", "type": "operador", "position": {"x": 5200, "y": 10}, "data": {"operador": "igual", "a": "x", "b": "y", "tolerancia": 3}},
+        {"id": "operador-18", "type": "operador", "position": {"x": 5500, "y": 10}, "data": {"operador": "dias_entre", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3}},
+        # Las cuentas (NEX-647, 2026-12-10): sumar, restar, multiplicar, dividir y porcentaje. Se guardan como cualquier operador de dos entradas:
+        # sus dos muestras y nada más (ni el número que calcularon, ni `c`, ni la tolerancia, ni el máximo).
+        {"id": "operador-19", "type": "operador", "position": {"x": 5800, "y": 10}, "data": {"operador": "sumar", "a": "$1,000.10", "b": "2,000.20", "resultado": "3000.3", "c": "no va"}},
+        {"id": "operador-20", "type": "operador", "position": {"x": 6100, "y": 10}, "data": {"operador": "restar", "a": "12500000.50", "b": "8250000.25", "tolerancia": 3}},
+        {"id": "operador-21", "type": "operador", "position": {"x": 6400, "y": 10}, "data": {"operador": "multiplicar", "a": "3000.3", "b": "1.16", "maximo": 5, "unidad": "dias"}},
+        {"id": "operador-22", "type": "operador", "position": {"x": 6700, "y": 10}, "data": {"operador": "dividir", "a": "8250000.25", "b": "0", "ignorarEscritura": False}},
+        {"id": "operador-23", "type": "operador", "position": {"x": 7000, "y": 10}, "data": {"operador": "porcentaje", "nombre": "  10 % del contrato  "}},
+        # «Números con tolerancia» (NEX-648, 2026-12-10): guarda su `tolerancia` en % de la referencia (0 a 100, dos decimales; 0 si no trae).
+        {"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "a": "$109,333,200.00", "b": "$107,400,000.00", "tolerancia": 5, "c": "no va", "maximo": 5, "minimo": 50}},
+        {"id": "operador-25", "type": "operador", "position": {"x": 7600, "y": 10}, "data": {"operador": "numeros_tolerancia"}},
+        {"id": "operador-26", "type": "operador", "position": {"x": 7900, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 2.5}},
+        {"id": "operador-27", "type": "operador", "position": {"x": 8200, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 100}},
+        {"id": "operador-28", "type": "operador", "position": {"x": 8500, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 5.0}},
+        {"id": "operador-29", "type": "operador", "position": {"x": 8800, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 0.1 + 0.2}},
+        {"id": "operador-30", "type": "operador", "position": {"x": 9100, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": 99.99, "nombre": " RF-15 "}},
+        # «CLABE válida» (NEX-649): no tiene nada propio que guardar; lo que no es suyo (una tolerancia, un mínimo) no se guarda.
+        {"id": "operador-31", "type": "operador", "position": {"x": 9400, "y": 10}, "data": {"operador": "clabe", "a": "032 180 00011835971 9", "b": "", "tolerancia": 5, "minimo": 50, "c": "no va"}},
+        {"id": "operador-32", "type": "operador", "position": {"x": 9700, "y": 10}, "data": {"operador": "clabe", "nombre": " V-09 "}},
+        # «Alguna fila coincide» (NEX-651): sus tres muestras (filas, valor, «y también»), sus dos columnas tal cual y su casilla; nada de lo que no es suyo.
+        {"id": "operador-33", "type": "operador", "position": {"x": 10000, "y": 10}, "data": {"operador": "fila_coincide", "nombre": " V-03 ", "a": "LUIS PÉREZ | cónyuge\nEMILIO RAMÍREZ | hijo", "b": "LUIS PÉREZ", "c": "cónyuge", "columnaB": "Nombre completo", "columnaC": "Parentesco", "ignorarEscritura": True, "tolerancia": 5, "minimo": 50}},
+        {"id": "operador-34", "type": "operador", "position": {"x": 10300, "y": 10}, "data": {"operador": "fila_coincide", "columnaB": "  ", "columnaC": "", "ignorarEscritura": False}},
+        {"id": "operador-35", "type": "operador", "position": {"x": 10600, "y": 10}, "data": {"operador": "alguno", "a": "x", "b": "x", "columnaB": "Nombre completo", "ignorarEscritura": True, "c": "no va"}},
     ]
     listas["aristas"] += [cable("operador-2", "resultado", "operador-3", "a"), cable("constante-1", "valor", "operador-3", "b")]
     p5 = nuevo_id()
@@ -386,6 +415,48 @@ try:
         mal["nodos"] = mal["nodos"] + [{"id": "operador-10", "type": "operador", "position": {"x": 3100, "y": 10}, "data": {"operador": "igual", "ignorarEscritura": malo}}]
         r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
         rev(f"«Igual a» con la casilla en {que}: 400", r.status_code == 400 and "Igual a" in r.text, f"{r.status_code} {r.text[:160]}")
+    rev("«Fechas con tolerancia» guarda su tolerancia, y nada de lo que no es suyo (`c`, máximo, hoy)", datos_de("operador-13") == {"operador": "fechas_tolerancia", "a": "2026-09-19", "b": "2026-09-21", "tolerancia": 3}, str(datos_de("operador-13")))
+    rev("«Fechas con tolerancia» sin tolerancia guarda 0 (el mismo día)", datos_de("operador-14") == {"operador": "fechas_tolerancia", "a": "", "b": "", "tolerancia": 0}, str(datos_de("operador-14")))
+    rev("«Fechas con tolerancia» acepta los dos extremos: 0 y 9999", datos_de("operador-15")["tolerancia"] == 0 and datos_de("operador-16")["tolerancia"] == 9999, f"{datos_de('operador-15')} {datos_de('operador-16')}")
+    rev("la tolerancia se guarda como número entero, no como texto ni sí/no", type(datos_de("operador-13")["tolerancia"]) is int and type(datos_de("operador-14")["tolerancia"]) is int)
+    rev("otro operador que mande tolerancia no la guarda («Igual a», «Días entre fechas»)", datos_de("operador-17") == {"operador": "igual", "a": "x", "b": "y"} and datos_de("operador-18") == {"operador": "dias_entre", "a": "2026-09-19", "b": "2026-09-21"}, f"{datos_de('operador-17')} {datos_de('operador-18')}")
+    rev("las cuentas (NEX-647) se guardan con sus dos muestras y nada más: ni lo que calcularon, ni `c`, ni tolerancia, ni máximo, ni la casilla",
+        [datos_de(f"operador-{i}") for i in (19, 20, 21, 22)] == [
+            {"operador": "sumar", "a": "$1,000.10", "b": "2,000.20"}, {"operador": "restar", "a": "12500000.50", "b": "8250000.25"},
+            {"operador": "multiplicar", "a": "3000.3", "b": "1.16"}, {"operador": "dividir", "a": "8250000.25", "b": "0"}],
+        str([datos_de(f"operador-{i}") for i in (19, 20, 21, 22)]))
+    rev("«Porcentaje de» sin muestras las guarda vacías, con su nombre propio (NEX-613) limpio", datos_de("operador-23") == {"operador": "porcentaje", "nombre": "10 % del contrato", "a": "", "b": ""}, str(datos_de("operador-23")))
+    for que, malo in (("-1", -1), ("10000", 10000), ("decimales", 2.5), ("2.0 (número con punto)", 2.0), ("texto", "3"), ("true", True), ("false", False), ("null", None), ("una lista", [3])):
+        mal = proceso("Tolerancia mala")
+        mal["nodos"] = mal["nodos"] + [{"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": malo}}]
+        r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
+        rev(f"«Fechas con tolerancia» con tolerancia {que}: 400", r.status_code == 400 and "Fechas con tolerancia" in r.text and "0 a 9999" in r.text, f"{r.status_code} {r.text[:160]}")
+    rev("«Números con tolerancia» guarda su tolerancia, y nada de lo que no es suyo (`c`, máximo, mínimo)", datos_de("operador-24") == {"operador": "numeros_tolerancia", "a": "$109,333,200.00", "b": "$107,400,000.00", "tolerancia": 5}, str(datos_de("operador-24")))
+    rev("«Números con tolerancia» sin tolerancia guarda 0 (el mismo número)", datos_de("operador-25") == {"operador": "numeros_tolerancia", "a": "", "b": "", "tolerancia": 0}, str(datos_de("operador-25")))
+    rev("«Números con tolerancia» acepta decimales (2.5) y el tope (100)", datos_de("operador-26")["tolerancia"] == 2.5 and datos_de("operador-27")["tolerancia"] == 100, f"{datos_de('operador-26')} {datos_de('operador-27')}")
+    rev("«Números con tolerancia»: 5.0 se guarda como 5 (entero) y 0.1 + 0.2 como 0.3, sin ruido", datos_de("operador-28")["tolerancia"] == 5 and type(datos_de("operador-28")["tolerancia"]) is int and datos_de("operador-29")["tolerancia"] == 0.3 and type(datos_de("operador-25")["tolerancia"]) is int, f"{datos_de('operador-28')} {datos_de('operador-29')}")
+    rev("«Números con tolerancia» con 99.99 y nombre propio limpio", datos_de("operador-30") == {"operador": "numeros_tolerancia", "nombre": "RF-15", "a": "", "b": "", "tolerancia": 99.99}, str(datos_de("operador-30")))
+    rev("«CLABE válida» guarda su ejemplo tal cual (con espacios) y nada que no sea suyo", datos_de("operador-31") == {"operador": "clabe", "a": "032 180 00011835971 9", "b": ""}, str(datos_de("operador-31")))
+    rev("«CLABE válida» sin ejemplo y con nombre propio limpio", datos_de("operador-32") == {"operador": "clabe", "nombre": "V-09", "a": "", "b": ""}, str(datos_de("operador-32")))
+    rev("«Alguna fila coincide» guarda sus tres muestras, sus dos columnas y su casilla, y nada que no sea suyo",
+        datos_de("operador-33") == {"operador": "fila_coincide", "nombre": "V-03", "a": "LUIS PÉREZ | cónyuge\nEMILIO RAMÍREZ | hijo", "b": "LUIS PÉREZ", "c": "cónyuge", "ignorarEscritura": True, "columnaB": "Nombre completo", "columnaC": "Parentesco"},
+        str(datos_de("operador-33")))
+    rev("«Alguna fila coincide» sin columnas elegidas (o en blanco) ni casilla guarda solo sus muestras vacías", datos_de("operador-34") == {"operador": "fila_coincide", "a": "", "b": "", "c": ""}, str(datos_de("operador-34")))
+    rev("otro operador de listas que mande columnas, `c` o la casilla no los guarda", datos_de("operador-35") == {"operador": "alguno", "a": "x", "b": "x"}, str(datos_de("operador-35")))
+    for que, malo in (("una columna que no es texto", {"columnaB": 3}), ("una columna de 201 caracteres", {"columnaC": "x" * 201}), ("la casilla como texto", {"ignorarEscritura": "sí"})):
+        mal = proceso("Fila mala")
+        mal["nodos"] = mal["nodos"] + [{"id": "operador-33", "type": "operador", "position": {"x": 10000, "y": 10}, "data": {"operador": "fila_coincide", **malo}}]
+        r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
+        rev(f"«Alguna fila coincide» con {que}: 400", r.status_code == 400 and "Alguna fila coincide" in r.text, f"{r.status_code} {r.text[:160]}")
+        if "columna" in que:
+            # El mensaje concuerda en género: «El nombre de la columna … no es válido» (antes decía «La columna … no es válido»).
+            rev(f"con {que}, el mensaje dice «El nombre de la columna de «Alguna fila coincide» no es válido.»", r.json().get("detail") == "El nombre de la columna de «Alguna fila coincide» no es válido.", r.text[:160])
+    for que, malo in (("-1", -1), ("100.01", 100.01), ("101", 101), ("tres decimales", 2.555), ("texto", "5"), ("true", True), ("false", False), ("null", None), ("una lista", [5])):
+        mal = proceso("Tolerancia en porcentaje mala")
+        mal["nodos"] = mal["nodos"] + [{"id": "operador-24", "type": "operador", "position": {"x": 7300, "y": 10}, "data": {"operador": "numeros_tolerancia", "tolerancia": malo}}]
+        r = guardar(a_admin, org_a, nuevo_id(), mal, 0)
+        rev(f"«Números con tolerancia» con tolerancia {que}: 400", r.status_code == 400 and "Números con tolerancia" in r.text and "0 a 100" in r.text, f"{r.status_code} {r.text[:160]}")
+    rev("«Fechas con tolerancia» sigue sin aceptar decimales aunque «Números con tolerancia» sí (2.5 en días: 400)", guardar(a_admin, org_a, nuevo_id(), {**proceso("Días con decimales"), "nodos": proceso("x")["nodos"] + [{"id": "operador-13", "type": "operador", "position": {"x": 4000, "y": 10}, "data": {"operador": "fechas_tolerancia", "tolerancia": 2.5}}]}, 0).status_code == 400)
     rev("los cables del valor fijo y del resultado se guardan", {(a["source"], a["sourceHandle"]) for a in d["aristas"]} >= {("operador-2", "resultado"), ("constante-1", "valor")})
     n = proceso("x")
     n["nodos"][2]["data"]["a"] = "x" * 5000
@@ -480,6 +551,35 @@ try:
         nodo["data"][caso] = "   "
         vacio["nodos"].append(nodo)
         rev(f"la palabra «{caso}» en blanco: no se guarda", guardar(a_admin, org_a, nuevo_id(), vacio, 0).status_code == 400)
+    # NEX-650 «BS-25»: la cuarta palabra, «alerta», es opcional: se guarda solo si viene, y si viene tiene que ser una palabra.
+    con_alerta = proceso("Resultado con alerta")
+    nodo = nodo_resultado()
+    nodo["data"]["alerta"] = "  Aprobada con observaciones "
+    con_alerta["nodos"].append(nodo)
+    con_alerta["aristas"].append(cable("operador-1", "resultado", "resultado-final", "alerta"))
+    r = guardar(a_admin, org_a, nuevo_id(), con_alerta, 0)
+    guardado = next((n for n in r.json()["datos"]["nodos"] if n["id"] == "resultado-final"), {}) if r.status_code == 200 else {}
+    rev(
+        "NEX-650: un Resultado con palabra de «alerta» la guarda tal cual, con su cable a la entrada «alerta»",
+        r.status_code == 200
+        and guardado.get("data", {}).get("alerta") == "  Aprobada con observaciones "
+        and any(a["targetHandle"] == "alerta" for a in r.json()["datos"]["aristas"]),
+        r.text[:200],
+    )
+    sin_alerta = proceso("Resultado sin alerta")
+    sin_alerta["nodos"].append(nodo_resultado())
+    r = guardar(a_admin, org_a, nuevo_id(), sin_alerta, 0)
+    rev(
+        "NEX-650: un Resultado sin «alerta» se guarda como antes (no se le agrega la llave)",
+        r.status_code == 200 and set(next(n for n in r.json()["datos"]["nodos"] if n["id"] == "resultado-final")["data"]) == {"si", "no", "sin"},
+        r.text[:200],
+    )
+    for mala_alerta, que in (("   ", "en blanco"), ("a" * 61, "de 61 caracteres"), (7, "que no es texto"), (None, "nula")):
+        malo = proceso("Alerta mala")
+        nodo = nodo_resultado()
+        nodo["data"]["alerta"] = mala_alerta
+        malo["nodos"].append(nodo)
+        rev(f"NEX-650: la palabra «alerta» {que}: no se guarda", guardar(a_admin, org_a, nuevo_id(), malo, 0).status_code == 400)
     mala = proceso("Palabra que no es texto")
     mala["nodos"].append(nodo_resultado(si=7))
     rev("una palabra del resultado que no es texto: no se guarda", guardar(a_admin, org_a, nuevo_id(), mala, 0).status_code == 400)

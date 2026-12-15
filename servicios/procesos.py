@@ -6,9 +6,16 @@ Un proceso es un conjunto de reglas y corre sobre un EXPEDIENTE (un conjunto de 
 documentales de la organización son sus entradas (nodos de tipo `tipo-documental`: lo que se dibuja ahí es la declaración de qué documentos
 necesita el proceso del expediente), las reglas son operadores (nodos de tipo
 `operador`: igual (con su casilla `ignorarEscritura`, NEX-579, que solo se guarda si está activada), distinto, contiene, parecido (con su `minimo`, en %), mayor, mayor_igual, menor, menor_igual, entre (el único con TRES entradas:
-valor, desde y hasta; su tercera muestra va en `c`); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
-entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; existe, que
-pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; y, o, no, implica),
+valor, desde y hasta; su tercera muestra va en `c`); numeros_tolerancia (NEX-648, 2026-12-10), que pasa si el valor (`a`) se aleja de la referencia (`b`),
+como máximo, su `tolerancia` en porcentaje de la referencia (de 0 a 100 con dos decimales; 0 si no trae: el mismo número); antiguedad (una fecha contra hoy, con su `maximo` y su `unidad`: dias, meses o anios); dias_entre (NEX-645, 2026-12-10), que
+entrega los días que hay de una fecha (`a`, «Desde») a otra (`b`, «Hasta»): un número, para compararlo después; fechas_tolerancia (NEX-646, 2026-12-10), que pasa si
+dos fechas (`a` y `b`) coinciden o se llevan, como máximo, los días de su `tolerancia` (0 si no trae: el mismo día); sumar, restar, multiplicar, dividir y
+porcentaje (NEX-647, 2026-12-10), las CUENTAS: operan dos números (`a` y `b`; en porcentaje, `a` es el porcentaje y `b` el valor del que se saca) y entregan
+un número, para compararlo después o encadenarlo a otra cuenta; cantidad, suma, alguno, todos y unicos, que trabajan con LISTAS; fila_coincide (NEX-651,
+2026-12-10), que recibe las FILAS de un grupo que se repite (`a`) y pasa si alguna trae el valor de `b` en su columna `columnaB` y, si tiene cable en
+`c` (opcional), también ese valor en su columna `columnaC`, en la misma fila (con la casilla `ignorarEscritura`, como «igual»); existe, que
+pregunta si el expediente trae un documento; tiene_valor (NEX-643, 2026-12-08), que pasa si el dato que le llega viene lleno; clabe (NEX-649, 2026-12-10), que pasa si
+el texto que le llega (`a`) es una CLABE de 18 dígitos con su dígito verificador correcto (no guarda nada propio); y, o, no, implica),
 un `constante` es un valor fijo que se escribe en el lienzo (por ejemplo el «2» de «más de 2 socios») y los cables llevan un campo,
 el documento entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o el resultado de una regla a la entrada
 de un operador. Para «existe», la muestra `a` es el ejemplo elegido (`si` o `no`).
@@ -17,8 +24,11 @@ Desde el 2026-11-03 el lienzo tiene dos nodos FINALES, los que dicen qué entreg
 no se compara más y que pertenecerá a un listado de valores finales de la corrida»): `valor-final` (un dato que entra a esa lista con su
 `nombre`; recibe un campo, una lista, un valor fijo, un número calculado o el pasa / no pasa de una regla) y `resultado-final` (la palabra con
 la que termina el proceso: recibe una regla y guarda tres textos libres, `si`, `no` y `sin`, para cuando la regla pasa, no pasa o no se puede
-evaluar por falta de datos; «Aprobado», «Certificado»…). Un proceso tiene a lo más UN `resultado-final`. Ninguno de los dos entrega nada a otro
-nodo: solo reciben cable.
+evaluar por falta de datos; «Aprobado», «Certificado»…). Desde el 2026-12-10 (NEX-650 «BS-25») puede traer una cuarta, `alerta`, para cuando la
+regla pasa pero la que llega a su segunda entrada («Alerta», el punto `alerta`) no; solo la traen los que la usan. Un proceso tiene a lo más UN `resultado-final`. Ninguno de los dos entrega nada a otro
+nodo: solo reciben cable. Desde el 2026-12-14 (HU 7 de HITL, NEX-624) el Resultado puede marcar salidas que «Requieren decisión humana»: `decidir`, la
+lista de casos marcados (`si`, `no`, `sin`, `alerta`). Una ejecución que termina en una de ellas deja el expediente «Por decidir» (ver
+`servicios/ejecuciones.py`). Solo la traen los que marcan algo: un Resultado sin marcas se guarda igual que antes.
 
 Guardado, un proceso es su `nombre`, su `descripcion` y el dibujo: `nodos` y `aristas`. Es lo mismo que maneja el lienzo del
 front, así que el back lo trata como una caja y NO interpreta las reglas: no sabe qué es «igual» ni qué campo es de qué tipo
@@ -80,6 +90,11 @@ FAMILIAS = ("texto", "numero", "fecha", "booleano")
 #: Las tres palabras con las que puede terminar un proceso (nodo `resultado-final`): cuando la condición que le llega se cumple (`si`), no se
 #: cumple (`no`) o no se puede evaluar por falta de datos (`sin`). Son texto libre de la organización («Aprobado», «Certificado»…).
 CASOS_DEL_RESULTADO = ("si", "no", "sin")
+#: Desde el 2026-12-10 (NEX-650 «BS-25») un cuarto caso, OPCIONAL: `alerta`, cuando la condición se cumple pero la regla que llega a la entrada
+#: «Alerta» del Resultado no se cumple (o le faltan datos). Su palabra solo la traen los procesos que la usan.
+CASO_ALERTA = "alerta"
+#: HU 7 de HITL (NEX-624): los casos que una salida marcada «Requiere decisión humana» puede ser (`decidir` del nodo Resultado).
+CASOS_DECIDIBLES = (*CASOS_DEL_RESULTADO, CASO_ALERTA)
 
 #: Topes. Un proceso normal tiene unas decenas de nodos; esto es para que un cliente descontrolado no llene el disco.
 MAX_NODOS = 300
@@ -97,7 +112,13 @@ TOPE_BYTES = 1_000_000
 MINIMO_PARECIDO = 90
 #: Los operadores con una TERCERA entrada, cuya muestra va en `c` (2026-11-10: «Entre» = valor, desde y hasta). Solo ellos la guardan; los demás
 #: siguen guardándose con `a` y `b`, como el lienzo (`usaTerceraEntrada` en reglas.ts del front).
-OPERADORES_CON_TERCERA_ENTRADA = frozenset({"entre"})
+OPERADORES_CON_TERCERA_ENTRADA = frozenset({"entre", "fila_coincide"})
+#: Los operadores con la casilla «Ignorar mayúsculas, acentos, guiones y espacios» (`ignorarEscritura`): «Igual a» (NEX-579) y «Alguna fila coincide»
+#: (NEX-651), que compara cada valor con su columna como lo haría «Igual a».
+OPERADORES_CON_IGNORAR_ESCRITURA = frozenset({"igual", "fila_coincide"})
+#: «Alguna fila coincide» (NEX-651 «BS-26», 2026-12-10): el nombre de la columna del grupo con que se compara cada valor (`columnaB` para «Valor»,
+#: `columnaC` para «Y también»). Es el nombre del subcampo como está en la biblioteca; se guarda solo si se eligió.
+MAX_COLUMNA = 200
 #: «Antigüedad contra hoy» (2026-11-10): pasa si la fecha tiene como máximo `maximo` días, meses o años (`unidad`) contados hasta hoy. Sin ellos, 3
 #: meses, como el lienzo (`MAXIMO_ANTIGUEDAD` y `UNIDAD_ANTIGUEDAD` en reglas.ts). La fecha de «hoy» con que se prueba en el lienzo NO se guarda: una
 #: ejecución usa la del día en que corre.
@@ -105,6 +126,15 @@ MAXIMO_ANTIGUEDAD = 3
 TOPE_MAXIMO_ANTIGUEDAD = 9999
 UNIDAD_ANTIGUEDAD = "meses"
 UNIDADES_DE_TIEMPO = ("dias", "meses", "anios")
+#: «Fechas con tolerancia» (NEX-646 «BS-21», 2026-12-10): pasa si las dos fechas coinciden o se llevan, como máximo, `tolerancia` días, sin importar
+#: cuál va primero. Sin ella, 0 (el mismo día, lo más estricto), como el lienzo (`TOLERANCIA_FECHAS` y `TOPE_TOLERANCIA_FECHAS` en reglas.ts).
+TOLERANCIA_FECHAS = 0
+TOPE_TOLERANCIA_FECHAS = 9999
+#: «Números con tolerancia» (NEX-648 «BS-23», 2026-12-10): pasa si el valor se aleja de la referencia, como máximo, `tolerancia` % de la referencia (con
+#: 5, de 95 a 105 contra 100). Un porcentaje de 0 a 100 con dos decimales como mucho; sin él, 0 (el mismo número), como el lienzo (`TOLERANCIA_NUMEROS`
+#: y `TOPE_TOLERANCIA_NUMEROS` en reglas.ts).
+TOLERANCIA_NUMEROS = 0
+TOPE_TOLERANCIA_NUMEROS = 100
 
 #: Lo que NO se acepta dentro de `datos`: lo pone el servidor.
 _RESERVADAS = frozenset({"revision", "creadoPor", "creadoEn", "modificadoPor", "modificadoEn", "tenant", "meta"})
@@ -217,6 +247,17 @@ def _nodo(n: object) -> dict:
     elif n["type"] == "resultado-final":
         for caso in CASOS_DEL_RESULTADO:
             limpio_datos[caso] = _texto(datos.get(caso), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
+        # NEX-650 «BS-25»: la palabra de «alerta» (la condición se cumple, pero la regla conectada a la entrada «Alerta» no). Es opcional y se guarda
+        # SOLO si viene, como la manda el lienzo (cuando esa entrada tiene cable o la palabra no es la de siempre): un Resultado de antes se guarda igual.
+        if "alerta" in datos:
+            limpio_datos["alerta"] = _texto(datos.get("alerta"), "Una palabra del resultado", MAX_TEXTO_RESULTADO)
+        # HU 7 de HITL (NEX-624): las salidas marcadas «Requiere decisión humana». Se guarda SOLO si marca alguna, en el orden de los casos y sin repetir.
+        if "decidir" in datos and datos.get("decidir") is not None:
+            marcadas = datos.get("decidir")
+            if not isinstance(marcadas, list) or not all(isinstance(c, str) and c in CASOS_DECIDIBLES for c in marcadas):
+                raise ProcesoInvalido("Las salidas que requieren decisión humana no son válidas.")
+            if marcadas:
+                limpio_datos["decidir"] = [c for c in CASOS_DECIDIBLES if c in marcadas]
     else:
         limpio_datos["operador"] = _texto(datos.get("operador"), "El operador de un nodo", 40)
         # NEX-613: el nombre de negocio de la regla («Vigencia de la INE»). Se guarda SOLO si tiene algo (sin espacios de más), para que una regla
@@ -229,14 +270,22 @@ def _nodo(n: object) -> dict:
         limpio_datos["b"] = _texto(datos.get("b", ""), "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
         if limpio_datos["operador"] in OPERADORES_CON_TERCERA_ENTRADA:
             limpio_datos["c"] = _texto(datos.get("c", ""), "Un valor de ejemplo", MAX_MUESTRA, obligatorio=False)
-        if limpio_datos["operador"] == "igual":
-            # «Igual a» (NEX-579, 2026-11-20): la casilla «Ignorar mayúsculas, acentos, guiones y espacios». Sí o no; se guarda SOLO activada, como la
-            # manda el lienzo (`serializarDibujo`), para que un «Igual a» de antes se guarde exactamente igual que antes.
+        if limpio_datos["operador"] in OPERADORES_CON_IGNORAR_ESCRITURA:
+            # «Igual a» (NEX-579, 2026-11-20) y «Alguna fila coincide» (NEX-651): la casilla «Ignorar mayúsculas, acentos, guiones y espacios». Sí o no;
+            # se guarda SOLO activada, como la manda el lienzo (`serializarDibujo`), para que un «Igual a» de antes se guarde exactamente igual que antes.
             ignorar = datos.get("ignorarEscritura", False)
             if not isinstance(ignorar, bool):
-                raise ProcesoInvalido("La casilla «Ignorar mayúsculas, acentos, guiones y espacios» de «Igual a» debe ser sí o no.")
+                cual = "Igual a" if limpio_datos["operador"] == "igual" else "Alguna fila coincide"
+                raise ProcesoInvalido(f"La casilla «Ignorar mayúsculas, acentos, guiones y espacios» de «{cual}» debe ser sí o no.")
             if ignorar:
                 limpio_datos["ignorarEscritura"] = True
+        if limpio_datos["operador"] == "fila_coincide":
+            # «Alguna fila coincide» (NEX-651): con qué columna del grupo se compara cada valor. Sin elegir, no se guarda (la regla queda incompleta).
+            for llave in ("columnaB", "columnaC"):
+                # Tal cual (sin juntar espacios): es el nombre del subcampo y el lienzo lo busca exacto entre las columnas del grupo.
+                columna = _texto(datos.get(llave, ""), "El nombre de la columna de «Alguna fila coincide»", MAX_COLUMNA, obligatorio=False)
+                if columna.strip():
+                    limpio_datos[llave] = columna
         if limpio_datos["operador"] == "parecido":
             # «Parecido a» (2026-11-10): el porcentaje mínimo de parecido para que pase. Sin él, el de siempre.
             minimo = datos.get("minimo", MINIMO_PARECIDO)
@@ -252,6 +301,29 @@ def _nodo(n: object) -> dict:
                 raise ProcesoInvalido("La unidad de «Antigüedad contra hoy» debe ser días, meses o años.")
             limpio_datos["maximo"] = maximo
             limpio_datos["unidad"] = unidad
+        if limpio_datos["operador"] == "fechas_tolerancia":
+            # «Fechas con tolerancia» (NEX-646): los días que pueden llevarse las dos fechas. Es parte de la regla, así que se guarda siempre (0 si no
+            # trae); sin esto el servidor la descartaría, como hace con lo demás que no conoce, y la regla volvería a exigir el mismo día al reabrirla.
+            tolerancia = datos.get("tolerancia", TOLERANCIA_FECHAS)
+            if isinstance(tolerancia, bool) or not isinstance(tolerancia, int) or not 0 <= tolerancia <= TOPE_TOLERANCIA_FECHAS:
+                raise ProcesoInvalido(f"La tolerancia de «Fechas con tolerancia» debe ser un número entero de 0 a {TOPE_TOLERANCIA_FECHAS} días.")
+            limpio_datos["tolerancia"] = tolerancia
+        if limpio_datos["operador"] == "numeros_tolerancia":
+            # «Números con tolerancia» (NEX-648): el porcentaje de la referencia que puede alejarse el valor. Como en las fechas, se guarda siempre (0 si no
+            # trae). Admite dos decimales (2.5 %); se guarda redondeado a ellos y sin «.0» de más (5, no 5.0), que es como lo escribe el lienzo.
+            tolerancia = datos.get("tolerancia", TOLERANCIA_NUMEROS)
+            if (
+                isinstance(tolerancia, bool)
+                or not isinstance(tolerancia, (int, float))
+                or not math.isfinite(tolerancia)
+                or not 0 <= tolerancia <= TOPE_TOLERANCIA_NUMEROS
+                or abs(tolerancia * 100 - round(tolerancia * 100)) >= 1e-6
+            ):
+                raise ProcesoInvalido(
+                    f"La tolerancia de «Números con tolerancia» debe ser un porcentaje de 0 a {TOPE_TOLERANCIA_NUMEROS}, con dos decimales como mucho."
+                )
+            centesimas = round(tolerancia * 100)
+            limpio_datos["tolerancia"] = centesimas // 100 if centesimas % 100 == 0 else centesimas / 100
     return {
         "id": nodo_id,
         "type": n["type"],

@@ -26,7 +26,7 @@ oráculo. Este módulo hace las tres cosas que sí son del back:
 `listar` filtra por fecha, proceso, estado y persona (y, desde antes, por expediente). Los filtros se combinan con Y; dentro de uno de lista (proceso,
 persona, caso) basta con que la ejecución cumpla UNO. `desde` incluye el instante y `hasta` NO lo incluye: quien arma el rango (la pantalla) piensa en
 días de SU hora local, del inicio del primer día al inicio del día siguiente al último, y así no importa a cuántas horas de UTC esté. El «estado» es el
-caso con el que terminó (`si`, `no` o `sin`): las palabras del Resultado las escribe cada organización, el caso es lo que no cambia. Qué se puede elegir
+caso con el que terminó (`si`, `no`, `sin` o, desde la 0028, `alerta`): las palabras del Resultado las escribe cada organización, el caso es lo que no cambia. Qué se puede elegir
 lo dice `opciones_de_filtro`, y sale de lo que ESTÁ en el historial y no del catálogo vivo: un proceso borrado, o alguien que ya no está, siguen en la foto
 y se pueden filtrar. El filtro por expediente virtual se quitó con los virtuales (2026-11-05).
 
@@ -53,6 +53,23 @@ Lo extraído se guarda con los nombres de Google (`ano_de_registro`, `socios[2].
 `socios.nombre`). `esquema.nombres_en_google` los une con la misma regla con que se armó el esquema. `preparar` entrega los valores por el nombre de la
 biblioteca, que es el que usa el motor.
 
+## Con dudas pendientes y desactualizadas (HU 6 de HITL, NEX-623, migración 0033)
+
+Una ejecución guarda cuántos documentos del expediente pedían revisión al correrse (`processRuns.unreviewedCount`, de `detalle.sinRevisar`, que arma
+el BFF con la misma regla que cuenta «Con dudas · N») y qué documentos USÓ (`processRunDocuments`, de su evidencia). Al leerla, `sinRevisar` dice
+cuántos eran (`null` en las de antes de la 0033) y `desactualizada` dice si alguno de los documentos que usó se corrigió, se volvió a procesar o a
+clasificar, o salió del expediente DESPUÉS de correrse: `{documentos: [{id, nombre, cambio, en}]}`, el cambio más reciente de cada uno. Se calcula
+al leer; la foto no cambia. Un «Está bien» no la desactualiza: no cambia ningún valor.
+
+## Decidir sobre el resultado (HU 7 de HITL, NEX-624, migración 0034)
+
+El nodo Resultado puede marcar salidas que «Requieren decisión humana» (`decidir`, la lista de casos marcados; ver `servicios/procesos.py`). Una
+ejecución que termina en una de ellas guarda `processRuns.decisionRequired` (con el dibujo que tenía el proceso al correrse) y, mientras nadie decida,
+está «Por decidir»: `porDecidir` en el resumen, y el expediente la cuenta si es la más reciente de ese proceso en él (`expedientes_sql`). `decidir` guarda
+UNA decisión por ejecución (`processRunDecisions`): el resultado final, elegido entre las salidas del propio proceso (las de su foto, `definitionJson`),
+que no puede ser una marcada ni la original, con su justificación, quién y cuándo. Si la ejecución no pedía decisión es un «cuestionamiento» y queda
+registrado igual. La foto no cambia: `resultado` sigue siendo el original y `decision` dice el final. Decidir es de `roles.PUEDEN_DECIDIR`.
+
 Solo SQL (decisión del 2026-10-28): sin base, escribir y leer levantan `SinBase`.
 """
 
@@ -66,7 +83,18 @@ from config import SQLSERVER_HOST
 from servicios import datos_extraidos, esquema, expedientes, procesos, tipos_documentales
 from servicios.tipos_documentales_comun import momento
 
-CASOS = ("si", "no", "sin")
+#: Cómo puede terminar una ejecución. `alerta` (NEX-650 «BS-25», migración 0028): la condición del Resultado se cumplió pero la regla de su entrada
+#: «Alerta» no; es una ejecución completa, como `si` y `no`.
+CASOS = ("si", "no", "sin", "alerta")
+#: La palabra de `alerta` cuando el proceso no guardó otra (`TEXTOS_DEL_RESULTADO.alerta` en `reglas.ts` del front).
+PALABRA_ALERTA_POR_OMISION = "Alerta"
+
+
+def _tiene_entrada_alerta(datos: dict, resultado_id: Any) -> bool:
+    """¿Le llega un cable al punto «alerta» del Resultado? Sin él, un proceso no puede terminar con alerta (NEX-650)."""
+    return any(
+        isinstance(a, dict) and a.get("target") == resultado_id and a.get("targetHandle") == "alerta" for a in datos.get("aristas") or []
+    )
 FORMAS_FINAL = ("valor", "lista", "veredicto")
 FAMILIAS = ("texto", "numero", "fecha", "booleano")
 ESTADOS_FINAL = ("listo", "sin_valores", "sin_conexion")
@@ -84,6 +112,10 @@ LIMITE_POR_OMISION = 50
 LIMITE_MAXIMO = 200
 #: Cuántos valores acepta cada filtro de lista (proceso, persona, caso): un tope contra peticiones absurdas (SQL Server admite 2100 parámetros por consulta).
 MAX_FILTROS = 50
+#: Cuántos documentos usados (y sin revisar) se anotan por ejecución: uno por tipo documental del proceso, muy por debajo de esto.
+MAX_USADOS = 500
+#: Lo que cabe en la justificación de una decisión (HU 7 de HITL).
+MAX_JUSTIFICACION = 1000
 
 
 class SinBase(RuntimeError):
@@ -108,6 +140,14 @@ class NoSePuedeEjecutar(ValueError):
 
 class EjecucionInvalida(ValueError):
     """Lo que llegó para guardar no es una ejecución guardable."""
+
+
+class YaDecidida(Exception):
+    """La ejecución ya tiene una decisión: es historial y no se cambia."""
+
+
+class DecisionInvalida(ValueError):
+    """Lo que llegó no es una decisión que se pueda guardar (un resultado que no es del proceso, el mismo que ya tenía, sin justificación…)."""
 
 
 class Conflicto(Exception):
@@ -138,15 +178,25 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
 
     `campos` son los campos del tipo (como están en la biblioteca) y `hechos` los `campos` de `datos_extraidos.de_documento` (`ruta`, `registro`,
     `valor`, `confianza`, `pagina`). Cada punto trae `forma` (`valor`: uno solo; `lista`: varios, en el orden del documento; `filas`: las filas de
-    un grupo que se repite, de las que solo importa cuántas son), sus `valores` como texto, la `confianza` más baja y la `pagina` de la primera.
-    Un campo que el documento no trae queda con `valores` vacío: la regla que lo use dirá «sin valores»."""
+    un grupo que se repite, con sus números en `valores` y, desde NEX-651, lo que trae cada una por columna en `filas`), sus `valores` como texto, la
+    `confianza` más baja y la `pagina` de la primera.
+    Un campo que el documento no trae queda con `valores` vacío: la regla que lo use dirá «sin valores».
+
+    HU 5 de HITL (NEX-622): un punto lleva además `enDuda: True` si alguno de sus campos (con valor o sin él) sigue pidiendo revisión: la extracción lo
+    leyó sin valor o con poca confianza (`pideRevision`) y nadie lo ha revisado desde entonces (`revision`). Así la ejecución puede decir por qué faltó."""
     nombres = esquema.nombres_en_google(campos)
     por_ruta = {h["ruta"]: h for h in hechos}
 
-    def resumir(forma: str, usados: list[dict], valores: list[str]) -> dict:
+    def pendiente(h: dict | None) -> bool:
+        return h is not None and bool(h.get("pideRevision")) and not h.get("revision")
+
+    def resumir(forma: str, usados: list[dict], valores: list[str], revisar: list[dict | None] | None = None) -> dict:
         confianzas = [h["confianza"] for h in usados if h.get("confianza") is not None]
         paginas = [h["pagina"] for h in usados if h.get("pagina") is not None]
-        return {"forma": forma, "valores": valores, "confianza": min(confianzas) if confianzas else None, "pagina": paginas[0] if paginas else None}
+        salida = {"forma": forma, "valores": valores, "confianza": min(confianzas) if confianzas else None, "pagina": paginas[0] if paginas else None}
+        if any(pendiente(h) for h in (revisar if revisar is not None else usados)):
+            salida["enDuda"] = True
+        return salida
 
     def con_valor(h: dict | None) -> bool:
         return h is not None and h.get("valor") is not None
@@ -164,31 +214,44 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
             if multiple:
                 # Una fila existe si Document AI devolvió ALGO de ella (aunque algún subcampo haya quedado ausente).
                 filas = sorted({h["registro"] for h in hechos if h.get("registro") and h["ruta"].startswith(f"{grupo}[")})
-                salida[punto] = resumir("filas", [], [str(i) for i in filas])
+                salida[punto] = resumir("filas", [], [str(i) for i in filas], [h for h in hechos if h["ruta"].startswith(f"{grupo}[")])
+                # NEX-651 «BS-26»: lo que trae CADA fila, por el nombre de su columna (el del subcampo en la biblioteca; `None` si esa fila no lo
+                # trae). Lo usa «Alguna fila coincide», que compara valores en la MISMA fila: las listas de las columnas no sirven para eso porque se
+                # saltan lo que falta y pierden de qué fila es cada valor.
+                salida[punto]["filas"] = [
+                    {
+                        s.get("nombre", ""): (por_ruta[ruta]["valor"] if con_valor(por_ruta.get(ruta := f"{grupo}[{i}].{nombres[clave][1]}")) else None)
+                        for clave, s in subs
+                    }
+                    for i in filas
+                ]
                 for clave, _ in subs:
                     hijo = nombres[clave][1]
                     usados = [por_ruta[f"{grupo}[{i}].{hijo}"] for i in filas if con_valor(por_ruta.get(f"{grupo}[{i}].{hijo}"))]
-                    salida[clave] = resumir("lista", usados, [h["valor"] for h in usados])
+                    salida[clave] = resumir("lista", usados, [h["valor"] for h in usados], [por_ruta.get(f"{grupo}[{i}].{hijo}") for i in filas])
             else:
                 for clave, _ in subs:
                     h = por_ruta.get(f"{grupo}.{nombres[clave][1]}")
-                    salida[clave] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [])
+                    salida[clave] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [], [h])
         elif multiple:
             usados = sorted(
                 (h for r, h in por_ruta.items() if con_valor(h) and r.startswith(f"{grupo}[") and r.endswith("]") and r[len(grupo) + 1 : -1].isdigit()),
                 key=lambda h: h.get("registro") or 0,
             )
-            salida[punto] = resumir("lista", usados, [h["valor"] for h in usados])
+            todos = [h for r, h in por_ruta.items() if r.startswith(f"{grupo}[") and r.endswith("]") and r[len(grupo) + 1 : -1].isdigit()]
+            salida[punto] = resumir("lista", usados, [h["valor"] for h in usados], todos)
         else:
             h = por_ruta.get(grupo)
-            salida[punto] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [])
+            salida[punto] = resumir("valor", [h] if con_valor(h) else [], [h["valor"]] if con_valor(h) else [], [h])
     return salida
 
 
 def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
     """Todo lo que una ejecución necesita (ver el docstring del módulo): `expediente`, `proceso` (con su dibujo completo y su revisión), `tipos` (los tipos
     documentales que usa, con sus campos), `documentos` (por cada tipo: los documentos del EXPEDIENTE que lo cubren y, si es uno solo, sus valores) y
-    `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos).
+    `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos). Un tipo que admite varios documentos por expediente (HU 4 de HITL)
+    nunca es duplicado: se usa el que entró más recientemente, va primero en `encontrados` y su id va en `usado`. El documento que se usa trae además
+    su `estado` (HU 5 de HITL: el de la verificación, `None` si nunca se extrajo) y sus valores, `enDuda` en los puntos que siguen pidiendo revisión.
 
     Levanta `NoEncontrado` (el expediente o el proceso no son de la organización) o `NoSePuedeEjecutar` (inactivo, sin Resultado o con el Resultado sin
     regla). Con duplicados NO levanta nada: los entrega, y quien ejecuta decide no seguir (la pantalla los enseña)."""
@@ -243,11 +306,22 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
             if (d["tipoDocumental"] or {}).get("id") == tipo_id
         ]
         valores = None
-        if len(encontrados) == 1:
-            valores = _valores_de(campos, datos_extraidos.de_documento(tenant, encontrados[0]["id"])["campos"])
+        varios = len(encontrados) >= 2 and tipos_documentales.admite_varios(tipo)
+        if varios:
+            # HU 4 de HITL (NEX-621): un tipo que ADMITE VARIOS documentos por expediente no es «repetido»: el proceso toma el que entró al expediente
+            # más recientemente (el expediente los da en el orden en que entraron) y lo pone PRIMERO, que es el que la ejecución anota como evidencia.
+            encontrados = [encontrados[-1], *encontrados[:-1]]
+        if len(encontrados) == 1 or varios:
+            leido = datos_extraidos.de_documento(tenant, encontrados[0]["id"])
+            valores = _valores_de(campos, leido["campos"])
+            # HU 5 de HITL (NEX-622): el estado del documento que se usa (`requiere_verificacion`, `no_se_pudo_leer`…; `None` si nunca se extrajo), para
+            # que la ejecución diga por qué le faltó un dato: no se pudo leer, todavía no se lee, está en duda o el documento no lo trae.
+            encontrados[0] = {**encontrados[0], "estado": (leido.get("verificacion") or {}).get("estado")}
         elif len(encontrados) >= 2:
             duplicados.append({"tipoId": tipo_id, "tipoNombre": nombre, "documentos": [{"id": e["id"], "nombre": e["nombre"]} for e in encontrados]})
-        por_tipo.append({"tipoId": tipo_id, "tipoNombre": nombre, "encontrados": encontrados, "valores": valores})
+        por_tipo.append(
+            {"tipoId": tipo_id, "tipoNombre": nombre, "encontrados": encontrados, "valores": valores, **({"usado": encontrados[0]["id"]} if varios else {})}
+        )
 
     return {
         "expediente": {"id": expediente["id"], "nombre": expediente["nombre"]},
@@ -364,8 +438,14 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
     caso = resultado["caso"]
     texto = _texto(resultado.get("texto"), "La palabra del resultado", MAX_TEXTO_RESULTADO).strip()
     nodos_resultado = _nodos(datos, "resultado-final")
-    if len(nodos_resultado) != 1 or (nodos_resultado[0].get("data") or {}).get(caso) != texto:
+    palabra = (nodos_resultado[0].get("data") or {}).get(caso) if len(nodos_resultado) == 1 else None
+    if caso == "alerta" and palabra is None and len(nodos_resultado) == 1 and _tiene_entrada_alerta(datos, nodos_resultado[0].get("id")):
+        # NEX-650: un Resultado con cable a «Alerta» pero sin su palabra guardada (llegó así por la API; el lienzo siempre la guarda) dice la de siempre.
+        palabra = PALABRA_ALERTA_POR_OMISION
+    if palabra is None or palabra.strip() != texto:
         raise EjecucionInvalida("La palabra del resultado no es la que el proceso tiene para ese caso.")
+    # HU 7 de HITL (0034): ¿terminó en una salida que el proceso marcó «Requiere decisión humana»?
+    requiere_decision = caso in _marcadas(datos)
 
     ids_finales = {n["id"] for n in _nodos(datos, "valor-final")}
     crudos = entrada.get("valoresFinales")
@@ -377,6 +457,8 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
     detalle = entrada.get("detalle")
     if not isinstance(detalle, dict):
         raise EjecucionInvalida("El detalle de la ejecución no es válido.")
+    sin_revisar = _sin_revisar(detalle.get("sinRevisar"))
+    usados = sorted({e["documentoId"] for e in detalle.get("evidencia") or [] if isinstance(e, dict) and isinstance(e.get("documentoId"), str)})[:MAX_USADOS]
     detalle_json = json.dumps(detalle, ensure_ascii=False)
     if len(detalle_json.encode("utf-8")) > MAX_DETALLE_BYTES:
         raise EjecucionInvalida("El detalle de la ejecución es demasiado grande.")
@@ -388,12 +470,20 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
         # y lo que exige `CK_processRuns_virtual` para una corrida sin virtual.
         cur.execute(
             "INSERT INTO nexus.processRuns (publicId, tenant, caseId, caseName, processId, processName, "
-            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy) OUTPUT INSERTED.processRunId "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy, unreviewedCount, decisionRequired) "
+            "OUTPUT INSERTED.processRunId VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             publico, tenant, expediente["id"], expediente["nombre"],
             proceso["id"], datos["nombre"], proceso["revision"], caso, texto, "incompleta" if caso == "sin" else "completa", detalle_json, definicion_json, por,
+            sin_revisar, 1 if requiere_decision else 0,
         )
         corrida = cur.fetchone()[0]
+        # HU 6 de HITL (0033): los documentos que usó, para saber después si alguno cambió. Solo los de su organización.
+        if usados:
+            cur.execute(
+                "INSERT INTO nexus.processRunDocuments (processRunId, documentId) "
+                f"SELECT DISTINCT ?, documentId FROM nexus.documents WHERE tenant = ? AND publicId IN ({', '.join('?' * len(usados))})",
+                corrida, tenant, *usados,
+            )
         for f in finales:
             cur.execute(
                 "INSERT INTO nexus.processRunFinalValues (processRunId, position, nodeId, name, kind, family, status, valueText, valueJson, origin) "
@@ -407,9 +497,12 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
 
 _COLUMNAS = (
     "r.processRunId, r.publicId, r.caseId, r.caseName, r.virtualCaseId, r.virtualCaseName, r.virtualCaseTypeName, r.processId, r.processName, "
-    "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy"
+    "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy, r.unreviewedCount, r.decisionRequired, "
+    "dd.kind AS decisionKind, dd.finalCase, dd.finalText, dd.justification, dd.decidedBy, dd.decidedAt"
 )
-_RESUMEN = f"SELECT {_COLUMNAS} FROM nexus.processRuns r"
+#: La ejecución con su decisión, si la tiene (HU 7 de HITL, 0034: a lo más una).
+_DESDE = "nexus.processRuns r LEFT JOIN nexus.processRunDecisions dd ON dd.processRunId = r.processRunId"
+_RESUMEN = f"SELECT {_COLUMNAS} FROM {_DESDE}"
 
 
 def _quien(guid: str, cache: dict[str, dict]) -> dict:
@@ -427,7 +520,52 @@ def _quien(guid: str, cache: dict[str, dict]) -> dict:
     return cache[guid]
 
 
-def _resumen(f: dict, cache: dict[str, dict]) -> dict:
+def _sin_revisar(valor: Any) -> int | None:
+    """Cuántos documentos pedían revisión al ejecutarse, de `detalle.sinRevisar` (una lista de `{id, nombre}`). Sin ella, `None`: no se sabe."""
+    if not isinstance(valor, list) or len(valor) > MAX_USADOS or not all(isinstance(x, dict) and isinstance(x.get("id"), str) for x in valor):
+        return None
+    return len({x["id"] for x in valor})
+
+
+#: El orden en que se dice un cambio cuando dos pasaron en el mismo instante (volver a procesar clasifica y extrae casi a la vez).
+_CAMBIOS = ("descartado", "corregido", "procesado", "clasificado")
+
+
+def _desactualizadas(cur, filas: list[dict]) -> dict[int, dict]:
+    """HU 6 de HITL: de cada ejecución, los documentos que usó y que cambiaron DESPUÉS de correrse, con su cambio más reciente: `corregido` (alguien
+    corrigió un campo), `procesado` (se volvió a extraer), `clasificado` (se volvió a clasificar) o `descartado` (salió de ESE expediente y no ha
+    vuelto). Las que no tienen nada no aparecen."""
+    ids = [int(f["processRunId"]) for f in filas]
+    if not ids:
+        return {}
+    cur.execute(
+        "SELECT u.processRunId, d.publicId, d.originalName, ev.cambio, ev.en "
+        "FROM nexus.processRunDocuments u JOIN nexus.processRuns r ON r.processRunId = u.processRunId "
+        "JOIN nexus.documents d ON d.documentId = u.documentId "
+        "CROSS APPLY ("
+        "  SELECT 'descartado' AS cambio, x.discardedAt AS en FROM nexus.caseDocumentDiscards x JOIN nexus.cases c ON c.caseId = x.caseId "
+        "    WHERE x.documentId = u.documentId AND c.publicId = r.caseId AND c.tenant = r.tenant AND x.discardedAt > r.executedAt AND x.restoredAt IS NULL "
+        "  UNION ALL SELECT 'corregido', fc.correctedAt FROM nexus.fieldCorrections fc JOIN nexus.entityFacts f ON f.factId = fc.factId "
+        "    JOIN nexus.extractionRuns er ON er.runId = f.runId WHERE er.documentId = u.documentId AND fc.correctedAt > r.executedAt "
+        "  UNION ALL SELECT 'procesado', er.finishedAt FROM nexus.extractionRuns er "
+        "    WHERE er.documentId = u.documentId AND er.status IN ('ok', 'no_reconocido') AND er.finishedAt > r.executedAt "
+        "  UNION ALL SELECT 'clasificado', cl.classifiedAt FROM nexus.documentClassifications cl WHERE cl.documentId = u.documentId AND cl.classifiedAt > r.executedAt"
+        f") ev WHERE u.processRunId IN ({', '.join('?' * len(ids))})",
+        *ids,
+    )
+    por_corrida: dict[int, dict[str, dict]] = {}
+    for corrida, doc_id, nombre, cambio, en in cur.fetchall():
+        docs = por_corrida.setdefault(int(corrida), {})
+        antes = docs.get(doc_id)
+        if antes is None or en > antes["_en"] or (en == antes["_en"] and _CAMBIOS.index(cambio) < _CAMBIOS.index(antes["cambio"])):
+            docs[doc_id] = {"id": doc_id, "nombre": nombre, "cambio": cambio, "_en": en}
+    return {
+        corrida: {"documentos": [{"id": x["id"], "nombre": x["nombre"], "cambio": x["cambio"], "en": momento(x["_en"])} for x in sorted(docs.values(), key=lambda x: x["_en"], reverse=True)]}
+        for corrida, docs in por_corrida.items()
+    }
+
+
+def _resumen(f: dict, cache: dict[str, dict], desactualizadas: dict[int, dict] | None = None) -> dict:
     return {
         "id": f["publicId"],
         "ejecutadaEn": momento(f["executedAt"]),
@@ -438,7 +576,55 @@ def _resumen(f: dict, cache: dict[str, dict]) -> dict:
         "proceso": {"id": f["processId"], "nombre": f["processName"], "revision": int(f["processRevision"])},
         "resultado": {"caso": f["outcomeCase"], "texto": f["outcomeText"]},
         "estado": f["status"],
+        # HU 6 de HITL (0033): cuántos documentos pedían revisión al correrla (`null`: de antes, no se sabe) y si ya no refleja el expediente.
+        "sinRevisar": int(f["unreviewedCount"]) if f.get("unreviewedCount") is not None else None,
+        "desactualizada": (desactualizadas or {}).get(int(f["processRunId"])),
+        # HU 7 de HITL (0034): si terminó en una salida que pedía decisión, la decisión (o el cuestionamiento) que se tomó, y si sigue por decidir.
+        "requiereDecision": bool(f.get("decisionRequired")),
+        "decision": _decision(f, cache),
+        "porDecidir": bool(f.get("decisionRequired")) and f.get("decisionKind") is None,
     }
+
+
+def _decision(f: dict, cache: dict[str, dict]) -> dict | None:
+    """La decisión de una ejecución, como se lee: el tipo, el resultado original (el de la foto) y el final, la justificación, quién y cuándo."""
+    if f.get("decisionKind") is None:
+        return None
+    return {
+        "tipo": f["decisionKind"],
+        "original": {"caso": f["outcomeCase"], "texto": f["outcomeText"]},
+        "final": {"caso": f["finalCase"], "texto": f["finalText"]},
+        "justificacion": f["justification"],
+        "por": _quien(f["decidedBy"], cache),
+        "en": momento(f["decidedAt"]),
+    }
+
+
+def _marcadas(datos: dict) -> list[str]:
+    """Las salidas del Resultado marcadas «Requiere decisión humana» (`decidir`), de un dibujo de proceso. Sin Resultado o sin marcas, ninguna."""
+    nodos = _nodos(datos, "resultado-final")
+    if len(nodos) != 1:
+        return []
+    marcadas = (nodos[0].get("data") or {}).get("decidir")
+    return [c for c in CASOS if isinstance(marcadas, list) and c in marcadas]
+
+
+def salidas(datos: dict) -> list[dict]:
+    """Las salidas que tenía el proceso (de su foto): cada caso con su palabra y si pedía decisión humana. `alerta` solo si el proceso la usaba
+    (su palabra guardada o el cable a la entrada «Alerta»)."""
+    nodos = _nodos(datos, "resultado-final")
+    if len(nodos) != 1:
+        return []
+    data = nodos[0].get("data") or {}
+    marcadas = _marcadas(datos)
+    fuera: list[dict] = []
+    for caso in ("si", "alerta", "no", "sin"):
+        palabra = data.get(caso)
+        if caso == "alerta" and palabra is None and _tiene_entrada_alerta(datos, nodos[0].get("id")):
+            palabra = PALABRA_ALERTA_POR_OMISION
+        if isinstance(palabra, str) and palabra.strip():
+            fuera.append({"caso": caso, "texto": palabra.strip(), "requiereDecision": caso in marcadas})
+    return fuera
 
 
 def _valores(nombre: str, valor: object, largo: int = 63) -> list[str]:
@@ -472,7 +658,7 @@ def listar(
     hasta: datetime | None = None,
 ) -> dict:
     """El historial de la organización, de la más reciente a la más antigua. Filtros opcionales, que se combinan con Y: `expediente` (un id),
-    `proceso` y `persona` (uno o varios ids: basta con que sea de UNO), `caso` (`si`, `no` o `sin`, uno o varios: cómo terminó) y el rango de fechas, `desde`
+    `proceso` y `persona` (uno o varios ids: basta con que sea de UNO), `caso` (`si`, `no`, `sin` o `alerta`, uno o varios: cómo terminó) y el rango de fechas, `desde`
     (incluido) y `hasta` (NO incluido; sin zona se toma por UTC). `limite` (1 a 200) es cuántas entrega; `antes` es el id de la última que ya se vio, para
     pedir las siguientes. Devuelve `{ejecuciones, total, hayMas}`: `total` cuenta todas las que cumplen los filtros. Sin base: vacío. Un filtro que no
     vale (un caso que no existe, más de `MAX_FILTROS` valores) es `ValueError`."""
@@ -481,7 +667,7 @@ def listar(
     casos = _valores("caso", caso)
     for un_caso in casos:
         if un_caso not in CASOS:
-            raise ValueError("El caso de una ejecución es «si», «no» o «sin».")
+            raise ValueError("El caso de una ejecución es «si», «no», «sin» o «alerta».")
     if not SQLSERVER_HOST:
         return {"ejecuciones": [], "total": 0, "hayMas": False}
     tablas = _tablas()
@@ -507,8 +693,9 @@ def listar(
             extra, extra_parametros = " AND r.processRunId < (SELECT processRunId FROM nexus.processRuns WHERE publicId = ? AND tenant = ?)", [antes[:63], tenant]
         cur.execute(f"{_RESUMEN} WHERE {donde}{extra} ORDER BY r.processRunId DESC OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY", *parametros, *extra_parametros, limite + 1)
         filas = tablas.filas(cur)
+        desactualizadas = _desactualizadas(cur, filas[:limite])
     cache: dict[str, dict] = {}
-    return {"ejecuciones": [_resumen(f, cache) for f in filas[:limite]], "total": total, "hayMas": len(filas) > limite}
+    return {"ejecuciones": [_resumen(f, cache, desactualizadas) for f in filas[:limite]], "total": total, "hayMas": len(filas) > limite}
 
 
 def _sin_acentos(texto: str) -> str:
@@ -547,7 +734,7 @@ def obtener(tenant: str, ejecucion_id: object) -> dict | None:
     tablas = _tablas()
     with tablas.lectura() as cur:
         cur.execute(
-            f"SELECT {_COLUMNAS}, r.detailJson, r.definitionJson FROM nexus.processRuns r WHERE r.tenant = ? AND r.publicId = ?", tenant, ejecucion_id[:63]
+            f"SELECT {_COLUMNAS}, r.detailJson, r.definitionJson FROM {_DESDE} WHERE r.tenant = ? AND r.publicId = ?", tenant, ejecucion_id[:63]
         )
         f = tablas.una(cur)
         if f is None:
@@ -558,8 +745,9 @@ def obtener(tenant: str, ejecucion_id: object) -> dict | None:
             f["processRunId"],
         )
         finales = tablas.filas(cur)
+        desactualizadas = _desactualizadas(cur, [f])
     return {
-        **_resumen(f, {}),
+        **_resumen(f, {}, desactualizadas),
         "valoresFinales": [
             {
                 "nodoId": v["nodeId"],
@@ -574,5 +762,51 @@ def obtener(tenant: str, ejecucion_id: object) -> dict | None:
             for v in finales
         ],
         "detalle": json.loads(f["detailJson"]),
-        "definicion": json.loads(f["definitionJson"]),
+        "definicion": (definicion := json.loads(f["definitionJson"])),
+        # HU 7 de HITL: las salidas del proceso tal como estaba, para elegir el resultado final.
+        "salidas": salidas(definicion) if isinstance(definicion, dict) else [],
     }
+
+
+def decidir(tenant: str, por: str, ejecucion_id: object, caso: object, justificacion: object) -> dict:
+    """HU 7 de HITL (0034): guarda el resultado final de una ejecución y la devuelve como se ve al abrirla. `caso` es una de las salidas del proceso
+    (de su foto), que no puede ser una marcada «Requiere decisión humana» ni la misma con que terminó; `justificacion` es obligatoria. Si la ejecución
+    pedía decisión queda como `decision`; si no, como `cuestionamiento`. `NoEncontrado("ejecucion")` si no es de la organización; `YaDecidida` si ya
+    tiene una; `DecisionInvalida` si el caso o la justificación no sirven."""
+    if not isinstance(ejecucion_id, str):
+        raise NoEncontrado("ejecucion")
+    if not isinstance(justificacion, str) or not " ".join(justificacion.split()):
+        raise DecisionInvalida("Escribe por qué eliges ese resultado.")
+    limpia = justificacion.strip()
+    if len(limpia) > MAX_JUSTIFICACION:
+        raise DecisionInvalida(f"La justificación admite hasta {MAX_JUSTIFICACION} caracteres.")
+    tablas = _tablas()
+    with tablas.transaccion() as cur:
+        cur.execute(
+            "SELECT r.processRunId, r.outcomeCase, r.decisionRequired, r.definitionJson FROM nexus.processRuns r WITH (UPDLOCK, HOLDLOCK) "
+            "WHERE r.tenant = ? AND r.publicId = ?",
+            tenant, ejecucion_id[:63],
+        )
+        f = tablas.una(cur)
+        if f is None:
+            raise NoEncontrado("ejecucion")
+        cur.execute("SELECT 1 FROM nexus.processRunDecisions WHERE processRunId = ?", f["processRunId"])
+        if cur.fetchone() is not None:
+            raise YaDecidida()
+        try:
+            definicion = json.loads(f["definitionJson"])
+        except (TypeError, ValueError):
+            definicion = None
+        opciones = {s["caso"]: s for s in (salidas(definicion) if isinstance(definicion, dict) else [])}
+        elegida = opciones.get(caso) if isinstance(caso, str) else None
+        if elegida is None:
+            raise DecisionInvalida("Ese resultado no es una de las salidas del proceso.")
+        if elegida["requiereDecision"]:
+            raise DecisionInvalida("Ese resultado también requiere decisión: elige uno que la resuelva.")
+        if caso == f["outcomeCase"]:
+            raise DecisionInvalida("Ese ya es el resultado de la ejecución: elige otro.")
+        cur.execute(
+            "INSERT INTO nexus.processRunDecisions (processRunId, kind, finalCase, finalText, justification, decidedBy) VALUES (?, ?, ?, ?, ?, ?)",
+            f["processRunId"], "decision" if f["decisionRequired"] else "cuestionamiento", caso, elegida["texto"], limpia, por,
+        )
+    return obtener(tenant, ejecucion_id) or {}

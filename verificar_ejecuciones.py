@@ -305,15 +305,20 @@ try:
     rev("lo que trae es exactamente lo del contrato: expediente, proceso, tipos, documentos y duplicados", set(prep) == {"expediente", "proceso", "tipos", "documentos", "duplicados"}, str(sorted(prep)))
     rev("trae los tipos documentales que el proceso usa, con sus campos tal como están en la biblioteca", {t["id"] for t in prep["tipos"]} == {td_ine, td_comp} and next(t for t in prep["tipos"] if t["id"] == td_ine)["campos"][2]["nombre"] == "Año de registro")
     docs = {d["tipoId"]: d for d in prep["documentos"]}
-    rev("por cada tipo, los documentos del EXPEDIENTE que lo cubren (uno) y de qué se supo su tipo", docs[td_ine]["encontrados"] == [{"id": ine1, "nombre": "ine.pdf", "origenTipo": "extraccion"}] and [e["id"] for e in docs[td_comp]["encontrados"]] == [comp], str(docs))
+    sin_estado = lambda es: [{k: v for k, v in e.items() if k != "estado"} for e in es]  # noqa: E731
+    rev("por cada tipo, los documentos del EXPEDIENTE que lo cubren (uno) y de qué se supo su tipo", sin_estado(docs[td_ine]["encontrados"]) == [{"id": ine1, "nombre": "ine.pdf", "origenTipo": "extraccion"}] and [e["id"] for e in docs[td_comp]["encontrados"]] == [comp], str(docs))
+    rev("HU 5 de HITL: el documento que se usa trae su `estado` (el de la verificación)", docs[td_ine]["encontrados"][0].get("estado") in ("sin_pendientes", "requiere_verificacion"), str(docs[td_ine]["encontrados"]))
     rev("un documento de un tipo que el proceso NO usa (el estado de cuenta del expediente) no aparece entre lo que se entrega", td_otro not in docs and cuenta1 not in json.dumps(prep["documentos"]))
     rev("sin duplicados", prep["duplicados"] == [])
     v = docs[td_ine]["valores"]
     rev("un campo suelto: su valor, su confianza y su página", v["Nombre"] == {"forma": "valor", "valores": ["Juan Pérez"], "confianza": 95.0, "pagina": 1}, str(v.get("Nombre")))
     rev("el campo con ñ y mayúsculas («Año de registro») se encuentra aunque Google lo guarde como ano_de_registro", v["Año de registro"]["valores"] == ["2015"] and v["Año de registro"]["pagina"] == 2 and v["Año de registro"]["confianza"] == 70.0, str(v.get("Año de registro")))
     rev("«Fecha de nacimiento» y «CURP», por su nombre de la biblioteca", v["Fecha de nacimiento"]["valores"] == ["1980-01-01"] and v["CURP"]["valores"] == ["PEPJ800101HDFRRN09"])
-    rev("un campo «1 a N» es una LISTA en el orden del documento, con la confianza MÁS BAJA", v["Teléfonos"] == {"forma": "lista", "valores": ["5511", "5522"], "confianza": 60.0, "pagina": 1}, str(v.get("Teléfonos")))
+    rev("un campo «1 a N» es una LISTA en el orden del documento, con la confianza MÁS BAJA (y `enDuda`: el 60 % queda bajo el umbral)", v["Teléfonos"] == {"forma": "lista", "valores": ["5511", "5522"], "confianza": 60.0, "pagina": 1, "enDuda": True}, str(v.get("Teléfonos")))
     rev("un grupo que se repite entrega sus FILAS (cuántas son)", v["Socios"]["forma"] == "filas" and v["Socios"]["valores"] == ["1", "2"], str(v.get("Socios")))
+    rev("NEX-651: y lo que trae cada fila, por el nombre de su columna en la biblioteca (para «Alguna fila coincide»)",
+        v["Socios"].get("filas") == [{"Nombre": "Ana", "Acciones": "50"}, {"Nombre": "Luis", "Acciones": "50"}], str(v.get("Socios")))
+    rev("NEX-651: una columna o un campo suelto no traen `filas`", "filas" not in v["Socios.Nombre"] and "filas" not in v["Nombre"])
     rev("y cada columna del grupo, como lista: «Socios.Nombre» y «Socios.Acciones»", v["Socios.Nombre"]["valores"] == ["Ana", "Luis"] and v["Socios.Acciones"]["valores"] == ["50", "50"] and v["Socios.Nombre"]["confianza"] == 85.0, str(v.get("Socios.Nombre")))
     rev("una columna de un grupo que NO se repite es un valor: «Domicilio.Calle»; y ese grupo no entrega nada por sí mismo", v["Domicilio.Calle"] == {"forma": "valor", "valores": ["Reforma 1"], "confianza": 88.0, "pagina": 1} and "Domicilio" not in v)
     vc = docs[td_comp]["valores"] or {}
@@ -343,6 +348,8 @@ try:
 
     vals_ausentes = ejecuciones_servicio._valores_de(CAMPOS_INE, hechos_ausentes)
     rev("una fila de la que solo se sabe que le faltó un dato cuenta como fila del grupo (3), y sus columnas solo traen lo que sí vino", vals_ausentes["Socios"]["valores"] == ["1", "2", "3"] and vals_ausentes["Socios.Nombre"]["valores"] == ["Ana", "Luis"], str(vals_ausentes.get("Socios")))
+    rev("NEX-651: en `filas`, esa tercera fila está con sus columnas vacías (`None`): las filas no se recorren como las listas",
+        vals_ausentes["Socios"]["filas"] == [{"Nombre": "Ana", "Acciones": "50"}, {"Nombre": "Luis", "Acciones": "50"}, {"Nombre": None, "Acciones": None}], str(vals_ausentes["Socios"].get("filas")))
 
     titulo("2 · Los nombres: lo que el lienzo llama de una manera y Google de otra")
     rev("`nombres_en_google`: «Año de registro» → ano_de_registro; un subcampo lleva el grupo; el grupo, su propio nombre", esquema.nombres_en_google(CAMPOS_INE) == {
@@ -359,6 +366,13 @@ try:
     extraer(org, ine1, td_ine, {"nombre": hecho("Juan Pérez", 95, 1), "curp": hecho("PEPJ800101HDFRRN09", 80, 1), "_metadata": {"campos_ausentes": ["ano_de_registro"]}})
     v = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]["valores"]
     rev("una reextracción manda (la última corrida): lo que ya no trae queda sin valores y las listas, vacías", v["Año de registro"]["valores"] == [] and v["Teléfonos"]["valores"] == [] and v["Socios"]["valores"] == [] and v["Nombre"]["valores"] == ["Juan Pérez"], str(v))
+    d_ine = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]
+    rev("HU 5 de HITL: el campo que la extracción dejó sin valor sigue pidiendo revisión (`enDuda`); los demás no lo traen",
+        d_ine["valores"]["Año de registro"].get("enDuda") is True and "enDuda" not in d_ine["valores"]["Nombre"] and "enDuda" not in d_ine["valores"]["Teléfonos"], str(d_ine["valores"]["Año de registro"]))
+    rev("HU 5 de HITL: y el documento dice que está en duda", d_ine["encontrados"][0].get("estado") == "requiere_verificacion", str(d_ine["encontrados"]))
+    datos_extraidos.confirmar(org, ine1, "ano_de_registro", guid_rita)
+    d_ine = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]
+    rev("HU 5 de HITL: con «Está bien» ya no está en duda, y el documento tampoco", "enDuda" not in d_ine["valores"]["Año de registro"] and d_ine["encontrados"][0].get("estado") != "requiere_verificacion", str(d_ine))
     datos_extraidos.corregir(org, ine1, "curp", "CORREGIDO", "lo escribió mal", "prueba")
     v = {d["tipoId"]: d for d in preparar(adm, org, juan, pid).json()["documentos"]}[td_ine]["valores"]
     rev("una corrección a mano es el valor vigente", v["CURP"]["valores"] == ["CORREGIDO"], str(v.get("CURP")))
@@ -370,7 +384,7 @@ try:
     clasificar(org, sin_extraer, td_comp)
     prep_solo = preparar(adm, org, ana, pid).json()
     d_comp = {d["tipoId"]: d for d in prep_solo["documentos"]}[td_comp]
-    rev("un documento solo CLASIFICADO cubre su tipo pero no trae valores (y dice que su tipo salió de la clasificación)", d_comp["encontrados"] == [{"id": sin_extraer, "nombre": "sin-extraer.pdf", "origenTipo": "clasificacion"}] and d_comp["valores"]["Monto"]["valores"] == [] and d_comp["valores"]["Titular"]["valores"] == [], str(d_comp))
+    rev("un documento solo CLASIFICADO cubre su tipo pero no trae valores (y dice que su tipo salió de la clasificación; sin estado: nunca se extrajo)", d_comp["encontrados"] == [{"id": sin_extraer, "nombre": "sin-extraer.pdf", "origenTipo": "clasificacion", "estado": None}] and d_comp["valores"]["Monto"]["valores"] == [] and d_comp["valores"]["Titular"]["valores"] == [], str(d_comp))
     prep_vacio = preparar(adm, org, vacio, pid).json()
     d_comp = {d["tipoId"]: d for d in prep_vacio["documentos"]}[td_comp]
     rev("un tipo que el expediente no cubre queda sin documentos y sin valores (el alcance es el expediente: el comprobante de OTRO expediente no cuenta)", d_comp["encontrados"] == [] and d_comp["valores"] is None, str(d_comp))
@@ -636,7 +650,10 @@ try:
     rev("la ejecución que se guardó por el servicio dejó nulas las tres columnas de virtual", tuple(cur.fetchone()) == (None, None, None))
     rev("la base rechaza «completa» con el caso `sin` (faltaron datos no es una corrida completa)", "CK_processRuns_statusOutcome" in (insertar_corrida(outcomeCase="sin", status="completa") or ""))
     rev("y «incompleta» con un caso que sí decidió", "CK_processRuns_statusOutcome" in (insertar_corrida(outcomeCase="no", status="incompleta") or ""))
-    rev("un caso que no es si / no / sin", "CK_processRuns_outcomeCase" in (insertar_corrida(outcomeCase="xx") or ""))
+    rev("un caso que no es si / no / sin / alerta", "CK_processRuns_outcomeCase" in (insertar_corrida(outcomeCase="xx") or ""))
+    rev("NEX-650: la base acepta `alerta` como corrida completa", insertar_corrida(outcomeCase="alerta") is None)
+    rev("NEX-650: y la rechaza como incompleta (sí se decidió)", "CK_processRuns_statusOutcome" in (insertar_corrida(outcomeCase="alerta", status="incompleta") or ""))
+    rev("NEX-650: con mayúsculas no es `alerta`", "CK_processRuns_outcomeCase" in (insertar_corrida(outcomeCase="ALERTA") or ""))
     rev("una palabra en blanco", "CK_processRuns_outcomeText" in (insertar_corrida(outcomeText="   ") or ""))
     rev("un detalle que no es JSON", "CK_processRuns_detailJson" in (insertar_corrida(detailJson="no es json") or ""))
     rev("una foto del proceso que no es JSON", "CK_processRuns_definitionJson" in (insertar_corrida(definitionJson="{") or ""))
@@ -813,7 +830,7 @@ try:
     rev("los tres estados juntos no dejan fuera nada", F(caso=["si", "no", "sin"])["total"] == 8)
     for malo in ("quizá", "SI", "completa"):
         r = historial(adm_b, otra, caso=malo)
-        rev(f"un estado que no existe ({malo!r}): 400, y lo dice", r.status_code == 400 and "«si», «no» o «sin»" in r.text, f"{r.status_code} {r.text[:120]}")
+        rev(f"un estado que no existe ({malo!r}): 400, y lo dice", r.status_code == 400 and "«si», «no», «sin» o «alerta»" in r.text, f"{r.status_code} {r.text[:120]}")
 
     rev("`desde` incluye el instante exacto", letras(F(desde="2026-10-15T12:00:00Z")) == "BCDEFGH" and letras(F(desde="2026-10-15T12:00:01Z")) == "CDEFGH")
     rev("`hasta` NO incluye el instante exacto", letras(F(hasta="2026-10-15T12:00:00Z")) == "A" and letras(F(hasta="2026-10-15T12:00:01Z")) == "AB")
@@ -886,6 +903,208 @@ try:
     rev("al abrir una vieja, su ventana de detalle trae el virtual igual que en la lista", vista["virtual"] == viejas["A"]["virtual"] and vista["id"] == id_vieja, str(vista.get("virtual")))
     rev("al abrir una nueva, `virtual` es null", abrir(adm_b, otra, id_nueva).json()["virtual"] is None)
     rev("pedir el filtro por virtual (aunque sea el de una vieja) NO filtra: ya no existe", F(virtual=viejas["A"]["virtual"]["id"])["total"] == 8 and F(virtual="expediente-virtual-no-existe")["total"] == 8)
+    titulo("17 · NEX-650 «BS-25»: el caso `alerta` del Resultado")
+    # NEX-650 «BS-25» (migración 0028): el cuarto caso, `alerta`. Solo vale en un proceso cuyo Resultado tiene esa palabra.
+    pid_sin_alerta = "proceso-" + uuid.uuid4().hex
+    guardar_proceso(adm, org, pid_sin_alerta, proceso_base(nombre="Validar identidad sin alerta"), 0)
+    rev_sin_alerta = preparar(adm, org, juan, pid_sin_alerta).json()["proceso"]["revision"]
+    r = registrar(adm, cuerpo(procesoId=pid_sin_alerta, procesoRevision=rev_sin_alerta, resultado={"caso": "alerta", "texto": "Alerta"}))
+    rev("NEX-650: el caso `alerta` en un proceso cuyo Resultado no tiene esa palabra: 400", r.status_code == 400 and "no es la que el proceso" in r.text, r.text[:200])
+    pid_alerta = "proceso-" + uuid.uuid4().hex
+    res_alerta = n_res()
+    res_alerta["data"]["alerta"] = "Con observaciones"
+    base_alerta = proceso_base(nombre="Validar identidad con alerta")
+    base_alerta["nodos"] = [n for n in base_alerta["nodos"] if n["type"] != "resultado-final"] + [res_alerta]
+    base_alerta["aristas"] = base_alerta["aristas"] + [cable("operador-1", "resultado", "resultado-final", "alerta")]
+    rev("NEX-650: un proceso con la palabra de «alerta» se guarda", guardar_proceso(adm, org, pid_alerta, base_alerta, 0).status_code == 200)
+    prep_alerta = preparar(adm, org, juan, pid_alerta).json()
+    r = registrar(adm, cuerpo(procesoId=pid_alerta, procesoRevision=prep_alerta["proceso"]["revision"], resultado={"caso": "alerta", "texto": "Con observaciones"}))
+    e_alerta = r.json() if r.status_code == 201 else {}
+    rev("NEX-650: con esa palabra, el caso `alerta` se guarda y es una ejecución COMPLETA", r.status_code == 201 and e_alerta.get("resultado") == {"caso": "alerta", "texto": "Con observaciones"} and e_alerta.get("estado") == "completa", r.text[:200])
+    rev("NEX-650: y se lee igual del historial, también filtrando por `caso=alerta`",
+        [e["id"] for e in historial(adm, org, caso="alerta", proceso=pid_alerta).json()["ejecuciones"]] == [e_alerta.get("id")]
+        and e_alerta.get("id") not in [e["id"] for e in historial(adm, org, caso=["si", "no", "sin"], proceso=pid_alerta).json()["ejecuciones"]])
+    rev("NEX-650: la palabra de «alerta» no vale con otro caso", registrar(adm, cuerpo(procesoId=pid_alerta, procesoRevision=prep_alerta["proceso"]["revision"], resultado={"caso": "si", "texto": "Con observaciones"})).status_code == 400)
+    # Guardado por la API con el cable a «alerta» pero sin su palabra: vale la de siempre, «Alerta»; sin el cable, ni esa.
+    pid_sin_palabra = "proceso-" + uuid.uuid4().hex
+    sin_palabra = proceso_base(nombre="Con cable a alerta y sin palabra")
+    sin_palabra["aristas"] = sin_palabra["aristas"] + [cable("operador-1", "resultado", "resultado-final", "alerta")]
+    guardar_proceso(adm, org, pid_sin_palabra, sin_palabra, 0)
+    rev_sin_palabra = preparar(adm, org, juan, pid_sin_palabra).json()["proceso"]["revision"]
+    r = registrar(adm, cuerpo(procesoId=pid_sin_palabra, procesoRevision=rev_sin_palabra, resultado={"caso": "alerta", "texto": "Alerta"}))
+    rev("NEX-650: con cable a «alerta» y sin palabra guardada, vale «Alerta» (la de siempre)", r.status_code == 201 and r.json()["resultado"] == {"caso": "alerta", "texto": "Alerta"}, r.text[:200])
+    rev("NEX-650: …pero ninguna otra", registrar(adm, cuerpo(procesoId=pid_sin_palabra, procesoRevision=rev_sin_palabra, resultado={"caso": "alerta", "texto": "Alertas"})).status_code == 400)
+
+    titulo("18 · HU 6 de HITL (0033): ejecuciones con documentos sin revisar, y desactualizadas")
+    from servicios import expedientes as expedientes_servicio  # noqa: E402
+
+    rev_a = prep_alerta["proceso"]["revision"]
+
+    def con_detalle(**extra) -> dict:
+        b = cuerpo(procesoId=pid_alerta, procesoRevision=rev_a)
+        b["detalle"] = {**b["detalle"], "evidencia": [{"documentoId": ine1}, {"documentoId": comp}, {"documentoId": "documento-" + uuid.uuid4().hex}], **extra}
+        return b
+
+    r = registrar(adm, con_detalle(sinRevisar=[{"id": ine1, "nombre": "ine.pdf"}, {"id": comp, "nombre": "domicilio.pdf"}, {"id": ine1, "nombre": "ine.pdf"}]))
+    h1 = r.json() if r.status_code == 201 else {}
+    rev("HU 6: guarda cuántos documentos pedían revisión al ejecutarse, sin contar dos veces el mismo (`sinRevisar` = 2)", r.status_code == 201 and h1.get("sinRevisar") == 2, r.text[:200])
+    rev("HU 6: recién ejecutada no está desactualizada", h1.get("desactualizada") is None, str(h1.get("desactualizada")))
+    con6 = BASE["conectar"]("usrNexus", BASE["app"], BASE["base"])
+    k6 = con6.cursor()
+    k6.execute(
+        "SELECT d.publicId FROM nexus.processRunDocuments u JOIN nexus.processRuns r ON r.processRunId = u.processRunId "
+        "JOIN nexus.documents d ON d.documentId = u.documentId WHERE r.publicId = ?", h1.get("id"))
+    rev("HU 6: anota los documentos que usó (los de su evidencia que existen en la organización)", sorted(x[0] for x in k6.fetchall()) == sorted([ine1, comp]))
+    sin_lista = registrar(adm, con_detalle()).json()
+    rev("HU 6: sin `sinRevisar` en el detalle no se sabe: `null`", sin_lista["sinRevisar"] is None)
+    rev("HU 6: con la lista vacía, 0 (el expediente estaba Listo)", registrar(adm, con_detalle(sinRevisar=[])).json()["sinRevisar"] == 0)
+    rev("HU 6: una lista que no es de documentos no cuenta: `null`", registrar(adm, con_detalle(sinRevisar=["x"])).json()["sinRevisar"] is None)
+    en_lista = {e["id"]: e for e in historial(adm, org, proceso=pid_alerta, limite=200).json()["ejecuciones"]}
+    rev("HU 6: el historial trae `sinRevisar` y `desactualizada` en cada renglón",
+        en_lista[h1["id"]]["sinRevisar"] == 2 and en_lista[h1["id"]]["desactualizada"] is None and en_lista[sin_lista["id"]]["sinRevisar"] is None, str(en_lista.get(h1["id"]))[:300])
+    rev("HU 6: las ejecuciones de antes de la 0033 dicen `sinRevisar: null`", abrir(adm, org, e1["id"]).json()["sinRevisar"] is None)
+
+    datos_extraidos.corregir(org, comp, "titular", "Juan Pérez López", "le faltaba un apellido", guid_rita)
+    tras = abrir(adm, org, h1["id"]).json()["desactualizada"]
+    rev("HU 6: se corrige un documento que usó: la ejecución queda desactualizada, con cuál, qué le pasó y cuándo",
+        bool(tras) and [(d["id"], d["nombre"], d["cambio"]) for d in tras["documentos"]] == [(comp, "domicilio.pdf", "corregido")] and bool(tras["documentos"][0]["en"]), str(tras))
+    rev("HU 6: y lo dice igual el historial", {e["id"]: e for e in historial(adm, org, proceso=pid_alerta, limite=200).json()["ejecuciones"]}[h1["id"]]["desactualizada"] == tras)
+    h2 = registrar(adm, con_detalle(sinRevisar=[])).json()
+    rev("HU 6: una corrección de ANTES de ejecutarse no la desactualiza", h2["desactualizada"] is None, str(h2.get("desactualizada")))
+    dudoso = next(((d, c["ruta"]) for d in (ine1, comp) for c in datos_extraidos.de_documento(org, d)["campos"] if c.get("pideRevision") and not c.get("revision")), None)
+    rev("HU 6: (hay un campo en duda en un documento que usó, para darle «Está bien»)", dudoso is not None)
+    if dudoso:
+        datos_extraidos.confirmar(org, dudoso[0], dudoso[1], guid_rita)
+    rev("HU 6: un «Está bien» tampoco: no cambia ningún valor", abrir(adm, org, h2["id"]).json()["desactualizada"] is None)
+    expedientes_servicio.descartar(org, juan, [ine1], guid_rita, "manual", "es de otra persona")
+    tras2 = abrir(adm, org, h2["id"]).json()["desactualizada"]
+    rev("HU 6: se descarta del expediente un documento que usó: desactualizada", bool(tras2) and [(d["id"], d["cambio"]) for d in tras2["documentos"]] == [(ine1, "descartado")], str(tras2))
+    tras1 = abrir(adm, org, h1["id"]).json()["desactualizada"]
+    rev("HU 6: con dos documentos cambiados, los dos, del cambio más reciente al más viejo", [(d["id"], d["cambio"]) for d in tras1["documentos"]] == [(ine1, "descartado"), (comp, "corregido")], str(tras1))
+    expedientes_servicio.devolver(org, juan, ine1, guid_rita)
+    rev("HU 6: si se devuelve, ese descarte ya no cuenta", abrir(adm, org, h2["id"]).json()["desactualizada"] is None)
+    h3 = registrar(adm, con_detalle(sinRevisar=[])).json()
+    extraer(org, comp, td_comp, {"titular": hecho("Juan Pérez", 95, 1), "monto": hecho("$1,250.50", 90, 1)})
+    rev("HU 6: se vuelve a extraer un documento que usó: desactualizada («procesado»)", [(d["id"], d["cambio"]) for d in (abrir(adm, org, h3["id"]).json()["desactualizada"] or {}).get("documentos", [])] == [(comp, "procesado")])
+    h4 = registrar(adm, con_detalle(sinRevisar=[])).json()
+    clasificar(org, ine1, td_ine, 97)
+    rev("HU 6: se vuelve a clasificar: desactualizada («clasificado»)", [(d["id"], d["cambio"]) for d in (abrir(adm, org, h4["id"]).json()["desactualizada"] or {}).get("documentos", [])] == [(ine1, "clasificado")])
+    k6.execute("SELECT count(*) FROM nexus.processRuns WHERE unreviewedCount < 0")
+    rev("HU 6: la base no admite una cuenta negativa", k6.fetchone()[0] == 0)
+    try:
+        k6.execute("UPDATE nexus.processRuns SET unreviewedCount = -1 WHERE publicId = ?", h4["id"])
+        rev("HU 6: la base rechaza `unreviewedCount` negativo", False)
+    except Exception:  # noqa: BLE001
+        rev("HU 6: la base rechaza `unreviewedCount` negativo", True)
+    con6.close()
+
+    titulo("19 · HU 7 de HITL (0034): decidir sobre el resultado")
+
+    def decidir(bearer: str, tenant: str, eid: str, caso: str, justificacion: str = "Revisé el expediente completo"):
+        return c.post(f"/ejecuciones/{eid}/decision", json={"tenant": tenant, "caso": caso, "justificacion": justificacion}, headers=cab(bearer))
+
+    pid_dec = "proceso-" + uuid.uuid4().hex
+    base_dec = proceso_base(nombre="Validar identidad con decisión")
+    res_dec = n_res(si="Certificado", no="Requiere revisión", sin="Pendiente")
+    res_dec["data"]["decidir"] = ["x"]
+    base_dec["nodos"] = [n for n in base_dec["nodos"] if n["type"] != "resultado-final"] + [res_dec]
+    rev("HU 7: una salida marcada que no es un caso del Resultado: 400", guardar_proceso(adm, org, pid_dec, base_dec, 0).status_code == 400)
+    res_dec["data"]["decidir"] = ["no", "no"]
+    rev("HU 7: un proceso con una salida marcada «Requiere decisión humana» se guarda", guardar_proceso(adm, org, pid_dec, base_dec, 0).status_code == 200)
+    from servicios import procesos as procesos_servicio  # noqa: E402
+
+    guardado = procesos_servicio.obtener(org, pid_dec) or {}
+    res_guardado = next((n for n in guardado.get("datos", {}).get("nodos", []) if n["type"] == "resultado-final"), {})
+    rev("HU 7: la marca se guarda sin repetir", res_guardado.get("data", {}).get("decidir") == ["no"], str(res_guardado.get("data")))
+    sin_marca = procesos_servicio.obtener(org, pid_alerta) or {}
+    rev("HU 7: un Resultado sin marcas se guarda como antes (sin `decidir`)",
+        all("decidir" not in (n.get("data") or {}) for n in sin_marca.get("datos", {}).get("nodos", []) if n["type"] == "resultado-final"))
+    rev_dec = preparar(adm, org, juan, pid_dec).json()["proceso"]["revision"]
+
+    def corrida(caso: str, texto: str, exp: str = juan) -> dict:
+        r = registrar(adm, cuerpo(procesoId=pid_dec, procesoRevision=rev_dec, expedienteId=exp, resultado={"caso": caso, "texto": texto}))
+        assert r.status_code == 201, r.text
+        return r.json()
+
+    d1 = corrida("no", "Requiere revisión")
+    rev("HU 7: termina en la salida marcada: `requiereDecision` y `porDecidir`, sin decisión",
+        d1["requiereDecision"] is True and d1["porDecidir"] is True and d1["decision"] is None, str({k: d1.get(k) for k in ("requiereDecision", "porDecidir", "decision")}))
+    rev("HU 7: trae las salidas del proceso tal como estaba, con cuál pide decisión",
+        d1.get("salidas") == [{"caso": "si", "texto": "Certificado", "requiereDecision": False}, {"caso": "no", "texto": "Requiere revisión", "requiereDecision": True},
+                              {"caso": "sin", "texto": "Pendiente", "requiereDecision": False}], str(d1.get("salidas")))
+    exp_juan = ver_exp(adm, org, juan)
+    rev("HU 7: el expediente queda «Por decidir» con esa ejecución", [x["ejecucionId"] for x in exp_juan.get("porDecidir", [])] == [d1["id"]]
+        and exp_juan["porDecidir"][0]["proceso"] == "Validar identidad con decisión" and exp_juan["porDecidir"][0]["resultado"] == "Requiere revisión", str(exp_juan.get("porDecidir")))
+    lista_exp = {e["id"]: e for e in c.get("/expedientes/", params={"tenant": org}, headers=cab(adm)).json().get("expedientes", [])}
+    rev("HU 7: y el listado de expedientes lo cuenta", lista_exp.get(juan, {}).get("porDecidir") == 1, str(lista_exp.get(juan))[:300])
+    rev("HU 7: el historial dice lo mismo", {e["id"]: e for e in historial(adm, org, proceso=pid_dec).json()["ejecuciones"]}[d1["id"]]["porDecidir"] is True)
+    rev("HU 7: las de antes no piden decisión", abrir(adm, org, e1["id"]).json()["requiereDecision"] is False and abrir(adm, org, e1["id"]).json()["decision"] is None)
+
+    rev("HU 7: el Viewer ve, pero no decide: 403", decidir(P["VIEWER"], org, d1["id"], "si").status_code == 403)
+    rev("HU 7: el Auditor tampoco: 403", decidir(P["AUDITOR"], org, d1["id"], "si").status_code == 403)
+    rev("HU 7: de otra organización no existe: 404", decidir(adm_b, otra, d1["id"], "si").status_code == 404)
+    rev("HU 7: elegir otra salida que también pide decisión: 400", decidir(adm, org, d1["id"], "no").status_code == 400)
+    rev("HU 7: un caso que el proceso no tiene: 400", decidir(adm, org, d1["id"], "alerta").status_code == 400)
+    rev("HU 7: sin justificación: 400", decidir(adm, org, d1["id"], "si", "   ").status_code == 400)
+    rev("HU 7: una justificación de más de 1000 caracteres: 400", decidir(adm, org, d1["id"], "si", "x" * 1001).status_code == 400)
+    rev("HU 7: nada de eso dejó decisión", abrir(adm, org, d1["id"]).json()["decision"] is None)
+    antes_dec = len(auditoria("PROCESS_RUN_DECIDED"))
+    r = decidir(P["ANALISTA"], org, d1["id"], "si", "  La INE es legible y coincide con la póliza  ")
+    dec = r.json().get("decision") if r.status_code == 200 else None
+    guid_analista = usuarios.para_login("analista@ejemplo.com")["guid"]
+    rev("HU 7: la Analista decide: 200, con el original, el final, quién, cuándo y la justificación",
+        r.status_code == 200 and dec is not None and dec["tipo"] == "decision" and dec["original"] == {"caso": "no", "texto": "Requiere revisión"}
+        and dec["final"] == {"caso": "si", "texto": "Certificado"} and dec["por"]["id"] == guid_analista and bool(dec["en"])
+        and dec["justificacion"] == "La INE es legible y coincide con la póliza", r.text[:300])
+    rev("HU 7: la foto no cambia: `resultado` sigue siendo el original, y ya no está por decidir",
+        r.json().get("resultado") == {"caso": "no", "texto": "Requiere revisión"} and r.json().get("porDecidir") is False)
+    rev("HU 7: una sola decisión: decidir otra vez es 409 `ya_decidida`", decidir(adm, org, d1["id"], "sin").status_code == 409 and "ya_decidida" in decidir(adm, org, d1["id"], "sin").text)
+    rev("HU 7: el historial trae la decisión", {e["id"]: e for e in historial(adm, org, proceso=pid_dec).json()["ejecuciones"]}[d1["id"]]["decision"] == dec)
+    rev("HU 7: el expediente ya no está «Por decidir»", ver_exp(adm, org, juan).get("porDecidir") == [])
+    ev = auditoria("PROCESS_RUN_DECIDED")
+    ult = ev[-1] if len(ev) > antes_dec else {}
+    rev("HU 7: queda PROCESS_RUN_DECIDED con quién, qué, el original, el final y la justificación",
+        len(ev) == antes_dec + 1 and ult.get("ejecucionId") == d1["id"] and ult.get("tipo") == "decision" and ult.get("casoOriginal") == "no" and ult.get("caso") == "si"
+        and ult.get("resultado") == "Certificado" and ult.get("justificacion") == "La INE es legible y coincide con la póliza", str(ult)[:300])
+
+    d2 = corrida("si", "Certificado")
+    rev("HU 7: una ejecución que termina en una salida sin marca no pide decisión", d2["requiereDecision"] is False and d2["porDecidir"] is False)
+    rev("HU 7: cuestionarla eligiendo el mismo resultado: 400", decidir(adm, org, d2["id"], "si").status_code == 400)
+    r = decidir(adm, org, d2["id"], "sin", "Falta el comprobante original")
+    rev("HU 7: «Cuestionar resultado»: se registra igual, como `cuestionamiento`",
+        r.status_code == 200 and r.json()["decision"]["tipo"] == "cuestionamiento" and r.json()["decision"]["final"] == {"caso": "sin", "texto": "Pendiente"}, r.text[:300])
+
+    d3 = corrida("no", "Requiere revisión")
+    rev("HU 7: otra ejecución por decidir vuelve a dejar el expediente «Por decidir»", [x["ejecucionId"] for x in ver_exp(adm, org, juan)["porDecidir"]] == [d3["id"]])
+    corrida("si", "Certificado")
+    rev("HU 7: si después el mismo proceso se corre y sale otra cosa, ya no está «Por decidir» (cuenta la más reciente)", ver_exp(adm, org, juan)["porDecidir"] == [])
+    rev("HU 7: …y la que quedó sin decidir sigue diciendo `porDecidir` en el historial", abrir(adm, org, d3["id"]).json()["porDecidir"] is True)
+
+    res_al = n_res(si="Certificado", no="Rechazado", sin="Pendiente")
+    res_al["data"].update(alerta="Con observaciones", decidir=["alerta"])
+    base_al = proceso_base(nombre="Con alerta por decidir")
+    base_al["nodos"] = [n for n in base_al["nodos"] if n["type"] != "resultado-final"] + [res_al]
+    base_al["aristas"] = base_al["aristas"] + [cable("operador-1", "resultado", "resultado-final", "alerta")]
+    pid_al = "proceso-" + uuid.uuid4().hex
+    rev("HU 7: se puede marcar la salida «alerta»", guardar_proceso(adm, org, pid_al, base_al, 0).status_code == 200)
+    r = registrar(adm, cuerpo(procesoId=pid_al, procesoRevision=preparar(adm, org, juan, pid_al).json()["proceso"]["revision"], resultado={"caso": "alerta", "texto": "Con observaciones"}))
+    da = r.json()
+    rev("HU 7: termina en alerta marcada: por decidir, y las salidas traen las cuatro, la alerta junto a «se cumple»",
+        da.get("porDecidir") is True and [s["caso"] for s in da.get("salidas", [])] == ["si", "alerta", "no", "sin"], str(da.get("salidas")))
+    rev("HU 7: se decide por «Rechazado»", decidir(adm, org, da["id"], "no", "La diferencia de ingresos es mayor a la permitida").status_code == 200)
+
+    con7 = BASE["conectar"]("usrNexus", BASE["app"], BASE["base"])
+    k7 = con7.cursor()
+    k7.execute("SELECT count(*) FROM nexus.processRunDecisions d JOIN nexus.processRuns r ON r.processRunId = d.processRunId WHERE r.publicId = ?", d1["id"])
+    rev("HU 7: una fila de decisión por ejecución", k7.fetchone()[0] == 1)
+    for sql, que in (("UPDATE nexus.processRunDecisions SET kind = 'otra' WHERE finalCase = 'si'", "un tipo que no existe"),
+                     ("UPDATE nexus.processRunDecisions SET justification = '  ' WHERE finalCase = 'si'", "una justificación vacía")):
+        try:
+            k7.execute(sql)
+            rev(f"HU 7: la base rechaza {que}", False)
+        except Exception:  # noqa: BLE001
+            rev(f"HU 7: la base rechaza {que}", True)
+    con7.close()
 except Exception:  # noqa: BLE001 — una excepción que no es una aserción (p. ej. un resultado sin la forma que se esperaba) se anota como falla, y la prueba llega a su resumen
     import traceback
 

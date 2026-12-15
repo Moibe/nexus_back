@@ -633,6 +633,9 @@ def procesos_de(tenant: str) -> list[dict]:
         resultado = next((n for n in nodos if n.get("type") == "resultado-final"), None)
         palabras = (resultado or {}).get("data") or {}
         resultados = {c: _limpio(palabras.get(c), 60) or RESULTADO_POR_OMISION[c] for c in ("si", "no", "sin")} if resultado else None
+        # NEX-650 «BS-25»: la palabra de «alerta», solo en los procesos que la traen (los demás se le cuentan al modelo exactamente como antes).
+        if resultados is not None and _limpio(palabras.get("alerta"), 60):
+            resultados["alerta"] = _limpio(palabras.get("alerta"), 60)
         finales = [
             _limpio((n.get("data") or {}).get("nombre"), 200) or f"Valor final #{re.sub(r'^(operador|constante|valor-final)-', '', str(n.get('id', '')))}"
             for n in nodos
@@ -685,7 +688,13 @@ def _procesos_en_texto(lista: list[dict]) -> str:
             partes = [f"- «{p['nombre']}» ({'activo' if p['activo'] else 'inactivo'})"]
             if p["resultados"]:
                 r = p["resultados"]
-                partes.append(f"termina en «{r['si']}» si se cumple, «{r['no']}» si no se cumple y «{r['sin']}» si faltan datos")
+                if r.get("alerta"):
+                    partes.append(
+                        f"termina en «{r['si']}» si se cumple, «{r['alerta']}» si se cumple pero con alerta (caso alerta), «{r['no']}» si no se cumple y "
+                        f"«{r['sin']}» si faltan datos"
+                    )
+                else:
+                    partes.append(f"termina en «{r['si']}» si se cumple, «{r['no']}» si no se cumple y «{r['sin']}» si faltan datos")
             else:
                 partes.append("todavía sin Resultado")
             if p["valoresFinales"]:

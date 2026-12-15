@@ -100,10 +100,14 @@ DOCUMENT_TYPE_CALIBRATED = "DOCUMENT_TYPE_CALIBRATED"
 PROCESS_CREATED = "PROCESS_CREATED"
 PROCESS_DELETED = "PROCESS_DELETED"
 # Se ejecutó un proceso sobre un expediente (`servicios/ejecuciones.py`, historial de «Ejecuciones»). Lleva quién, de qué organización, qué
-# ejecución (`ejecucionId`), qué proceso (`procesoId`, `nombre`), sobre qué expediente (`expedienteId`) y cómo terminó (`caso`: `si`, `no` o `sin`,
+# ejecución (`ejecucionId`), qué proceso (`procesoId`, `nombre`), sobre qué expediente (`expedienteId`) y cómo terminó (`caso`: `si`, `no`, `sin` o `alerta`,
 # y la palabra `resultado`). Solo se anota cuando la ejecución quedó guardada en el historial. Hasta el 2026-11-05 llevaba además el expediente virtual
 # (`expedienteVirtualId`); ya no hay expedientes virtuales y el campo no se escribe (los renglones viejos de la bitácora lo conservan).
 PROCESS_RUN_RECORDED = "PROCESS_RUN_RECORDED"
+# HU 7 de HITL (NEX-624): alguien decidió el resultado final de una ejecución (`ejecuciones.decidir`): la que terminó en una salida marcada «Requiere
+# decisión humana» (`tipo: decision`) o una cuyo resultado se cuestionó (`tipo: cuestionamiento`). Lleva quién, qué ejecución (`ejecucionId`), de qué
+# proceso (`procesoId`) y expediente (`expedienteId`), el resultado original (`casoOriginal`, `original`), el final (`caso`, `resultado`) y la justificación.
+PROCESS_RUN_DECIDED = "PROCESS_RUN_DECIDED"
 
 # Expedientes de una organización (`servicios/expedientes.py`: un conjunto de documentos). Crear uno, meterle un documento y sacárselo
 # dejan rastro. Llevan quién (`usuarioGuid`, `sesionGuid`), de qué organización (`tenant`) y qué expediente (`expedienteId`, `nombre`);
@@ -111,6 +115,20 @@ PROCESS_RUN_RECORDED = "PROCESS_RUN_RECORDED"
 CASE_CREATED = "CASE_CREATED"
 CASE_DOCUMENT_ADDED = "CASE_DOCUMENT_ADDED"
 CASE_DOCUMENT_REMOVED = "CASE_DOCUMENT_REMOVED"
+# HU 4 de HITL (NEX-621, 0030): sacar un documento es DESCARTARLO; `CASE_DOCUMENT_REMOVED` lleva además `descarte` (`manual`, `otro_elegido`,
+# `reemplazado`), `motivo` y, si se eligió otro o se reemplazó, `aFavorDe`. Devolverlo al expediente deja `CASE_DOCUMENT_RESTORED`; volver a procesarlo
+# desde el expediente, `CASE_DOCUMENT_REPROCESSED` (`clasificacion`, `extraccion`: cómo terminó cada paso).
+CASE_DOCUMENT_RESTORED = "CASE_DOCUMENT_RESTORED"
+CASE_DOCUMENT_REPROCESSED = "CASE_DOCUMENT_REPROCESSED"
+# HU 4 de HITL, entrega 2 (0031): una persona decide el tipo de un documento del expediente. `DOCUMENT_TYPE_CONFIRMED` (confirmó el que tenía) o
+# `DOCUMENT_RECLASSIFIED` (eligió otro y se volvió a extraer); ambos con `tipoAnterior` y `tipo`, y el segundo con `extraccion`.
+DOCUMENT_TYPE_CONFIRMED = "DOCUMENT_TYPE_CONFIRMED"
+DOCUMENT_RECLASSIFIED = "DOCUMENT_RECLASSIFIED"
+# Entrega 3 (0032): a un documento sin tipo se le detectaron campos con Gemini (`campos`, `modelo`), se aceptó como genérico, o un PDF se separó por
+# páginas en varios documentos (`partes`: cada documento nuevo con su rango).
+DOCUMENT_FIELDS_DETECTED = "DOCUMENT_FIELDS_DETECTED"
+DOCUMENT_ACCEPTED_AS_GENERIC = "DOCUMENT_ACCEPTED_AS_GENERIC"
+CASE_DOCUMENT_SPLIT = "CASE_DOCUMENT_SPLIT"
 # Borrar un expediente completo (2026-11-10): qué expediente (`expedienteId`, `nombre`) y cuántos documentos tenía (`documentos`). Sus documentos NO se
 # borran (los que no estaban en otro expediente quedan sin expediente) y su historial de ejecuciones se conserva.
 CASE_DELETED = "CASE_DELETED"
@@ -153,6 +171,10 @@ FIELD_CORRECTED = "FIELD_CORRECTED"
 # Una persona dio por verificado un documento en su extracción vigente (0027; `datos_extraidos.verificar`): qué documento (`documentoId`), si la extracción
 # pedía verificación (`solicitada`) y cuántos campos la pidieron (`campos`).
 DOCUMENT_VERIFIED = "DOCUMENT_VERIFIED"
+# HU 3 de HITL (NEX-620, 0029): una persona dijo «Está bien» a un campo que pedía revisión, sin cambiarlo: qué documento (`documentoId`) y qué campo (`ruta`).
+FIELD_CONFIRMED = "FIELD_CONFIRMED"
+# HU 3 de HITL: una persona reabrió un documento revisado: qué documento (`documentoId`), cómo quedó (`estado`) y cuántos campos volvieron a pedir revisión (`campos`).
+DOCUMENT_REOPENED = "DOCUMENT_REOPENED"
 # El SISTEMA volvió a derivar el valor normalizado de campos de fecha ya extraídos, al cambiar la regla (2026-11-30: la vigencia de la INE, «2025» →
 # «2025-12-31»; `datos_extraidos.normalizar_fechas_guardadas`). Lleva el documento, su extracción y, por campo, el valor de antes y el de ahora. Lo
 # que se LEYÓ (`valueRaw`) no cambia.
@@ -174,7 +196,7 @@ CONNECTOR_UPDATED = "CONNECTOR_UPDATED"
 CONNECTOR_DELETED = "CONNECTOR_DELETED"
 CONNECTOR_TESTED = "CONNECTOR_TESTED"
 
-ACCIONES = frozenset({CONNECTOR_CREATED, CONNECTOR_UPDATED, CONNECTOR_DELETED, CONNECTOR_TESTED, EXTRACTION_RENORMALIZED, SEMANTIC_INDEXED, SEMANTIC_REINDEXED, SEMANTIC_INDEX_ALERT, SEMANTIC_SEARCH, SEARCH_EXAMPLE_APPROVED, SEARCH_EXAMPLE_REMOVED, CASE_GROUP_CREATED, CASE_GROUP_RENAMED, CASE_GROUP_DELETED, CASE_GROUP_ASSIGNED, PROCESS_RUN_RECORDED, ROLE_DENIED, FIELD_CORRECTED, DOCUMENT_VERIFIED,VIRTUAL_CASE_CREATED, VIRTUAL_CASE_DOCUMENT_ADDED, VIRTUAL_CASE_DOCUMENT_REMOVED, VIRTUAL_CASE_DELETED,CASE_TYPE_CREATED, CASE_TYPE_SCHEMA_CHANGED, CASE_TYPE_RENAMED, CASE_TYPE_DELETED, CASE_CREATED, CASE_DOCUMENT_ADDED, CASE_DOCUMENT_REMOVED, CASE_DELETED, PROCESS_CREATED, PROCESS_DELETED, DOCUMENT_TYPE_CREATED, DOCUMENT_TYPE_DELETED, DOCUMENT_TYPE_STATE_CHANGED, DOCUMENT_TYPE_CALIBRATED, DOCUMENT_DISCARDED, PASSWORD_RESET_REQUESTED, PASSWORD_RESET_COMPLETED, PASSWORD_CHANGED, FIRST_LOGIN_PASSWORD_CHANGED, PROFILE_UPDATED, CROSS_TENANT_ACCESS, LOGOUT, FORCED_LOGOUT, USER_CREATED, INVITATION_REISSUED, PASSWORD_RESET_BY_ADMIN, USER_DELETED})
+ACCIONES = frozenset({CONNECTOR_CREATED, CONNECTOR_UPDATED, CONNECTOR_DELETED, CONNECTOR_TESTED, EXTRACTION_RENORMALIZED, SEMANTIC_INDEXED, SEMANTIC_REINDEXED, SEMANTIC_INDEX_ALERT, SEMANTIC_SEARCH, SEARCH_EXAMPLE_APPROVED, SEARCH_EXAMPLE_REMOVED, CASE_GROUP_CREATED, CASE_GROUP_RENAMED, CASE_GROUP_DELETED, CASE_GROUP_ASSIGNED, PROCESS_RUN_RECORDED, PROCESS_RUN_DECIDED, ROLE_DENIED, FIELD_CORRECTED, DOCUMENT_VERIFIED, FIELD_CONFIRMED, DOCUMENT_REOPENED,VIRTUAL_CASE_CREATED, VIRTUAL_CASE_DOCUMENT_ADDED, VIRTUAL_CASE_DOCUMENT_REMOVED, VIRTUAL_CASE_DELETED,CASE_TYPE_CREATED, CASE_TYPE_SCHEMA_CHANGED, CASE_TYPE_RENAMED, CASE_TYPE_DELETED, CASE_CREATED, CASE_DOCUMENT_ADDED, CASE_DOCUMENT_REMOVED, CASE_DOCUMENT_RESTORED, CASE_DOCUMENT_REPROCESSED, DOCUMENT_TYPE_CONFIRMED, DOCUMENT_RECLASSIFIED, DOCUMENT_FIELDS_DETECTED, DOCUMENT_ACCEPTED_AS_GENERIC, CASE_DOCUMENT_SPLIT, CASE_DELETED, PROCESS_CREATED, PROCESS_DELETED, DOCUMENT_TYPE_CREATED, DOCUMENT_TYPE_DELETED, DOCUMENT_TYPE_STATE_CHANGED, DOCUMENT_TYPE_CALIBRATED, DOCUMENT_DISCARDED, PASSWORD_RESET_REQUESTED, PASSWORD_RESET_COMPLETED, PASSWORD_CHANGED, FIRST_LOGIN_PASSWORD_CHANGED, PROFILE_UPDATED, CROSS_TENANT_ACCESS, LOGOUT, FORCED_LOGOUT, USER_CREATED, INVITATION_REISSUED, PASSWORD_RESET_BY_ADMIN, USER_DELETED})
 
 
 def _ahora() -> datetime:

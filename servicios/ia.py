@@ -1054,6 +1054,14 @@ async def clasificar_documento(contenido: bytes, mime_type: str, tenant: str) ->
     )
     entidades = crudo.get("document", {}).get("entities") or []
     if not entidades:
-        return {"categoria": None, "confianza": None}
-    mejor = max(entidades, key=lambda e: e.get("confidence") or 0)
-    return {"categoria": mejor.get("type"), "confianza": _a_cien(mejor.get("confidence"))}
+        return {"categoria": None, "confianza": None, "alternativas": []}
+    ordenadas = sorted(entidades, key=lambda e: e.get("confidence") or 0, reverse=True)
+    mejor = ordenadas[0]
+    # HU 4 de HITL (NEX-621, 0031): las categorías que quedaron DETRÁS del ganador, de la más cercana a la más lejana. El clasificador devuelve una
+    # entidad por etiqueta con su confianza; con esto el expediente enseña «los tipos alternativos cercanos» de una clasificación dudosa.
+    alternativas = [
+        {"categoria": e.get("type"), "confianza": _a_cien(e.get("confidence"))}
+        for e in ordenadas[1:]
+        if isinstance(e.get("type"), str) and e.get("type") != mejor.get("type")
+    ]
+    return {"categoria": mejor.get("type"), "confianza": _a_cien(mejor.get("confidence")), "alternativas": alternativas}

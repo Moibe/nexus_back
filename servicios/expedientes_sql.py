@@ -111,6 +111,26 @@ def _a_resumen(f: dict) -> dict:
     }
 
 
+#: HU 7 de HITL (0034): las ejecuciones que dejan un expediente «Por decidir»: terminaron en una salida que pedía decisión humana, nadie ha decidido y
+#: son la más reciente de su proceso en ese expediente (correrlo otra vez y que salga otra cosa lo saca de «Por decidir»).
+_POR_DECIDIR = (
+    "SELECT r.caseId, r.publicId, r.processName, r.outcomeText FROM nexus.processRuns r "
+    "WHERE r.tenant = ? AND r.decisionRequired = 1 {filtro} "
+    "AND NOT EXISTS (SELECT 1 FROM nexus.processRunDecisions x WHERE x.processRunId = r.processRunId) "
+    "AND NOT EXISTS (SELECT 1 FROM nexus.processRuns n WHERE n.tenant = r.tenant AND n.caseId = r.caseId AND n.processId = r.processId "
+    "AND n.processRunId > r.processRunId) ORDER BY r.processRunId DESC"
+)
+
+
+def _por_decidir(cur, tenant: str, expediente_id: str | None = None) -> dict[str, list[dict]]:
+    """Por expediente (su id público), las ejecuciones que lo dejan «Por decidir»: `{ejecucionId, proceso, resultado}`, la más reciente primero."""
+    cur.execute(_POR_DECIDIR.format(filtro="AND r.caseId = ?" if expediente_id else ""), tenant, *([expediente_id] if expediente_id else []))
+    fuera: dict[str, list[dict]] = {}
+    for f in tablas.filas(cur):
+        fuera.setdefault(f["caseId"], []).append({"ejecucionId": f["publicId"], "proceso": f["processName"], "resultado": f["outcomeText"]})
+    return fuera
+
+
 def expediente_bloqueado(cur, tenant: str, expediente_id: str) -> dict | None:
     """La fila del expediente, bloqueada hasta el final de la transacción: nadie lo borra ni le mete o le saca un documento en medio."""
     cur.execute("SELECT caseId, name FROM nexus.cases WITH (UPDLOCK, HOLDLOCK) WHERE publicId = ? AND tenant = ?", expediente_id, tenant)
@@ -131,7 +151,9 @@ def expedientes_crear(tenant: str, nombre: str, por: str) -> dict:
 def expedientes_listar(tenant: str) -> list[dict]:
     with tablas.lectura() as cur:
         cur.execute(_RESUMEN.format(filtro=""), tenant)
-        return [_a_resumen(f) for f in tablas.filas(cur)]
+        filas = tablas.filas(cur)
+        por_decidir = _por_decidir(cur, tenant)
+    return [{**_a_resumen(f), "porDecidir": len(por_decidir.get(f["publicId"], []))} for f in filas]
 
 
 def expedientes_obtener(tenant: str, expediente_id: str) -> dict | None:
@@ -147,7 +169,8 @@ def expedientes_obtener(tenant: str, expediente_id: str) -> dict | None:
             f["caseId"],
         )
         docs = [a_documento(x) for x in tablas.filas(cur)]
-    return {**_a_resumen(f), "documentos": docs}
+        por_decidir = _por_decidir(cur, tenant, expediente_id).get(expediente_id, [])
+    return {**_a_resumen(f), "documentos": docs, "porDecidir": por_decidir}
 
 
 def expedientes_agregar_documento(tenant: str, expediente_id: str, documento_id: str, por: str, maximo: int) -> bool:
@@ -171,24 +194,106 @@ def expedientes_agregar_documento(tenant: str, expediente_id: str, documento_id:
         if cuenta["n"] >= maximo:
             raise ExpedienteInvalido(f"El expediente ya tiene el máximo de documentos ({maximo}).")
         cur.execute("INSERT INTO nexus.caseDocuments (caseId, documentId, addedBy) VALUES (?, ?, ?)", e["caseId"], d["documentId"], por)
+        # HU 4 de HITL (0030): si estaba descartado de este expediente, volver a entrar cierra el descarte (ya no está «Descartado»).
+        cur.execute(
+            "UPDATE nexus.caseDocumentDiscards SET restoredAt = sysutcdatetime(), restoredBy = ? WHERE caseId = ? AND documentId = ? AND restoredAt IS NULL",
+            por, e["caseId"], d["documentId"],
+        )
     return True
 
 
-def expedientes_quitar_documento(tenant: str, expediente_id: str, documento_id: str) -> None:
-    """Saca el documento del expediente; el documento no se borra (si era su único expediente, vuelve al void)."""
+# ── Descartes (HU 4 de HITL, NEX-621, 0030) ───────────────────────────────────────────────────────────────────────────────────────────────
+
+def expedientes_descartar(tenant: str, expediente_id: str, documento_ids: list[str], por: str, tipo: str, motivo: str | None, a_favor_de: str | None) -> int:
+    """Saca del expediente los documentos de `documento_ids` y deja por cada uno su descarte (`tipo`, `motivo`, a favor de cuál), todo o nada. Devuelve
+    cuántos salieron. `NoEncontrado` si el expediente no es de la organización; `DocumentoNoEncontrado` si alguno no está en él (o `a_favor_de` no es
+    un documento de la organización)."""
     from servicios.expedientes import DocumentoNoEncontrado, NoEncontrado
 
     with tablas.transaccion() as cur:
         e = expediente_bloqueado(cur, tenant, expediente_id)
         if e is None:
             raise NoEncontrado(expediente_id)
+        favor = None
+        if a_favor_de is not None:
+            cur.execute("SELECT documentId FROM nexus.documents WHERE publicId = ? AND tenant = ?", a_favor_de, tenant)
+            f = tablas.una(cur)
+            if f is None:
+                raise DocumentoNoEncontrado(a_favor_de)
+            favor = f["documentId"]
+        for documento_id in documento_ids:
+            cur.execute(
+                "SELECT cd.caseDocumentId, cd.documentId, cd.addedAt, cd.addedBy FROM nexus.caseDocuments cd JOIN nexus.documents d ON d.documentId = cd.documentId "
+                "WHERE cd.caseId = ? AND d.publicId = ?",
+                e["caseId"], documento_id,
+            )
+            p = tablas.una(cur)
+            if p is None:
+                raise DocumentoNoEncontrado(documento_id)
+            cur.execute(
+                "INSERT INTO nexus.caseDocumentDiscards (caseId, documentId, discardKind, reason, inFavorOfDocumentId, discardedBy, originalAddedAt, originalAddedBy) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                e["caseId"], p["documentId"], tipo, motivo, favor, por, p["addedAt"], p["addedBy"],
+            )
+            cur.execute("DELETE FROM nexus.caseDocuments WHERE caseDocumentId = ?", p["caseDocumentId"])
+    return len(documento_ids)
+
+
+def expedientes_devolver(tenant: str, expediente_id: str, documento_id: str, por: str, maximo: int) -> None:
+    """Vuelve a meter al expediente un documento descartado, con su `addedAt`/`addedBy` de antes, y cierra su descarte. `NoEncontrado` si el expediente
+    no es de la organización; `DocumentoNoEncontrado` si ese documento no está descartado de él; `ExpedienteInvalido` si el expediente ya está lleno."""
+    from servicios.expedientes import DocumentoNoEncontrado, ExpedienteInvalido, NoEncontrado
+
+    with tablas.transaccion() as cur:
+        e = expediente_bloqueado(cur, tenant, expediente_id)
+        if e is None:
+            raise NoEncontrado(expediente_id)
         cur.execute(
-            "DELETE cd FROM nexus.caseDocuments cd JOIN nexus.documents d ON d.documentId = cd.documentId "
-            "WHERE cd.caseId = ? AND d.publicId = ?",
+            "SELECT x.discardId, x.documentId, x.originalAddedAt, x.originalAddedBy FROM nexus.caseDocumentDiscards x "
+            "JOIN nexus.documents d ON d.documentId = x.documentId WHERE x.caseId = ? AND d.publicId = ? AND x.restoredAt IS NULL",
             e["caseId"], documento_id,
         )
-        if cur.rowcount == 0:
+        x = tablas.una(cur)
+        if x is None:
             raise DocumentoNoEncontrado(documento_id)
+        cur.execute("SELECT count(*) AS n FROM nexus.caseDocuments WHERE caseId = ?", e["caseId"])
+        if tablas.una(cur)["n"] >= maximo:
+            raise ExpedienteInvalido(f"El expediente ya tiene el máximo de documentos ({maximo}).")
+        cur.execute(
+            "INSERT INTO nexus.caseDocuments (caseId, documentId, addedAt, addedBy) VALUES (?, ?, ?, ?)",
+            e["caseId"], x["documentId"], x["originalAddedAt"], x["originalAddedBy"],
+        )
+        cur.execute("UPDATE nexus.caseDocumentDiscards SET restoredAt = sysutcdatetime(), restoredBy = ? WHERE discardId = ?", por, x["discardId"])
+
+
+def expedientes_descartados(tenant: str, expediente_id: str) -> list[dict]:
+    """Los documentos descartados de un expediente (descarte abierto), del más reciente al más viejo: el documento completo y su descarte."""
+    nombre = (
+        "COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF(u.firstName, N''), NULLIF(u.lastName, N''), NULLIF(u.secondLastName, N'')), N''), u.email)"
+    )
+    with tablas.lectura() as cur:
+        cur.execute(
+            f"SELECT {columnas_doc('d')}, x.discardKind, x.reason, x.discardedAt, x.discardedBy, {nombre} AS porNombre, "
+            "f.publicId AS favorId, f.originalName AS favorNombre "
+            "FROM nexus.caseDocumentDiscards x JOIN nexus.cases c ON c.caseId = x.caseId JOIN nexus.documents d ON d.documentId = x.documentId "
+            "LEFT JOIN nexus.documents f ON f.documentId = x.inFavorOfDocumentId LEFT JOIN nexus.users u ON u.guid = x.discardedBy "
+            "WHERE c.tenant = ? AND c.publicId = ? AND x.restoredAt IS NULL ORDER BY x.discardId DESC",
+            tenant, expediente_id,
+        )
+        return [
+            {
+                **a_documento(f),
+                "descarte": {
+                    "tipo": f["discardKind"],
+                    "motivo": f["reason"],
+                    "descartadoEn": momento(f["discardedAt"]),
+                    "descartadoPor": f["discardedBy"],
+                    "descartadoPorNombre": f["porNombre"],
+                    "aFavorDe": {"id": f["favorId"], "nombre": f["favorNombre"]} if f["favorId"] else None,
+                },
+            }
+            for f in tablas.filas(cur)
+        ]
 
 
 def expedientes_borrar(tenant: str, expediente_id: str) -> dict:
