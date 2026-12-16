@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from config import MAX_SUBIDA_BYTES, MAX_SUBIDA_MB
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import aislamiento, clasificadores, datos_extraidos, ia
+from servicios import aislamiento, clasificadores, datos_extraidos, ia, legibilidad
 from servicios.tipos_documentales import procesadores_con_dueno
 from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, revisar_tamano, revisar_tipo
 
@@ -135,6 +135,20 @@ def mensaje_de_fallo(exc: Exception, generico: str) -> str:
     """El texto para la persona de lo que tronó (el de `_fallar`), para quien lo GUARDA en vez de lanzarlo: jamás el texto crudo de la excepción, que trae
     el nombre del proveedor y lo que contestó."""
     return str(_fallar(exc, generico).detail)
+
+#: Lo que se guarda cuando la espera se acabó antes que la lectura.
+MENSAJE_LECTURA_LENTA = "El documento tardó demasiado en leerse. Vuelve a procesarlo"
+
+
+def motivo_de_lectura(exc: Exception, contenido: bytes, mime: str, generico: str = "El documento no se pudo leer. Vuelve a procesarlo.") -> str:
+    """Por qué no se pudo LEER un documento, al clasificarlo o al extraerlo, para guardarlo y enseñarlo («No se pudo leer», NEX-664). Como
+    `mensaje_de_fallo`, pero si el archivo no abre se mira por qué: dañado y con contraseña se arreglan distinto."""
+    if isinstance(exc, TimeoutError):
+        return MENSAJE_LECTURA_LENTA
+    if isinstance(exc, ErrorDocumentAI) and exc.motivo == "archivo_ilegible":
+        return legibilidad.por_que_no_abre(contenido, mime)
+    return mensaje_de_fallo(exc, generico)
+
 
 # `MIME_SOPORTADOS` se importa de `servicios.subidas` (ver el import de arriba):
 # la misma lista la exige `/archivos/`, y tenerla en dos lados garantizaba que un
@@ -298,7 +312,8 @@ async def _guardar_extraccion(tenant, documento, tipo, procesador, version, inic
         "documento debe quedar marcado para revisión manual. `confianza` "
         "(0-100) es la de la categoría ganadora. Con `documento`, la clasificación "
         "se guarda: es lo que dice de qué tipo es ese documento (el expediente lo "
-        "muestra en `tipoDocumental`). Ya no mete el documento a ningún lado: "
+        "muestra en `tipoDocumental`), y si falla se guarda el intento con su motivo "
+        "(«No se pudo leer»). Ya no mete el documento a ningún lado: "
         "desde el 2026-11-05 no hay expedientes virtuales."
     ),
 )
@@ -337,6 +352,14 @@ async def clasificar(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         logger.exception("Falló la clasificación del documento")
+        if documento.strip():
+            # El intento queda anotado (NEX-664, 0039): sin él, ese documento se vería igual que uno que nunca se procesó.
+            try:
+                await run_in_threadpool(
+                    datos_extraidos.registrar_lectura_fallida, tenant, documento.strip(), motivo_de_lectura(exc, contenido, archivo.content_type or ""), actor.guid
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("No se pudo anotar que el documento %s no se pudo leer", documento)
         raise _fallar(exc, "No se pudo clasificar el documento.") from exc
 
     if documento.strip():

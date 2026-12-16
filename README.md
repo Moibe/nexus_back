@@ -2242,14 +2242,26 @@ nada**: se calcula al leer, así que sacar uno de los dos quita la marca sola.
 
 | Ruta | Qué hace | Quién |
 |---|---|---|
-| `GET /expedientes/?tenant=` | los expedientes de la organización, cada uno con su `totalDocumentos` y su `tamanoBytes` (lo que pesan sus documentos juntos; se calcula al consultar) | cualquiera que opere en ella |
-| `GET /expedientes/{id}?tenant=` | el expediente (con los mismos totales) y sus documentos completos, en el orden en que se agregaron; cada documento con su `tipoDocumental` y `duplicado`, y el expediente con sus `duplicados` (ver arriba) | ídem |
+| `GET /expedientes/?tenant=` | los expedientes de la organización, cada uno con su `totalDocumentos` y su `tamanoBytes` (lo que pesan sus documentos juntos; se calcula al consultar). Con `con_revision=true` (NEX-668), también `revision: {estado, porRevisar}`: `listo`, `con_dudas` o `null`, y cuántos documentos necesitan revisión; es la misma que al abrirlo | cualquiera que opere en ella |
+| `GET /expedientes/{id}?tenant=` | el expediente (con los mismos totales) y sus documentos completos, en el orden en que se agregaron; cada documento con su `tipoDocumental` y `duplicado`, y el expediente con sus `duplicados` (ver arriba) y su `revision` (ver abajo) | ídem |
 | `POST /expedientes/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | **registra el documento de una carga manual** (la del Pipeline del front): guarda los bytes y lo anota con `canal: MANUAL`; mismo formato que la bandeja (PDF, JPEG, PNG, TIFF) y mismos límites; cualquier persona de la organización (la sesión manda, como en `/archivos`); dos cargas del mismo archivo son dos documentos con los mismos bytes. Es lo que llena «Archivos procesados» con lo que no llegó por la API (desde el 2026-10-29; antes solo nacían los de la API) |
 | `GET /expedientes/documentos?tenant=&sin_expediente=` | los documentos y los expedientes en que está cada uno; `true` = solo el void, `false` = solo los organizados | ídem |
 | `POST /expedientes/` `{tenant, nombre}` | crea un expediente vacío (201). No tiene tipo (desde el 2026-10-29) ni grupo (desde el 2026-11-06: si el cuerpo trae `grupoId`, se ignora) | `roles.PUEDEN_ORGANIZAR` |
 | `PUT /expedientes/{id}/documentos/{documento_id}?tenant=` | mete un documento; idempotente (`agregado: false` si ya estaba) | ídem |
 | `DELETE /expedientes/{id}/documentos/{documento_id}?tenant=` | lo saca; el documento NO se borra y, si era su último expediente, vuelve al void | ídem |
-| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo`, `sin_clasificador` o `no_clasificado`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
+| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo`, `sin_clasificador` o `no_clasificado`, este último con su `motivo`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
+
+**«No se pudo leer» también al clasificar (NEX-664 y NEX-665, 2026-12-16; migración `0039`).** Cada documento del expediente trae `verificacion`, y
+`no_se_pudo_leer` quiere decir que se intentó procesar y no quedó ningún dato. Hasta ese día solo lo decía una EXTRACCIÓN fallida: si fallaba la
+CLASIFICACIÓN (el archivo no abre, el servicio no contestó, tardó más del tope) no se guardaba nada, y un PDF dañado se veía igual que uno que nunca se
+procesó. Ahora cada intento fallido deja un renglón en `nexus.documentReadFailures` con el motivo que ve la persona; el último manda mientras el documento
+no tenga ninguna clasificación ni extracción. Si el archivo no abre, `servicios/legibilidad.py` mira por qué (dañado o con contraseña: se arreglan
+distinto), solo después de que el proveedor lo rechazó. Una extracción que tardó demasiado o que no se pudo guardar también deja su corrida fallida.
+«Detectar campos» de un archivo que no abre responde 422 con el motivo.
+
+`revision` (`servicios/expedientes.py`) es el estado del EXPEDIENTE: `con_dudas` si algún documento necesita revisión (en duda, sin leer, de tipo repetido,
+con clasificación dudosa, sin tipo o sin procesar), `listo` si no, y `null` si está vacío o nada suyo se ha procesado. El front pinta la misma regla al
+abrirlo (`estadoDeExpediente`, `expedientes.ts`): si cambia una, cambia la otra. Prueba: `verificar_lecturas_fallidas.py`.
 
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.

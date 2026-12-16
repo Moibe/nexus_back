@@ -40,6 +40,8 @@ _NO_SON_CAMPOS = frozenset({"confianza_promedio", "confianza_minima", "ocr", "_m
 _RE_DOCUMENTO = re.compile(r"^documento-[0-9a-f]{32}$")
 _RE_INDICE = re.compile(r"\[(\d+)\]")
 _MAX_DETALLE = 1000
+#: El ancho de `documentReadFailures.reason` (0039).
+_MAX_MOTIVO_LECTURA = 500
 _MAX_MOTIVO = 500
 _MAX_VALOR = 4000
 
@@ -217,6 +219,17 @@ def registrar_clasificacion(tenant: str, documento_id: object, respuesta: dict[s
             json.dumps(alternativas, ensure_ascii=False) if alternativas else None,
         )
     return {"tipoId": tipo[1] if tipo else None, "tipoNombre": tipo[2] if tipo else None, "confianza": confianza, "alternativas": alternativas}
+
+
+def registrar_lectura_fallida(tenant: str, documento_id: object, motivo: str, por: str) -> None:
+    """Anota que se intentó clasificar el documento y NO se pudo (NEX-664, 0039). `motivo` es el texto que ve la persona, nunca lo que contestó el
+    proveedor. Con esto el documento dice «No se pudo leer» mientras no tenga ninguna clasificación ni extracción."""
+    tablas = _tablas()
+    with tablas.transaccion() as cur:
+        documento = _documento(cur, tenant, documento_id)
+        cur.execute(
+            "INSERT INTO nexus.documentReadFailures (documentId, reason, failedBy) VALUES (?, ?, ?)", documento, motivo.strip()[:_MAX_MOTIVO_LECTURA], por
+        )
 
 
 #: Cuántos tipos cercanos se guardan de cada clasificación (HU 4 de HITL: «los tipos alternativos cercanos»).
@@ -957,7 +970,9 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
 
 
 def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
-    """De los documentos SIN datos vigentes, los que ya se intentaron extraer: «No se pudo leer», con el motivo que dejó el último intento."""
+    """De los documentos SIN datos vigentes, los que ya se intentaron procesar: «No se pudo leer», con el motivo que dejó el último intento. Primero los que
+    tienen una extracción; de los demás, los que ni siquiera se pudieron clasificar (NEX-664, 0039). Una clasificación que sí terminó, aunque dijera
+    «ninguno», quiere decir que el archivo se lee: la falla de antes o de después ya no cuenta."""
     if not ids:
         return {}
     cur.execute(
@@ -966,12 +981,25 @@ def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
         f"WHERE d.tenant = ? AND d.publicId IN ({', '.join('?' * len(ids))})",
         tenant, *ids,
     )
-    return {
-        f["publicId"]: {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None,
-                        "porCorrecciones": False, "reabiertoEn": None, "reabiertoPor": None, "reabiertoPorNombre": None,
-                        "motivo": f["errorDetail"] if f["status"] == "error" else None, "extraccion": f["status"]}
-        for f in tablas.filas(cur)
-    }
+    resultado = {f["publicId"]: _no_leido(f["errorDetail"] if f["status"] == "error" else None, f["status"]) for f in tablas.filas(cur)}
+    faltan = [d for d in ids if d not in resultado]
+    if faltan:
+        cur.execute(
+            "SELECT d.publicId, x.reason FROM nexus.documents d "
+            "CROSS APPLY (SELECT TOP (1) f.reason FROM nexus.documentReadFailures f WHERE f.documentId = d.documentId ORDER BY f.failureId DESC) x "
+            f"WHERE d.tenant = ? AND d.publicId IN ({', '.join('?' * len(faltan))}) "
+            "AND NOT EXISTS (SELECT 1 FROM nexus.documentClassifications c WHERE c.documentId = d.documentId)",
+            tenant, *faltan,
+        )
+        resultado |= {f["publicId"]: _no_leido(f["reason"], None) for f in tablas.filas(cur)}
+    return resultado
+
+
+def _no_leido(motivo: str | None, extraccion: str | None) -> dict:
+    """La `verificacion` de un documento que se intentó procesar y no dejó datos. `extraccion`: el estado de su corrida, o `None` si ni se clasificó."""
+    return {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None,
+            "verificadoPorNombre": None, "porCorrecciones": False, "reabiertoEn": None, "reabiertoPor": None, "reabiertoPorNombre": None,
+            "motivo": motivo, "extraccion": extraccion}
 
 
 def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:

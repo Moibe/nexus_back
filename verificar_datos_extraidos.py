@@ -207,7 +207,7 @@ try:
     titulo("2 · Clasificar guarda la clasificación")
     respuestas["clasif-alfa"] = {"document": {"entities": [{"type": normalizar_nombre(acta), "confidence": 0.93}, {"type": "otro", "confidence": 0.07}]}}
     r = clasificar(adm, org, d1)
-    rev("la respuesta no cambia", r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(acta), "confianza": 93.0}, r.text)
+    rev("la respuesta: categoría, confianza y las alternativas (NEX-621)", r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(acta), "confianza": 93.0, "alternativas": [{"categoria": "otro", "confianza": 7.0}]}, r.text)
     cl = datos(adm, org, d1).json()["clasificacion"]
     rev("guardada con su tipo documental y confianza", cl and cl["tipoDocumental"] == {"id": acta, "nombre": "Acta constitutiva"} and cl["confianza"] == 93.0, cl)
     respuestas["clasif-alfa"] = {"document": {"entities": [{"type": "otro", "confidence": 0.99}]}}

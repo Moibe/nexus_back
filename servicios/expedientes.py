@@ -119,6 +119,34 @@ def duplicados(documentos: list[dict], admiten_varios: frozenset[str] | set[str]
     return [g for g in por_tipo.values() if len(g["documentos"]) >= 2]
 
 
+def _requiere_revision(d: dict) -> bool:
+    """¿Alguien tiene que atender este documento DENTRO de su expediente? Es de un tipo repetido, su clasificación es dudosa, no es de ningún tipo y nadie lo
+    aceptó como genérico, o su `verificacion` lo pide («En duda», «No se pudo leer»)."""
+    clasificacion = d.get("clasificacion")
+    if d.get("duplicado") or (clasificacion or {}).get("dudosa"):
+        return True
+    if not d.get("tipoDocumental") and clasificacion and not (d.get("generico") or {}).get("aceptado"):
+        return True
+    return (d.get("verificacion") or {}).get("estado") in ("requiere_verificacion", "no_se_pudo_leer")
+
+
+def revision(documentos: list[dict]) -> dict:
+    """El estado de un expediente por sus documentos (HU 1 de HITL; en la lista desde NEX-668): `{"estado": "listo" | "con_dudas" | None, "porRevisar": n}`.
+
+    Es la MISMA regla que pinta el front al abrirlo (`documentosPorRevisar` y `estadoDeExpediente` en `expedientes.ts`): si cambia una, cambia la otra. Un
+    documento sin procesar (`verificacion` nula) también cuenta, en cuanto el expediente tenga alguno que sí se haya intentado (NEX-665): «Listo» quiere
+    decir que no falta ninguno. Si de ninguno se ha intentado nada (una organización que solo guarda archivos), no hay estado: `None`.
+
+    Cada documento trae `tipoDocumental`, `duplicado`, `verificacion`, `clasificacion` y `generico`, como los da el detalle."""
+    if not any(d.get("verificacion") or d.get("tipoDocumental") or _requiere_revision(d) for d in documentos):
+        return {"estado": None, "porRevisar": 0}
+    # `"verificacion" in d`: sin la llave es que no se pudo leer de la base, y eso no es lo mismo que sin procesar. Con lo que falte no se afirma «Listo».
+    por_revisar = sum(1 for d in documentos if _requiere_revision(d) or ("verificacion" in d and d["verificacion"] is None))
+    if por_revisar:
+        return {"estado": "con_dudas", "porRevisar": por_revisar}
+    return {"estado": "listo" if all("verificacion" in d for d in documentos) else None, "porRevisar": 0}
+
+
 def crear(tenant: str, nombre: object, por: str) -> dict:
     """Crea un expediente vacío y lo devuelve. `ExpedienteInvalido` si el nombre no sirve."""
     limpio = _limpiar_nombre(nombre)

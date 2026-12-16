@@ -141,17 +141,40 @@ def _tenant_invalido(exc: ValueError) -> HTTPException:
     summary="Listar los expedientes de una organización",
     description=(
         "Todos los expedientes de la organización, en el orden de su creación, cada uno con cuántos documentos tiene "
-        "(`totalDocumentos`) y cuánto pesan en total (`tamanoBytes`)."
+        "(`totalDocumentos`) y cuánto pesan en total (`tamanoBytes`). Con `con_revision=true` (NEX-668) cada uno trae además `revision`, la misma que al "
+        "abrirlo: `estado` (`listo`, `con_dudas`, o `null` si no tiene documentos o ninguno se ha procesado) y `porRevisar`, cuántos de sus documentos "
+        "necesitan revisión."
     ),
 )
-def listar(tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
+def listar(
+    tenant: str = Query(..., description="La organización"),
+    con_revision: bool = Query(False, description="`true` = cada expediente con su `revision`. Lee el estado de todos sus documentos: pedirla solo si se enseña"),
+    authorization: str | None = Header(default=None),
+):
     aislamiento.exigir(authorization, tenant, "expediente")
     try:
-        return {"expedientes": expedientes.listar(tenant)}
+        lista = expedientes.listar(tenant)
+        return {"expedientes": _con_revision(tenant, lista) if con_revision else lista}
     except ValueError as exc:
         raise _tenant_invalido(exc) from exc
     except ErrorAlmacen as exc:
         raise almacen_no_disponible(exc) from exc
+
+
+def _con_revision(tenant: str, lista: list[dict]) -> list[dict]:
+    """Los expedientes de la lista con su `revision` (NEX-668). Se calcula con las MISMAS funciones que el detalle, de todos los documentos de una vez, para
+    que la lista y el expediente abierto nunca digan cosas distintas. Si la lectura falla, la lista se entrega igual, sin ella."""
+    try:
+        docs = _con_estado(tenant, _con_tipo(tenant, expedientes.listar_documentos(tenant, sin_expediente=False)))
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer qué expedientes necesitan revisión")
+        return lista
+    admiten = _que_admiten_varios(tenant)
+    suyos: dict[str, list[dict]] = {}
+    for d in docs:
+        for e in d["expedientes"]:
+            suyos.setdefault(e["id"], []).append(d)
+    return [{**e, "revision": expedientes.revision(_con_repetidos(suyos.get(e["id"], []), admiten)[0])} for e in lista]
 
 
 @router.post(
@@ -428,7 +451,9 @@ def registrar_documento_manual(
         "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer. Un tipo documental que admite varios "
         "documentos por expediente (`admiteVarios`) no se marca repetido. HU 4 de HITL (0030): `descartados` son los documentos que salieron del "
         "expediente y siguen a la vista, cada uno con su `descarte` (`tipo`: `manual`, `otro_elegido` o `reemplazado`; `motivo`, `descartadoEn`, "
-        "`descartadoPor`, `descartadoPorNombre` y `aFavorDe` `{id, nombre}`), del más reciente al más viejo."
+        "`descartadoPor`, `descartadoPorNombre` y `aFavorDe` `{id, nombre}`), del más reciente al más viejo. `revision` (NEX-668): el `estado` del "
+        "expediente (`listo`, `con_dudas` o `null`) y `porRevisar`, cuántos documentos necesitan revisión. Un documento que ni siquiera se pudo clasificar "
+        "(el archivo no abre, el servicio no contestó) también es `no_se_pudo_leer`, con su `motivo` y `extraccion` en `null` (NEX-664)."
     ),
 )
 def ver(expediente_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
@@ -441,41 +466,46 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
         raise almacen_no_disponible(exc) from exc
     if detalle is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
-    docs = _con_tipo(tenant, detalle.get("documentos") or [])
+    docs = _con_estado(tenant, _con_tipo(tenant, detalle.get("documentos") or []))
     # Duplicados (Moibe, 2026-11-03, sobre el expediente entero desde el 2026-11-05): dos documentos del mismo tipo y no se sabe cuál es «el INE».
     # Cada documento dice si es uno de ellos y el expediente dice cuáles tipos tiene repetidos. Se calcula al leer: no se guarda nada. Un tipo que
     # admite varios documentos por expediente (HU 4 de HITL) no cuenta.
-    repetidos = expedientes.duplicados(docs, _que_admiten_varios(tenant))
-    marcados = {d["id"] for grupo in repetidos for d in grupo["documentos"]}
-    # Verificación (0027, Moibe, 2026-12-08): la columna del expediente. Si la lectura falla, los documentos se entregan igual, sin ella.
-    try:
-        verificacion = datos_extraidos.verificaciones_de(tenant, [d["id"] for d in docs])
-    except Exception:  # noqa: BLE001
-        logger.exception("No se pudo leer la verificación de los documentos")
-        verificacion = {}
+    docs, repetidos = _con_repetidos(docs, _que_admiten_varios(tenant))
     # Los descartados (HU 4 de HITL, 0030): ya no están en el expediente, pero se enseñan aparte, con quién, cuándo y por qué, y se pueden devolver.
     try:
         fuera = expedientes.descartados(tenant, expediente_id)
     except Exception:  # noqa: BLE001
         logger.exception("No se pudieron leer los descartados del expediente")
         fuera = []
+    return {**detalle, "documentos": docs, "duplicados": repetidos, "descartados": fuera, "revision": expedientes.revision(docs)}
+
+
+def _con_repetidos(docs: list[dict], admiten_varios: frozenset[str]) -> tuple[list[dict], list[dict]]:
+    """Los documentos de UN expediente con `duplicado` (hay otro del mismo tipo), y los tipos repetidos."""
+    repetidos = expedientes.duplicados(docs, admiten_varios)
+    marcados = {d["id"] for grupo in repetidos for d in grupo["documentos"]}
+    return [{**d, "duplicado": d["id"] in marcados} for d in docs], repetidos
+
+
+def _con_estado(tenant: str, docs: list[dict]) -> list[dict]:
+    """Cada documento (que ya trae su `tipoDocumental`) con `verificacion` (0027), `clasificacion` (0031) y `generico` (0032): lo que dice en qué estado
+    está. Si la lectura de la verificación falla, los documentos se entregan igual y SIN esa llave: `null` quiere decir «nunca se intentó»."""
+    try:
+        verificacion = datos_extraidos.verificaciones_de(tenant, [d["id"] for d in docs])
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la verificación de los documentos")
+        verificacion = None
     clasificaciones = _clasificaciones(tenant, docs)
     genericos = _genericos(tenant, docs)
-    return {
-        **detalle,
-        "documentos": [
-            {
-                **d,
-                "duplicado": d["id"] in marcados,
-                "verificacion": _verificacion_generica(genericos.get(d["id"])) or verificacion.get(d["id"]),
-                "clasificacion": clasificaciones.get(d["id"]),
-                "generico": genericos.get(d["id"]),
-            }
-            for d in docs
-        ],
-        "duplicados": repetidos,
-        "descartados": fuera,
-    }
+    return [
+        {
+            **d,
+            **({} if verificacion is None else {"verificacion": _verificacion_generica(genericos.get(d["id"])) or verificacion.get(d["id"])}),
+            "clasificacion": clasificaciones.get(d["id"]),
+            "generico": genericos.get(d["id"]),
+        }
+        for d in docs
+    ]
 
 
 def _genericos(tenant: str, docs: list[dict]) -> dict[str, dict]:
@@ -605,9 +635,18 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
     `clasificacion`; NUNCA levanta: el archivo ya está subido y esto es una consecuencia, así que cualquier falla (sin clasificador, Document AI caído
     o lento, la base) solo deja el documento sin tipo y se dice en `estado`: `clasificado`, `sin_tipo` (el clasificador dijo que no es ninguno de los
     tipos), `sin_clasificador` (la organización todavía no tiene ningún tipo documental activo) o `no_clasificado` (se intentó y no se pudo, o esta
-    instalación no tiene base). Desde el 2026-11-05 no mete el documento a ningún lado (ya no hay expedientes virtuales)."""
+    instalación no tiene base; si se intentó trae `motivo`, que además queda guardado: NEX-664, 0039). Desde el 2026-11-05 no mete el documento a
+    ningún lado (ya no hay expedientes virtuales)."""
     def resultado(estado: str, tipo: dict | None = None, confianza: float | None = None) -> dict:
         return {"estado": estado, "tipo": tipo, "confianza": confianza}
+
+    async def no_clasificado(motivo: str) -> dict:
+        # El intento queda anotado con su motivo (NEX-664, 0039): el documento dice «No se pudo leer» y cuenta entre los que necesitan revisión.
+        try:
+            await run_in_threadpool(datos_extraidos.registrar_lectura_fallida, tenant, documento["id"], motivo, actor.guid)
+        except Exception:  # noqa: BLE001
+            logger.exception("No se pudo anotar que el documento %s no se pudo leer", documento["id"])
+        return {**resultado("no_clasificado"), "motivo": motivo}
 
     # Sin base no hay dónde anotar la clasificación: no se gasta en preguntarle a Google.
     if not SQLSERVER_HOST:
@@ -618,17 +657,17 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
         return resultado("sin_clasificador")
     except asyncio.TimeoutError:
         logger.warning("El clasificador tardó más de %s s con el documento %s: queda subido y sin tipo", ESPERA_CLASIFICAR_AL_SUBIR, documento["id"])
-        return resultado("no_clasificado")
-    except Exception:  # noqa: BLE001
+        return await no_clasificado(ia_router.MENSAJE_LECTURA_LENTA)
+    except Exception as exc:  # noqa: BLE001
         logger.exception("No se pudo clasificar al subir el documento %s", documento["id"])
-        return resultado("no_clasificado")
+        return await no_clasificado(ia_router.motivo_de_lectura(exc, contenido, documento["mime"]))
     try:
         anotado = await run_in_threadpool(
             datos_extraidos.registrar_clasificacion, tenant, documento["id"], respuesta, clasificadores.id_de(tenant) or "", actor.guid
         )
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo guardar la clasificación del documento %s", documento["id"])
-        return resultado("no_clasificado")
+        return await no_clasificado("El documento se leyó, pero no se pudo guardar el resultado. Vuelve a procesarlo")
     if not anotado["tipoId"]:
         return resultado("sin_tipo", confianza=anotado["confianza"])
     return resultado("clasificado", {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, anotado["confianza"])
@@ -644,7 +683,8 @@ async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: di
     Devuelve `extraccion`; NUNCA levanta: el archivo ya está subido y esto es una consecuencia, así que cualquier falla solo deja el documento sin datos
     y se dice en `estado`: `extraido`, `no_reconocido` (Document AI no reconoció los campos: la corrida se guarda con esa marca), `sin_tipo` (no se
     clasificó, así que no hay con qué extraer), `tipo_no_activo` (se clasificó, pero ese tipo está desactivado o en edición), `sin_procesador` (el tipo está activo pero sin procesador: lo que falta es
-    trabajo de configuración, no reintentar), `error` (Document AI falló: la corrida fallida queda anotada) o `no_extraido` (tardó demasiado o no se pudo guardar)."""
+    trabajo de configuración, no reintentar), `error` (Document AI falló) o `no_extraido` (tardó demasiado o no se pudo guardar). En los dos últimos queda anotada la corrida
+    fallida, con su motivo: así el documento dice «No se pudo leer» y cuenta entre los que necesitan revisión (NEX-665)."""
     def resultado(estado: str, **mas) -> dict:
         return {"estado": estado, **mas}
 
@@ -668,19 +708,25 @@ async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: di
     version = str(datos.get("procesadorVersion") or "").strip()
 
     iniciada = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    async def anotar_fallida(motivo: str) -> None:
+        # Sin la corrida fallida el documento se vería igual que uno que nunca se intentó extraer: ni «No se pudo leer» ni por revisar (NEX-665).
+        try:
+            await run_in_threadpool(
+                datos_extraidos.registrar_extraccion, tenant, documento["id"], tipo_id, procesador, version, iniciada, actor.guid, None, motivo
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("No se pudo anotar la extracción fallida del documento %s", documento["id"])
+
     try:
         extraido = await asyncio.wait_for(ia.extraer_con_procesador(procesador, contenido, documento["mime"], version), timeout=ESPERA_EXTRAER_AL_SUBIR)
     except asyncio.TimeoutError:
         logger.warning("La extracción tardó más de %s s con el documento %s: queda subido y sin datos", ESPERA_EXTRAER_AL_SUBIR, documento["id"])
+        await anotar_fallida(ia_router.MENSAJE_LECTURA_LENTA)
         return resultado("no_extraido")
     except Exception as exc:  # noqa: BLE001
         logger.exception("Falló la extracción al subir el documento %s", documento["id"])
-        try:
-            await run_in_threadpool(
-                datos_extraidos.registrar_extraccion, tenant, documento["id"], tipo_id, procesador, version, iniciada, actor.guid, None, ia_router.mensaje_de_fallo(exc, "Falló la extracción.")
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception("No se pudo anotar la extracción fallida del documento %s", documento["id"])
+        await anotar_fallida(ia_router.motivo_de_lectura(exc, contenido, documento["mime"], "Falló la extracción."))
         return resultado("error")
     try:
         corrida = await run_in_threadpool(
@@ -688,6 +734,7 @@ async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: di
         )
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo guardar la extracción del documento %s", documento["id"])
+        await anotar_fallida("El documento se leyó, pero no se pudieron guardar sus datos. Vuelve a procesarlo")
         return resultado("no_extraido")
     reconocido = not ((extraido or {}).get("_metadata") or {}).get("quality_alert")
     return resultado("extraido" if reconocido else "no_reconocido", extraccionId=corrida)
@@ -1025,7 +1072,8 @@ async def _sin_tipo(tenant: str, documento_id: str) -> None:
     description=(
         "HU 4 de HITL (0032): a un documento que no es de ningún tipo activo, Gemini le lee los pares «campo: valor» (nombre, valor, página). Se guarda "
         "como la detección vigente y NO cambia el estado del documento: para eso está «generico». Cuesta (Gemini); solo corre con esta llamada. "
-        "Devuelve `{generico}`. 409 `ya_tiene_tipo` si el documento tiene tipo; 503/502/429 si Gemini no está disponible, falla o está saturado."
+        "Devuelve `{generico}`. 409 `ya_tiene_tipo` si el documento tiene tipo; 422 si el archivo no se puede abrir, con el motivo (NEX-664); "
+        "503/502/429 si Gemini no está disponible, falla o está saturado."
     ),
 )
 async def detectar_campos(expediente_id: str, documento_id: str, entrada: SoloTenant, authorization: str | None = Header(default=None)):

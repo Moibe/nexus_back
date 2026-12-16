@@ -67,11 +67,13 @@ _ESQUEMA_RESPUESTA = {
 
 
 class ErrorUbicar(Exception):
-    """No se pudo ubicar. `status_code` es el que debe contestar la ruta; `str(exc)` es un texto que sí se puede mostrar."""
+    """No se pudo ubicar. `status_code` es el que debe contestar la ruta; `str(exc)` es un texto que sí se puede mostrar. `rechazado`: Gemini contestó
+    que lo que se le mandó no vale (400), que con un prompt que no cambia quiere decir que no pudo abrir el documento."""
 
-    def __init__(self, mensaje: str, status_code: int):
+    def __init__(self, mensaje: str, status_code: int, rechazado: bool = False):
         super().__init__(mensaje)
         self.status_code = status_code
+        self.rechazado = rechazado
 
 
 def _clave(nombre: str) -> str:
@@ -220,7 +222,7 @@ async def _preguntar(
             raise ErrorUbicar(MENSAJE_CUOTA, 429)
         if estado in (401, 403, 404):
             raise ErrorUbicar(no_disponible, 503)
-        raise ErrorUbicar(fallo, 502)
+        raise ErrorUbicar(fallo, 502, rechazado=estado == 400)
     return gemini._texto_de(respuesta)
 
 
