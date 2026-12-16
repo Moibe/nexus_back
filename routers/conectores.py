@@ -32,9 +32,11 @@ class Analisis(BaseModel):
 
 
 class Credencial(BaseModel):
-    tipo: str = Field("none", description="none, header, query o basic")
-    nombre: str | None = Field(None, description="La cabecera, el parámetro o el usuario")
+    tipo: str = Field("none", description="none, header, query, basic u oauth2 (client credentials)")
+    nombre: str | None = Field(None, description="La cabecera, el parámetro o el usuario; en oauth2, el client id (que tampoco vuelve a salir)")
     secreto: str | None = Field(None, description="La credencial; al editar, vacía o ausente conserva la que había")
+    urlToken: str | None = Field(None, description="Solo oauth2: a dónde se le pide el token (https://…/oauth/token)")
+    permisos: str | None = Field(None, description="Solo oauth2: los permisos (scopes) que se piden, separados por espacios")
 
 
 class Alta(BaseModel):

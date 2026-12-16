@@ -14,20 +14,27 @@ lo rechaza. Lo que se prueba:
   repetido 409, borrado; la credencial NUNCA sale en una respuesta ni en la bitácora y en la base va cifrada;
 - probar: parámetros de ruta, consulta (también arreglos repetidos o con comas) y cabecera; la credencial llega a la API por cabecera, por consulta
   (tapada en la URL que se enseña) o basic; obligatorios que faltan; un 404 de la API; una redirección no se sigue; la última prueba queda anotada;
+- OAuth2 con client credentials (NEX-660): lo que sugiere la especificación; el client id y el secret cifrados y sin volver a salir; el token se pide al
+  momento, se reutiliza, se renueva al vencer o si la API lo rechaza, y lo pide uno solo aunque lleguen varias llamadas a la vez; la credencial en la
+  cabecera o en el cuerpo, según el servidor; qué dice la prueba cuando no se consigue; qué pasa al editar;
+- que la credencial no salga por un costado: en una respuesta que la repite, en una redirección ni en el log del servidor;
 - permisos y aislamiento: un Viewer recibe 403; otra organización no ve ni toca el conector (404 y CROSS_TENANT_ACCESS);
 - la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo).
 """
 
 import base64
 import json
+import logging
 import os
 import secrets
+import socket
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote_plus, unquote_plus, urlsplit
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -107,13 +114,79 @@ def sumar_persona(bearer_admin: str, correo: str, rol: str, contrasena: str) -> 
 recibidas: list[dict] = []
 
 
+class Autorizacion:
+    """El servidor de autorización de la «API de terceros»: lo que acepta y lo que ha entregado."""
+
+    cliente = "biblio-cliente-01"
+    secreto = "Zx/9+k=&% " + secrets.token_hex(8)  # con lo que hay que codificar en la cabecera y en el cuerpo
+    donde = "cabecera"  # dónde acepta la credencial: «cabecera» o «cuerpo»
+    vida: object = 3600  # expires_in; None = no lo dice
+    demora = 0.0
+    pedidos: list[dict] = []
+    vigentes: set[str] = set()
+
+
 class Api(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silencio
         pass
 
+    def do_POST(self):  # noqa: N802
+        partes = urlsplit(self.path)
+        crudo = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
+        formulario = {k: v[0] for k, v in parse_qs(crudo, keep_blank_values=True).items()}
+        Autorizacion.pedidos.append({"ruta": partes.path, "cabeceras": {k.lower(): v for k, v in self.headers.items()}, "formulario": formulario})
+        time.sleep(Autorizacion.demora)
+        if partes.path == "/oauth/mudado":
+            self.send_response(302)
+            self.send_header("Location", API + "/oauth/token")
+            self.end_headers()
+        elif partes.path == "/oauth/pagina":
+            self._texto(200, "<!doctype html><html><body>Entrar</body></html>", "text/html")
+        elif partes.path == "/oauth/caido":
+            self._texto(500, "Internal Server Error", "text/plain")
+        elif partes.path == "/oauth/eco":
+            self._json(400, {"error": "invalid_grant", "error_description": f"No se aceptó {Autorizacion.cliente} con {Autorizacion.secreto}."})
+        elif partes.path in ("/oauth/token", "/oauth/v2/token"):
+            self._entregar(formulario)
+        else:
+            self._json(404, {"mensaje": "aquí no es"})
+
+    def _entregar(self, formulario):
+        basic = self.headers.get("authorization") or ""
+        if Autorizacion.donde == "cabecera":
+            par = base64.b64decode(basic[6:]).decode() if basic.startswith("Basic ") else ":"
+            credencial = tuple(unquote_plus(x) for x in par.split(":", 1))
+        else:
+            credencial = (formulario.get("client_id"), formulario.get("client_secret"))
+        if credencial != (Autorizacion.cliente, Autorizacion.secreto):
+            self._json(401, {"error": "invalid_client"})
+        elif formulario.get("grant_type") != "client_credentials":
+            self._json(400, {"error": "unsupported_grant_type"})
+        elif set((formulario.get("scope") or "").split()) - {"leer", "escribir", "clima:leer"}:
+            self._json(400, {"error": "invalid_scope", "error_description": "Permiso desconocido"})
+        else:
+            token = "tok." + secrets.token_urlsafe(24)
+            Autorizacion.vigentes.add(token)
+            self._json(200, {"access_token": token, "token_type": "Bearer", **({} if Autorizacion.vida is None else {"expires_in": Autorizacion.vida})})
+
     def do_GET(self):  # noqa: N802
         partes = urlsplit(self.path)
         recibidas.append({"ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": {k.lower(): v for k, v in self.headers.items()}})
+        if partes.path == "/v1/saldo":
+            portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+            self._json(200, {"saldo": 1250.5}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
+            return
+        if partes.path == "/v1/rechaza":
+            self._json(401, {"error": "insufficient_scope"})
+            return
+        if partes.path == "/v1/eco":  # como httpbin o postman-echo: repite lo que recibió
+            self._json(200, {"cabeceras": dict(self.headers.items()), "url": API + self.path, "numero": 12345678})
+            return
+        if partes.path == "/v1/con-barra":  # como FastAPI: redirige con la consulta completa
+            self.send_response(307)
+            self.send_header("Location", f"{API}{partes.path}/?{partes.query}")
+            self.end_headers()
+            return
         if partes.path.startswith("/v1/clima/"):
             ciudad = partes.path.rsplit("/", 1)[1]
             cuerpo = {"ciudad": ciudad, "temperatura": 21.5, "unidades": parse_qs(partes.query).get("unidades", ["c"])[0]}
@@ -176,6 +249,22 @@ SPEC_31 = {
         "/no-existe": {"get": {"operationId": "no_existe"}},
         "/mudado": {"get": {"summary": "Redirige"}},
         "/borrar": {"delete": {"operationId": "borrar"}},
+    },
+}
+
+SPEC_OAUTH = {
+    "openapi": "3.0.3",
+    "info": {"title": "Banco"},
+    "servers": [{"url": API + "/v1"}],
+    "components": {"securitySchemes": {
+        "llave": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+        "oauth": {"type": "oauth2", "flows": {"clientCredentials": {"tokenUrl": API + "/oauth/token", "scopes": {"leer": "Ver saldos", "escribir": "Mover"}}}},
+    }},
+    "paths": {
+        "/saldo": {"get": {"operationId": "saldo", "parameters": [{"name": "Authorization", "in": "header", "schema": {"type": "string"}}]}},
+        "/rechaza": {"get": {"operationId": "rechaza"}},
+        "/eco": {"get": {"operationId": "eco", "parameters": [{"name": "rfc", "in": "query", "schema": {"type": "string"}}]}},
+        "/con-barra": {"get": {"operationId": "con_barra"}},
     },
 }
 
@@ -383,6 +472,267 @@ r = c.post("/conectores/conector-00000000000000000000000000000000/consultar", js
 rev("un conector que no existe: 404", r.status_code == 404, r.text)
 r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_analista))
 rev("el Analista sigue sin poder administrar conectores (listarlos): 403", r.status_code == 403, r.text)
+
+titulo("4c · OAuth2: lo que se guarda")
+sugerido = servicio.analizar_spec(json.dumps(SPEC_OAUTH))["oauth2"]
+rev("la especificación (OpenAPI 3) sugiere la dirección del token y los permisos",
+    sugerido == {"urlToken": API + "/oauth/token", "permisos": [{"nombre": "leer", "descripcion": "Ver saldos"}, {"nombre": "escribir", "descripcion": "Mover"}]}, sugerido)
+
+
+def con_flujo(esquema: dict, **mas) -> dict:
+    return {**SPEC_OAUTH, "components": {"securitySchemes": {"o": {"type": "oauth2", **esquema}}}, **mas}
+
+
+rev("…una dirección relativa se completa con la URL base",
+    servicio.analizar_spec(json.dumps(con_flujo({"flows": {"clientCredentials": {"tokenUrl": "/oauth/token", "scopes": {}}}})))["oauth2"] == {"urlToken": API + "/oauth/token", "permisos": []})
+rev("…en Swagger 2 es el flujo «application»",
+    servicio.analizar_spec(json.dumps({**SWAGGER_2, "securityDefinitions": {"o": {"type": "oauth2", "flow": "application", "tokenUrl": "https://auth.ejemplo.com/token",
+                                                                                 "scopes": {"read": "Leer"}}}}))["oauth2"]
+    == {"urlToken": "https://auth.ejemplo.com/token", "permisos": [{"nombre": "read", "descripcion": "Leer"}]})
+rev("…y si solo declara otro flujo (el de entrar como persona) o ninguno, no sugiere nada",
+    servicio.analizar_spec(json.dumps(con_flujo({"flows": {"authorizationCode": {"authorizationUrl": "https://a.com", "tokenUrl": "https://a.com/t", "scopes": {}}}})))["oauth2"] is None
+    and a["oauth2"] is None)
+
+servicio.limite._llamadas.clear()
+OAUTH = {"tipo": "oauth2", "urlToken": API + "/oauth/token", "nombre": Autorizacion.cliente, "secreto": Autorizacion.secreto, "permisos": "leer, escribir  leer"}
+alta_o = {"tenant": ORG_A, "nombre": "Banco", "spec": json.dumps(SPEC_OAUTH), "operaciones": ["saldo", "rechaza", "eco", "con_barra"], "auth": OAUTH}
+
+
+def en_la_base(identificador: str) -> tuple:
+    cur = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor()
+    return tuple(cur.execute("SELECT authType, authName, authSecretEncrypted, authTokenUrl, authScopes FROM nexus.connectors WHERE publicId = ?", identificador).fetchone())
+
+
+def descifrada(identificador: str) -> dict:
+    return json.loads(Fernet(config.WEBHOOKS_CLAVE_CIFRADO.encode()).decrypt(en_la_base(identificador)[2].encode()).decode())
+
+
+r = c.post("/conectores/", json=alta_o, headers=cab(a_admin))
+ID_O = r.json().get("id", "") if r.status_code == 201 else ""
+rev("alta: 201 con la dirección del token y los permisos (sin repetir); del client id y el secret solo dice que están",
+    r.status_code == 201 and r.json()["auth"] == {"tipo": "oauth2", "nombre": "", "configurada": True, "urlToken": API + "/oauth/token", "permisos": "leer escribir"}
+    and Autorizacion.cliente not in r.text and Autorizacion.secreto not in r.text, r.text[:500])
+fila = en_la_base(ID_O)
+rev("en la base, los dos van cifrados juntos (el client id tampoco queda a la vista)",
+    fila[0] == "oauth2" and fila[1] is None and Autorizacion.cliente not in fila[2] and descifrada(ID_O) == {"id": Autorizacion.cliente, "secreto": Autorizacion.secreto}
+    and fila[3:] == (API + "/oauth/token", "leer escribir"), fila)
+for que, cambio, pista in (
+    ("sin dirección del token", {"urlToken": ""}, "dirección del token"),
+    ("con la dirección del token en http hacia fuera", {"urlToken": "http://auth.ejemplo.com/token"}, "https"),
+    ("con la credencial dentro de la dirección", {"urlToken": "https://id:clave@auth.ejemplo.com/token"}, "usuario"),
+    ("sin client id", {"nombre": " "}, "client id"),
+    ("sin secret", {"secreto": None}, "secret"),
+    ("sin ninguno de los dos", {"nombre": "", "secreto": ""}, "client id y el secret"),
+    ("con un permiso entre comillas", {"permisos": '"leer"'}, "permiso"),
+    ("con un carácter invisible en el secret", {"secreto": "abc​def"}, "invisible"),
+):
+    r = c.post("/conectores/", json={**alta_o, "nombre": "No entra", "auth": {**OAUTH, **cambio}}, headers=cab(a_admin))
+    rev(f"{que}: 400 ({r.json().get('detail', '')[:90]})", r.status_code == 400 and pista in r.json()["detail"], r.text[:300])
+
+titulo("4d · OAuth2: pedir, reutilizar y renovar el token")
+
+
+def probar_o(operacion: str = "saldo", identificador: str | None = None, **parametros) -> dict:
+    """La prueba y cuántas peticiones le costó al servidor de autorización y a la API."""
+    servicio.limite._llamadas.clear()
+    tokens, llamadas = len(Autorizacion.pedidos), len(recibidas)
+    r = c.post(f"/conectores/{identificador or ID_O}/probar", json={"tenant": ORG_A, "operacion": operacion, "parametros": parametros}, headers=cab(a_admin))
+    assert r.status_code == 200, r.text
+    assert Autorizacion.secreto not in r.text and not any(t in r.text for t in Autorizacion.vigentes), "la credencial o el token salieron en la respuesta"
+    return {**r.json(), "pidio": len(Autorizacion.pedidos) - tokens, "llamo": len(recibidas) - llamadas}
+
+
+res = probar_o()
+pedido = Autorizacion.pedidos[-1] if Autorizacion.pedidos else {}
+rev("la primera vez pide el token al momento y con él llama a la API: 200, «nuevo», vence en una hora",
+    res["ok"] and res["estatus"] == 200 and "1250.5" in res["cuerpo"] and res["token"]["estado"] == "nuevo" and 3590 <= res["token"]["venceEn"] <= 3600 and (res["pidio"], res["llamo"]) == (1, 1), res)
+rev("…lo pidió como manda el estándar: client credentials, los permisos y la credencial en la cabecera Basic (no en el cuerpo)",
+    pedido.get("formulario") == {"grant_type": "client_credentials", "scope": "leer escribir"}
+    and pedido["cabeceras"]["authorization"] == "Basic " + base64.b64encode(f"{quote_plus(Autorizacion.cliente)}:{quote_plus(Autorizacion.secreto)}".encode()).decode()
+    and pedido["cabeceras"]["content-type"] == "application/x-www-form-urlencoded", pedido)
+rev("…y la API recibió «Authorization: Bearer <token>»", recibidas[-1]["cabeceras"].get("authorization", "").removeprefix("Bearer ") in Autorizacion.vigentes, recibidas[-1])
+res = probar_o(Authorization="Bearer otro")
+rev("la segunda lo reutiliza: ninguna petición más al servidor de autorización", res["ok"] and res["token"]["estado"] == "reutilizado" and (res["pidio"], res["llamo"]) == (0, 1), res)
+rev("…y un parámetro «Authorization» de la especificación no pisa el token", res["estatus"] == 200, res)
+Autorizacion.vigentes.clear()
+res = probar_o()
+rev("si la API ya no lo acepta (lo revocaron), pide otro y repite la llamada una vez: 200, «renovado»",
+    res["ok"] and res["token"]["estado"] == "renovado" and (res["pidio"], res["llamo"]) == (1, 2), res)
+Autorizacion.vida = 1
+Autorizacion.vigentes.clear()
+probar_o()
+Autorizacion.vida = 3600
+time.sleep(1.1)
+res = probar_o()
+rev("cuando vence lo renueva solo, sin llamar antes a la API con el vencido", res["ok"] and res["token"]["estado"] == "renovado" and (res["pidio"], res["llamo"]) == (1, 1), res)
+servicio._tokens.olvidar(ID_O)
+res = probar_o("rechaza")
+rev("un 401 con un token recién pedido es la respuesta de la API: no insiste y habla de los permisos",
+    not res["ok"] and res["estatus"] == 401 and "permisos" in res["error"] and (res["pidio"], res["llamo"]) == (1, 1), res)
+res = probar_o("rechaza")
+rev("…y con uno reutilizado insiste una sola vez", res["estatus"] == 401 and (res["pidio"], res["llamo"]) == (1, 2), res)
+Autorizacion.vida = None
+servicio._tokens.olvidar(ID_O)
+res, otra = probar_o(), probar_o()
+rev("si el servidor no dice cuándo vence: se usa y se reutiliza un rato (5 min), sin prometer una hora",
+    res["token"] == {"estado": "nuevo", "venceEn": None} and otra["token"] == {"estado": "reutilizado", "venceEn": None} and otra["pidio"] == 0, (res, otra))
+Autorizacion.vida = "60"
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+guardado = servicio._tokens._guardados[ID_O]
+rev("una vida corta (60 s, y como texto) también vale: se renueva 6 s antes de vencer", 58 <= res["token"]["venceEn"] <= 60 and abs(guardado.vence - guardado.caduca - 6) < 0.01, (res["token"], guardado.vence - guardado.caduca))
+Autorizacion.vida = 3600
+
+servicio._tokens.olvidar(ID_O)
+Autorizacion.demora = 0.4
+antes_de = len(Autorizacion.pedidos)
+salidas: list[dict] = []
+hilos = [threading.Thread(target=lambda: salidas.append(servicio.consultar(ORG_A, ID_O, "saldo", {}))) for _ in range(8)]
+[h.start() for h in hilos]
+[h.join() for h in hilos]
+estados = sorted(x["token"]["estado"] for x in salidas)
+rev("ocho llamadas a la vez: el token lo pide una y las otras siete lo esperan", len(salidas) == 8 and all(x["ok"] for x in salidas) and estados == ["nuevo"] + ["reutilizado"] * 7
+    and len(Autorizacion.pedidos) - antes_de == 1, (estados, len(Autorizacion.pedidos) - antes_de))
+Autorizacion.demora = 0.0
+
+Autorizacion.donde = "cuerpo"
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+rev("un servidor que solo acepta la credencial en el cuerpo: lo intenta en la cabecera y luego así", res["ok"] and res["pidio"] == 2
+    and Autorizacion.pedidos[-1]["formulario"].get("client_secret") == Autorizacion.secreto and "authorization" not in Autorizacion.pedidos[-1]["cabeceras"], res)
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+rev("…y lo recuerda: la siguiente vez va directo", res["ok"] and res["pidio"] == 1, res)
+Autorizacion.donde = "cabecera"
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+servicio._tokens.olvidar(ID_O)
+otra = probar_o()
+rev("…si el servidor cambia de opinión, también se entera", res["ok"] and res["pidio"] == 2 and otra["ok"] and otra["pidio"] == 1, (res["pidio"], otra["pidio"]))
+
+titulo("4e · OAuth2: cuando no se consigue el token")
+
+
+def con_auth(**cambio) -> dict:
+    """Edita el conector y lo prueba."""
+    r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {**OAUTH, **cambio}}, headers=cab(a_admin))
+    assert r.status_code == 200, r.text
+    return probar_o()
+
+
+with socket.socket() as libre:
+    libre.bind(("127.0.0.1", 0))
+    PUERTO_CERRADO = libre.getsockname()[1]
+for que, cambio, pistas in (
+    ("secret equivocado", {"secreto": "este-no-es-el-secret"}, ("client id o el secret", "invalid_client")),
+    ("un permiso que no existe", {"permisos": "leer borrar-todo"}, ("permisos", "invalid_scope", "Permiso desconocido")),
+    ("la dirección no es la del token", {"urlToken": API + "/oauth/otra"}, ("404", "dirección del token")),
+    ("redirige", {"urlToken": API + "/oauth/mudado"}, ("redirección", "/oauth/token")),
+    ("contesta una página", {"urlToken": API + "/oauth/pagina"}, ("sin un token",)),
+    ("está caído", {"urlToken": API + "/oauth/caido"}, ("500",)),
+    ("no hay nadie en esa dirección", {"urlToken": f"http://127.0.0.1:{PUERTO_CERRADO}/token"}, ("conectar", "autorización")),
+    ("está en la red de CSI", {"urlToken": "https://172.10.30.15/oauth/token"}, ("interna",)),
+    ("repite la credencial en su error", {"urlToken": API + "/oauth/eco"}, ("invalid_grant", "••••")),
+):
+    res = con_auth(**cambio)
+    rev(f"{que}: «{res['error']}»", not res["ok"] and res["estatus"] is None and res["token"] == {"estado": "fallo", "venceEn": None} and res["llamo"] == 0
+        and res["error"].startswith("No se pudo obtener el token: ") and all(x in res["error"] for x in pistas) and Autorizacion.cliente not in res["error"], res)
+ultima = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID_O)["ultimaPrueba"]
+rev("la última prueba queda como fallida, sin código de la API", ultima["ok"] is False and ultima["estatus"] is None, ultima)
+c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {**OAUTH, "secreto": "este-no-es-el-secret"}}, headers=cab(a_admin))
+Autorizacion.demora = 0.3
+antes_de, salidas = len(Autorizacion.pedidos), []
+hilos = [threading.Thread(target=lambda: salidas.append(servicio.consultar(ORG_A, ID_O, "saldo", {}))) for _ in range(6)]
+[h.start() for h in hilos]
+[h.join() for h in hilos]
+Autorizacion.demora = 0.0
+rev("seis llamadas a la vez con el secret equivocado: el servidor de autorización solo ve el intento de una (cabecera y cuerpo)",
+    len(salidas) == 6 and all(x["token"]["estado"] == "fallo" for x in salidas) and len(Autorizacion.pedidos) - antes_de == 2, len(Autorizacion.pedidos) - antes_de)
+con_auth()
+
+titulo("4f · OAuth2: editar")
+
+
+def editar(**auth_nueva):
+    return c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": "oauth2", "urlToken": API + "/oauth/token", "permisos": "leer escribir", **auth_nueva}}, headers=cab(a_admin))
+
+
+antes_c = en_la_base(ID_O)[2]
+r = editar(permisos="leer")
+res = probar_o()
+rev("cambiar los permisos sin escribir la credencial la conserva, y pide un token nuevo con los de ahora",
+    r.status_code == 200 and en_la_base(ID_O)[2] == antes_c and en_la_base(ID_O)[4] == "leer" and res["token"]["estado"] == "nuevo"
+    and Autorizacion.pedidos[-1]["formulario"]["scope"] == "leer", (r.text[:200], res))
+r = editar(permisos="", urlToken=API + "/oauth/v2/token")
+res = probar_o()
+rev("…también al cambiar la dirección dentro del mismo servidor; sin permisos, no manda `scope`",
+    r.status_code == 200 and r.json()["auth"]["permisos"] == "" and en_la_base(ID_O)[4] is None and res["ok"] and Autorizacion.pedidos[-1]["ruta"] == "/oauth/v2/token"
+    and "scope" not in Autorizacion.pedidos[-1]["formulario"], (r.text[:200], res))
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "descripcion": "El banco"}, headers=cab(a_admin))
+res = probar_o()
+rev("editar otra cosa (la descripción) no toca el token", r.status_code == 200 and res["token"]["estado"] == "reutilizado", res)
+antes_de = len(Autorizacion.pedidos)
+r = editar(urlToken=f"http://127.0.0.1:{PUERTO_CERRADO}/token")
+rev("llevar la dirección del token a OTRO servidor pide escribir otra vez el client id y el secret (si no, se le entregarían)",
+    r.status_code == 400 and "otro servidor" in r.json()["detail"] and en_la_base(ID_O)[3] == API + "/oauth/v2/token" and len(Autorizacion.pedidos) == antes_de, r.text)
+r = editar(urlToken=f"http://127.0.0.1:{PUERTO_CERRADO}/token", secreto="otro-secret")
+rev("…y con el secret solo, también el client id", r.status_code == 400 and "client id" in r.json()["detail"], r.text)
+r = editar(nombre="otro-cliente")
+rev("cambiar el client id sin su secret: 400", r.status_code == 400 and "secret" in r.json()["detail"], r.text)
+viejo, Autorizacion.secreto = Autorizacion.secreto, "Nuevo-" + secrets.token_hex(10)
+r = editar(secreto=Autorizacion.secreto)
+res = probar_o()
+rev("rotar el secret: se escribe solo él y el client id sigue siendo el de antes", r.status_code == 200 and descifrada(ID_O) == {"id": Autorizacion.cliente, "secreto": Autorizacion.secreto}
+    and res["ok"] and res["token"]["estado"] == "nuevo", (r.text[:200], res))
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": "header", "nombre": "X-API-Key"}}, headers=cab(a_admin))
+rev("pasar a otra forma de autenticación sin su credencial: 400 (el secret no se reutiliza)", r.status_code == 400 and "credencial" in r.json()["detail"], r.text)
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": "llave-de-cabecera"}}, headers=cab(a_admin))
+rev("…con ella: se borran la dirección del token, los permisos y la credencial anterior", r.status_code == 200 and "urlToken" not in r.json()["auth"] and en_la_base(ID_O)[3:] == (None, None)
+    and ID_O not in servicio._tokens._guardados, (r.text[:200], en_la_base(ID_O)))
+r = editar()
+rev("…y al volver a OAuth2 se piden otra vez el client id y el secret", r.status_code == 400 and "client id y el secret" in r.json()["detail"], r.text)
+OAUTH["secreto"] = Autorizacion.secreto
+con_auth()
+campos = [e["campos"] for e in auditoria.eventos({auditoria.CONNECTOR_UPDATED}) if e.get("conector") == ID_O]
+rev("la bitácora dice qué cambió (la autenticación o la credencial), sin valores", ["auth"] in campos and ["credencial"] in campos and ["descripcion"] in campos
+    and not any(x in json.dumps(auditoria.eventos({auditoria.CONNECTOR_UPDATED, auditoria.CONNECTOR_CREATED, auditoria.CONNECTOR_TESTED}))
+                for x in (viejo, Autorizacion.secreto, Autorizacion.cliente)), campos)
+res = servicio.consultar(ORG_A, ID_O, "saldo", {})
+rev("el motor de reglas lo consulta igual que a los demás: la respuesta interpretada, con su token", res["ok"] and res["json"] == {"saldo": 1250.5} and res["token"]["estado"] == "reutilizado", res)
+
+titulo("4g · la credencial no sale por un costado")
+anotado: list[str] = []
+
+
+class Oido(logging.Handler):
+    def emit(self, registro):
+        anotado.append(registro.getMessage())
+
+
+oido = Oido()
+logging.getLogger().addHandler(oido)
+res = probar_o("eco", rfc="XAXX010101000")
+rev("una API que repite lo que recibió (como httpbin): el token va tapado y lo demás llega igual", res["ok"] and "Bearer ••••" in res["cuerpo"] and '"numero": 12345678' in res["cuerpo"], res)
+res = servicio.consultar(ORG_A, ID_O, "eco", {})
+rev("…también en lo que recibe el motor de reglas", res["json"]["cabeceras"]["Authorization"] == "Bearer ••••" and res["json"]["numero"] == 12345678, res["json"])
+CLARA = "clave+con/signos=" + secrets.token_hex(6)
+for tipo, nombre in (("header", "X-API-Key"), ("query", "api_key"), ("basic", "ana")):
+    r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": tipo, "nombre": nombre, "secreto": CLARA}}, headers=cab(a_admin))
+    textos = [json.dumps(probar_o(op, **({"rfc": "XAXX010101000"} if op == "eco" else {})), ensure_ascii=False) for op in ("eco", "con_barra")]
+    formas = (CLARA, quote_plus(CLARA), base64.b64encode(f"ana:{CLARA}".encode()).decode())
+    rev(f"con la credencial «{tipo}»: ni en la respuesta que la repite ni en la redirección que la lleva", r.status_code == 200 and not any(f in t for f in formas for t in textos)
+        and "redirección (307)" in textos[1], textos)
+logging.getLogger().removeHandler(oido)
+junto = "\n".join(anotado)
+rev("el log del servidor anota a qué host se llamó y cómo respondió, sin la dirección completa, ni la credencial, ni el token, ni los parámetros",
+    "Conectores: GET a 127.0.0.1 → 200" in junto and not any(x in junto for x in (CLARA, quote_plus(CLARA), Autorizacion.secreto, "XAXX010101000", "/v1/eco", *Autorizacion.vigentes)),
+    [x for x in anotado if "Conectores" in x or "/v1/" in x][:6])
+c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": OAUTH}, headers=cab(a_admin))
+probar_o()
+habia = ID_O in servicio._tokens._guardados
+r = c.delete(f"/conectores/{ID_O}", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("al borrar el conector su token también se olvida", habia and r.status_code == 200 and ID_O not in servicio._tokens._guardados, r.text)
+servicio.limite._llamadas.clear()
 
 titulo("5 · descargar la especificación por URL")
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/openapi.json"}, headers=cab(a_admin))
