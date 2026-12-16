@@ -208,6 +208,8 @@ class Respuesta:
     aviso: str | None = None
     #: NEX-659: si usó un conector, cuál, con qué parámetros y cómo salió cada llamada (ver `busqueda_conectores.Consultado`).
     conector: dict | None = None
+    #: NEX-666 «INC-H03»: qué columnas son montos (sus números se enseñan como «$9,048.00»). Ver `columnas_de_dinero`.
+    columnas_dinero: list[int] = field(default_factory=list)
     #: NEX-634 «BS-09»: en qué se fueron los milisegundos de ESTA respuesta, para que quien mide (QA, con las herramientas del navegador) vea dónde: `preparar`
     #: (el tope, el catálogo y buscar si ya se contestó), `ejemplos` (elegirlos por significado: un vector de la pregunta), `modelo` (la suma de sus
     #: llamadas: dos si hubo que corregir), `base` (correr la consulta), `conector` (las llamadas a su API) y `total` (todo, hasta guardar en la bitácora).
@@ -935,6 +937,9 @@ _CAMPO_EN_FILTRADO = re.compile(r"\b(?:WHERE|AND)\b\s*\(*\s*(?:[A-Za-z_][A-Za-z0
 #: `nombreCampo = '…'` y `nombreCampo IN (…)` (2026-12-07): el último tramo de la ruta, sin índices (`socios[2].nombre` → `nombre`).
 _NOMBRE_CAMPO_IGUAL = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?nombreCampo\s*=\s*N?'", re.I)
 _NOMBRE_CAMPO_EN = re.compile(r"(?<![A-Za-z0-9_.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?nombreCampo\s+IN\s*\(", re.I)
+#: Cada vez que la consulta nombra `campo` o `nombreCampo`, y con qué alias (None: sin alias).
+_CAMPO_SUELTO = re.compile(r"\b(?:campo|nombreCampo)\b", re.I)
+_DE_QUE_FUENTE = re.compile(r"(?<![A-Za-z0-9_.\]])(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?(?:campo|nombreCampo)\b", re.I)
 _FIN_DEL_WHERE = re.compile(r"\b(?:GROUP\s+BY|HAVING|ORDER\s+BY)\b", re.I)
 CONSEJO_DOS_CAMPOS = (
     "Cuando la pregunta pone condiciones sobre dos o más campos del mismo documento, no filtres campo en el WHERE: agrupa por documento y archivo y pon "
@@ -955,11 +960,20 @@ def campo_que_no_llega(sql: str) -> str | None:
     en los campos que llegan (válido: el domicilio de `campo = 'domicilio'`) o en otros (vacío); eso lo enseña un ejemplo («¿Cuál es el RFC de
     Juan Pérez?»), no se frena aquí.
 
-    Es prudente a propósito: solo opina de una consulta de UN solo SELECT sobre UNA sola vista, con un WHERE sin OR, sin CASE y sin NOT (…). De
-    cualquier otra (subconsultas, CTE, uniones, JOIN, donde `campo` puede ser de otra fuente o de otro nivel) no dice nada."""
+    Desde el 2026-12-16 (NEX-666 «INC-H03») opina también si hay JOIN, siempre que todos los `campo` de la consulta sean de la MISMA fuente: cada
+    renglón trae uno solo de ella, así que el WHERE lo fija igual. «¿Cuál es el monto de la prima que pagó…?» se quedaba con `de.campo = 'contratante'`
+    y pedía `de.campo = 'importe_pagado'` uniendo los documentos del expediente con sus datos: salía «—» con el monto a la vista.
+
+    Es prudente a propósito: solo opina de una consulta de UN solo SELECT, con un WHERE sin OR, sin CASE y sin NOT (…). De cualquier otra
+    (subconsultas, CTE, uniones, o un JOIN de los datos consigo mismos, donde cada `campo` puede ser de otra fuente o de otro nivel) no dice nada."""
     mascara = _enmascarar(sql)
-    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(r"\b(?:JOIN|APPLY)\b", mascara, re.I):
+    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(r"\bAPPLY\b", mascara, re.I):
         return None
+    if re.search(r"\bJOIN\b", mascara, re.I):
+        de_quien = [m.group(1) for m in _DE_QUE_FUENTE.finditer(mascara)]
+        # Uno que no se supo leer (`[de].campo`) o de dos fuentes: no se opina. Sin alias vale: la base solo lo admite si una sola fuente tiene `campo`.
+        if len(de_quien) != len(_CAMPO_SUELTO.findall(mascara)) or len({a.casefold() for a in de_quien if a}) > 1:
+            return None
     donde = re.search(r"\bWHERE\b", mascara, re.I)
     if not donde:
         return None
@@ -1052,6 +1066,46 @@ def campo_que_no_llega(sql: str) -> str | None:
     )
 
 
+#: Los tipos documentales del expediente desde el que se pregunta (los de sus documentos, extraídos o solo clasificados).
+CONSULTA_TIPOS_DEL_EXPEDIENTE = "SELECT DISTINCT tipoDocumental FROM consulta.vDocumentoDeExpediente WHERE tipoDocumental IS NOT NULL"
+#: `tipoDocumental = '…'`, `tipoDocumentalId = '…'` o la apertura de su `IN (…)`, en el SQL enmascarado.
+_TIPO_NOMBRADO = re.compile(r"\btipoDocumental(Id)?\s*(?:=\s*N?'|IN\s*\()", re.I)
+
+
+def tipos_que_busca(sql: str, catalogo: list[dict]) -> list[str]:
+    """Los tipos documentales por los que filtra la consulta, por su nombre y sin repetir."""
+    mascara = _enmascarar(sql)
+    nombre_de = {str(t.get("id") or "").casefold(): t.get("nombre") or "" for t in catalogo}
+    salida = []
+    for m in _TIPO_NOMBRADO.finditer(mascara):
+        en_lista = m.group(0).endswith("(")
+        cierra = mascara.find(")" if en_lista else "'", m.end())
+        texto = sql[m.end() : cierra if cierra >= 0 else len(sql)]
+        for s in re.findall(r"'((?:[^']|'')*)'", texto) if en_lista else [texto]:
+            s = s.replace("''", "'").strip()
+            s = nombre_de.get(s.casefold(), "") if m.group(1) else s
+            if s and s not in salida:
+                salida.append(s)
+    return salida
+
+
+def tipo_que_no_esta(sql: str, catalogo: list[dict], hay: list[str]) -> str | None:
+    """Para una consulta hecha desde un expediente que no trajo nada: si busca en tipos documentales que ese expediente no tiene (`hay`: los que sí), el motivo,
+    en español, para pedirle otra al modelo; si no, None (NEX-666 «INC-H03», 2026-12-16). El catálogo que ve el modelo es el de toda la organización: en un
+    expediente con el «Recibo de pago de prima», «¿cuánto pagó… en total por su recibo?» se iba al «Comprobante de domicilio» (un recibo de luz también trae
+    un total) y contestaba «—»."""
+    plano = lambda s: "".join(c for c in unicodedata.normalize("NFD", s.casefold()) if unicodedata.category(c) != "Mn").strip()  # noqa: E731
+    buscados = tipos_que_busca(sql, catalogo)
+    tiene = {plano(h) for h in hay}
+    if not buscados or not tiene or any(plano(b) in tiene for b in buscados):
+        return None
+    de = ", ".join(f"«{b}»" for b in buscados[:6])
+    return (
+        f"corrió y no trajo nada: busca en {de}, y en este expediente no hay ningún documento así. Los que tiene son: {', '.join(f'«{h}»' for h in hay[:40])}. Si lo "
+        f"que se pregunta puede venir en uno de esos, búscalo ahí. Si la pregunta es justo por un documento de tipo {de}, deja la misma consulta."
+    )
+
+
 #: `CASE WHEN campo IN ('nombre', 'apellidos') AND valor LIKE` (o `campo = '…' AND valor LIKE`): la búsqueda de una persona en ciertos campos.
 _PERSONA_EN_CAMPOS = re.compile(
     r"(\bCASE\s+WHEN\s+)(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*(?:IN\s*\(\s*(?:N?'[^']*'\s*,?\s*)+\)|=\s*N?'[^']*')\s+AND\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?valor\s+LIKE\b)",
@@ -1073,6 +1127,107 @@ def en_cualquier_campo(sql: str) -> str | None:
         ultimo = m.start(2)
     salida.append(sql[ultimo:])
     return "".join(salida)
+
+
+#: Un campo nombrado con su texto (`campo = '…'`, `nombreCampo = '…'`, con LIKE, o la apertura de `campo IN (…)`) y con qué alias, en el SQL enmascarado.
+_CAMPO_NOMBRADO = re.compile(r"(?<![A-Za-z0-9_.\]])(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?(?:campo|nombreCampo)\s*(?:(?:=|LIKE)\s*N?'|IN\s*\()", re.I)
+_NUMERO_DE_QUIEN = re.compile(r"(?<![A-Za-z0-9_.\]])(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?valorNumero\b", re.I)
+#: Lo que ya no da un monto aunque parta de uno: contar, dividir o multiplicar (un porcentaje, un promedio por persona) y comparar (un 1 o un 0).
+_YA_NO_ES_MONTO = re.compile(r"\bCOUNT(?:_BIG)?\s*\(|[/*%<>]", re.I)
+_INDICE_EN_LA_RUTA = re.compile(r"\[(?:\[\])?[^\]]*\]")
+
+
+def _partes_de_la_consulta(mascara: str) -> tuple[list[tuple[int, int]], int] | None:
+    """Dónde empieza y acaba cada cosa que devuelve la consulta (las del SELECT de fuera) y dónde acaba su lista, o None si no hay uno solo (UNION)."""
+    hondo, desde, fin, cortes = 0, None, None, []
+    for m in re.finditer(r"[(),]|\b(?:SELECT|FROM)\b", mascara, re.I):
+        que = m.group(0).upper()
+        if que == "(":
+            hondo += 1
+        elif que == ")":
+            hondo -= 1
+        elif hondo == 0 and que == "SELECT":
+            if desde is not None:
+                return None
+            desde = m.end()
+        elif hondo == 0 and desde is not None and fin is None:
+            if que == "FROM":
+                fin = m.start()
+            else:
+                cortes.append(m.start())
+    if desde is None or fin is None:
+        return None
+    bordes = [desde, *[c + 1 for c in cortes]], [*cortes, fin]
+    return list(zip(*bordes)), fin
+
+
+def columnas_de_dinero(sql: str, columnas: list[str], catalogo: list[dict]) -> list[int]:
+    """Cuáles columnas de la respuesta son montos, para que la pantalla los escriba como dinero («$9,048.00», no «9,048»): las que salen de `valorNumero` de
+    campos que la organización definió como Moneda (NEX-666 «INC-H03», 2026-12-16). El número viaja igual (se ordena, se grafica y se exporta como número);
+    esto solo dice cómo se lee. Ante la duda, ninguna: un número sin «$» se entiende; unas sesiones con «$», no."""
+    mascara = _enmascarar(sql)
+    partes = _partes_de_la_consulta(mascara)
+    if partes is None or len(partes[0]) > len(columnas):
+        return []
+    # Los tipos documentales que la consulta nombra; si no nombra ninguno, todos. Una llave cuenta como monto si lo es en TODOS los que la tienen.
+    en_texto = {t.replace("''", "'").casefold() for t in re.findall(r"'((?:[^']|'')*)'", sql)}
+    nombrados = [t for t in catalogo if (t.get("nombre") or "").casefold() in en_texto] or catalogo
+    tipos: dict[str, set[str]] = {}
+    for t in nombrados:
+        for c in t.get("campos") or []:
+            llave = str(c.get("llave") or "").casefold()
+            for ruta, de_que in [(llave, c.get("tipoDato"))] + [
+                (r, s.get("tipoDato")) for s in c.get("subcampos") or [] for r in (f"{llave}.{str(s.get('llave') or '').casefold()}", str(s.get("llave") or "").casefold())
+            ]:
+                tipos.setdefault(ruta, set()).add(str(de_que))
+
+    def nombrados_en(desde: int, hasta: int) -> list[tuple[str, str]]:
+        """Los campos que se nombran en ese tramo: de qué alias ('' sin alias) y su ruta, sin el índice de la fila."""
+        salida = []
+        for m in _CAMPO_NOMBRADO.finditer(mascara, desde, hasta):
+            en_lista = m.group(0).endswith("(")
+            cierra = mascara.find(")" if en_lista else "'", m.end())
+            texto = sql[m.end() : cierra if cierra >= 0 else hasta]
+            for s in re.findall(r"'((?:[^']|'')*)'", texto) if en_lista else [texto]:
+                salida.append(((m.group(1) or "").casefold(), _INDICE_EN_LA_RUTA.sub("", s).strip("%").casefold()))
+        return salida
+
+    def es_monto(rutas: list[str]) -> bool:
+        return bool(rutas) and all(tipos.get(r) == {"moneda"} for r in rutas)
+
+    # Lo que filtra el SELECT de fuera (en el ON de un JOIN o en el WHERE), sin lo que filtren sus subconsultas (`documento IN (SELECT … WHERE campo =
+    # 'contratante')`).
+    filtro: list[tuple[str, str]] = []
+    inicio, hondo = partes[1], 0
+    for m in re.finditer(r"\(\s*SELECT\b|[()]", mascara[partes[1] :], re.I):
+        if m.group(0) == ")":
+            if hondo:
+                hondo -= 1
+                if not hondo:
+                    inicio = partes[1] + m.end()
+        elif hondo:
+            hondo += 1
+        elif len(m.group(0)) > 1:
+            filtro += nombrados_en(inicio, partes[1] + m.start())
+            hondo = 1
+    if not hondo:
+        filtro += nombrados_en(inicio, len(mascara))
+    salida = []
+    for i, (a, b) in enumerate(partes[0]):
+        item = re.sub(r"\bAS\s*(?:\[[^\]]*\]|[A-Za-z_]\w*)\s*$", "", mascara[a:b], flags=re.I)
+        if _YA_NO_ES_MONTO.search(item):
+            continue
+        numeros = [(m.group(1) or "").casefold() for m in _NUMERO_DE_QUIEN.finditer(item)]
+        if numeros:
+            # Con los datos unidos consigo mismos (`n` busca a la persona, `s` trae el monto), solo cuentan los campos del alias del que sale el número.
+            campos = nombrados_en(a, b) or [c for c in filtro if len(set(numeros)) == 1 and (not numeros[0] or c[0] == numeros[0])]
+            if es_monto([ruta for _, ruta in campos]):
+                salida.append(i)
+        elif re.search(r"\b" + PIVOTE + r"\b", mascara, re.I):  # las llaves son columnas (`llaves_como_columnas`)
+            palabras = [p.casefold() for p in re.findall(r"(?<!\w)[A-Za-z_][A-Za-z0-9_]*(?![\w(])", item)]
+            if es_monto([p for p in palabras if p in tipos]):
+                salida.append(i)
+    return salida
 
 
 _COLUMNA_INVALIDA = re.compile(r"Invalid column name '([^']+)'")
@@ -1889,6 +2044,11 @@ def _sumar_uso(registro: dict, uso: dict | None) -> None:
         registro["salida"] += uso.get("salida", 0)
 
 
+def _sin_nada(filas: list[list]) -> bool:
+    """La respuesta no trae ningún dato: ni un renglón, o puros vacíos (una suma de nada). Un 0 sí es un dato: «¿cuántos hay?» se contesta con él."""
+    return all(v is None for f in filas for v in f)
+
+
 def aviso_sin_renglones(sql: str, expediente: dict | None) -> str | None:
     """NEX-612: por qué una pregunta hecha desde un expediente no dio renglones, cuando se sabe: no se le ha ejecutado ningún proceso (y se preguntó por
     ejecuciones) o no tiene documentos (y se preguntó por documentos). `expediente` trae sus cuentas (`bitacora.expediente`)."""
@@ -1999,6 +2159,24 @@ async def _responder(
             logger.info("Búsqueda: la consulta buscaba un campo por su nombre; se cambió por su llave, sin el modelo.")
         return arreglada
 
+    async def otro_lado(sql: str) -> str | None:
+        """Si la consulta busca en tipos que el expediente no tiene, qué decirle al modelo para que busque donde sí (`tipo_que_no_esta`)."""
+        try:
+            if not tipos_que_busca(sql, catalogo):
+                return None
+            hay = await asyncio.to_thread(lambda: consulta.consultar(tenant, CONSULTA_TIPOS_DEL_EXPEDIENTE, expediente=fijado))
+            return tipo_que_no_esta(sql, catalogo, sorted(str(f[0]) for f in hay.filas))
+        except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta que había)
+            logger.info("Búsqueda: no se pudo ver qué tipos tiene el expediente (%s); queda la respuesta.", str(exc)[:200])
+            return None
+
+    def de_dinero(sql: str, columnas: list[str]) -> list[int]:
+        try:
+            return columnas_de_dinero(sql, columnas, catalogo)
+        except Exception:  # noqa: BLE001  (es una ayuda: sin ella, el monto se enseña como número)
+            logger.exception("Búsqueda: columnas_de_dinero falló; los montos se enseñan como números.")
+            return []
+
     async def correr(sql: str) -> consulta.Resultado:
         if sql == busqueda_conectores.SIN_DOCUMENTOS:
             return consulta.Resultado(columnas=[], filas=[[]], tope=config.CONSULTA_TOPE_RENGLONES)
@@ -2050,6 +2228,7 @@ async def _responder(
             respuesta = _respuesta_de(r, sql, fuente["explicacion"], 0, fuente["origen"], fuente["id"], sugerencias)
             respuesta.aviso = aviso_sin_renglones(sql, expediente) if not r.filas else None
             respuesta.conector = del_conector
+            respuesta.columnas_dinero = de_dinero(sql, respuesta.columnas)
             return respuesta
 
     # Los ejemplos se eligen por el significado de la pregunta; si sigue una conversación, junto con la anterior («¿y de esas?» sola no dice nada).
@@ -2104,6 +2283,7 @@ async def _responder(
     plan: busqueda_conectores.Plan | None = None
     sin_plan = False  # el que escribió no servía: si ya no da otro, su explicación no puede decir que se le preguntó al conector
     respaldo: tuple[Respuesta, dict] | None = None  # una respuesta que se quiso mejorar: si la segunda vuelta falla, es la que queda
+    en_otro_tipo = False  # la segunda vuelta busca en los tipos que el expediente sí tiene: si tampoco trae nada, queda la primera
     for intento in range(1, INTENTOS + 1):
         registro["intentos"] = intento
         t_modelo = time.monotonic()
@@ -2157,8 +2337,11 @@ async def _responder(
         explicacion = legible(escrito["explicacion"], catalogo)
         if (sin_plan and plan is None) or (plan and busqueda_conectores.nombra_a_otro(explicacion, plan, operaciones)):
             explicacion = ""  # diría que se preguntó donde no se preguntó
+        donde_busco = [f"«{t}»" for t in tipos_que_busca(escrito["consulta"] or "", catalogo)] if en_otro_tipo else []
         escrito["explicacion"] = explicacion or (
-            f"Busqué en tus documentos y pregunté en «{plan.operacion.conector}»." if plan else "Busqué en los datos extraídos de tus documentos."
+            f"Busqué en tus documentos y pregunté en «{plan.operacion.conector}»." if plan
+            else f"Busqué en lo que este expediente tiene de {', '.join(donde_busco)}." if donde_busco
+            else "Busqué en los datos extraídos de tus documentos."
         )
         registro["consulta"] = escrito["consulta"] = escrito["consulta"] or busqueda_conectores.SIN_DOCUMENTOS
         try:
@@ -2221,12 +2404,22 @@ async def _responder(
         respuesta = _respuesta_de(r, sql, explicacion, intento, "modelo", None, escrito["sugerencias"], bool(tomado))
         respuesta.aviso = aviso_sin_renglones(sql, expediente) if not r.filas else None
         respuesta.conector = del_conector
+        respuesta.columnas_dinero = de_dinero(sql, respuesta.columnas)
+        if en_otro_tipo and _sin_nada(respuesta.filas):
+            break
         falta = busqueda_conectores.falta_con_que(plan, del_conector) if plan and intento < INTENTOS else None
+        if falta is not None:
+            logger.info("Búsqueda: la consulta del intento %s no trajo con qué preguntarle al conector; se pide otra.", intento)
+        elif plan is None and fijado is not None and intento < INTENTOS and _sin_nada(respuesta.filas):
+            falta = await otro_lado(sql)
+            if falta is not None:
+                logger.info("Búsqueda: el intento %s buscó en un tipo documental que el expediente no tiene; se pide otra.", intento)
+                en_otro_tipo = True
+                primero["explicacion"] = ""  # decía dónde se buscó, y ahí no era
         if falta is None:
             return respuesta
-        logger.info("Búsqueda: la consulta del intento %s no trajo con qué preguntarle al conector; se pide otra.", intento)
         respaldo = respuesta, dict(registro)
-        correccion, consulta_anterior, conector_anterior = falta, escrito["consulta"], plan.para_el_modelo()
+        correccion, consulta_anterior, conector_anterior = falta, escrito["consulta"], plan.para_el_modelo() if plan else None
     if respaldo:
         respuesta, anotado = respaldo
         registro.update({k: v for k, v in anotado.items() if k not in ("intentos", "entrada", "cache", "salida")})

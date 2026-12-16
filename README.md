@@ -2025,6 +2025,23 @@ Variables (`.env`, todas con default): `BUSQUEDA_TOPE_PERSONA_POR_HORA` (60), `B
 `GEMINI_PRECIO_ENTRADA_USD_MILLON` (0.25), `GEMINI_PRECIO_ENTRADA_CACHE_USD_MILLON` (0.025), `GEMINI_PRECIO_SALIDA_USD_MILLON` (1.50) y
 `EMBEDDINGS_PRECIO_USD_MILLON` (0.15), consultados el 2026-11-23. Prueba: `verificar_busqueda_bitacora.py` (Docker, Google falseado).
 
+### Los montos en la búsqueda (NEX-666, 2026-12-16; migración `0040`)
+
+«¿Cuánto pagó… en total por su recibo?» contestaba «—» con el recibo a la vista («$9,048.00»). Eran dos cosas:
+
+- **El monto no tenía número.** `valorNumero` salía de convertir el texto tal cual, y «$9,048.00» no se convierte: ninguna suma, comparación u orden por dinero servía.
+  La `0040` rehace `nexus.vDatoExtraido` y `consulta.vValorFinalDeEjecucion` para que entiendan un monto escrito (con «$», comas de miles, PESOS, MXN o M.N.). Si el texto no
+  es UNA cifra en pesos (dos montos, otra moneda, «5,000 UMA», un porcentaje, coma decimal), `valorNumero` sigue en NULL. `valor` no cambia: es el texto del documento.
+- **La consulta no podía traerlo.** Se quedaba con `campo = 'contratante'` en el WHERE y pedía `campo = 'importe_pagado'`. `campo_que_no_llega` ya frenaba eso, pero se callaba
+  si había un JOIN. Ahora opina también ahí, cuando todos los `campo` son de la misma fuente, y el modelo la corrige.
+
+Y una tercera, vista al medirlo con el modelo real: hecha sola, la segunda pregunta del reporte buscaba en «Comprobante de domicilio», un tipo que ese expediente no tiene (el
+catálogo que ve el modelo es el de toda la organización). Si desde un expediente la consulta no trae nada y busca en tipos que no están en él, se le pide otra diciéndole cuáles
+sí hay (`tipo_que_no_esta`; solo los nombres de los tipos). Si tampoco trae nada, queda la primera respuesta: «no hay» sigue siendo «no hay».
+
+La respuesta trae además `columnasDinero`: qué columnas son montos (las que salen de `valorNumero` de campos de tipo Moneda), para que la pantalla escriba «$9,048.00» y no «9,048».
+Prueba: `verificar_montos.py`.
+
 ### La búsqueda con conectores (NEX-659, 2026-12-16; migración `0038`)
 
 Para preguntar cosas como «¿qué contribuyentes de este expediente no están al corriente?». Código: `servicios/busqueda_conectores.py`.

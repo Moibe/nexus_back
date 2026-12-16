@@ -25,7 +25,8 @@ organización sobre la cual preguntar: 400 al preguntar.
   seguir. `conector` (NEX-659; null si no usó ninguno) dice qué se consultó fuera: `{conectorId, nombre, operacion, titulo, columnas, filtro, llamadas,
   llamadaDeFila, tope, avisos}`. `columnas` son los índices de las columnas que trajo la API; `llamadas`, una por cada valor distinto con que se le preguntó,
   `{parametros: [{nombre, valor}], ok, estatus, ms, error}`; `llamadaDeFila`, de cada renglón, cuál fue la suya (null: no se consultó); `tope`, `pregunta` o
-  `minuto` si se llegó a uno; y `avisos`, lo que la persona tiene que saber (a cuáles no se les preguntó y por qué, cuáles fallaron).
+  `minuto` si se llegó a uno; y `avisos`, lo que la persona tiene que saber (a cuáles no se les preguntó y por qué, cuáles fallaron). `columnasDinero`
+  (NEX-666): los índices de las columnas que son montos; sus valores viajan como número y se enseñan como «$9,048.00».
 - 400 pregunta vacía o demasiado larga, o el espacio de plataforma.
 - 422 con `codigo`: `no_se_puede` (la pregunta no se responde con estos datos, con el motivo que dio el modelo; también «¿y de esas?» sin preguntas
   anteriores), `consulta_invalida` (lo que escribió el modelo no pasó la revisión ni corregido, o la base lo rechazó dos veces), `tardo` (pasó del tiempo
@@ -119,7 +120,7 @@ def _anotar(accion: str, actor: aislamiento.Actor, tenant: str, **datos) -> None
         "de los documentos no se mandan al modelo. Con `conversacion` (NEX-611) la pregunta se entiende con las anteriores de esa conversación (al modelo "
         "solo van esas preguntas y sus consultas). Si quien administra dejó que la Búsqueda use algún conector (NEX-659), la respuesta puede traer además lo "
         "que contestó su API, y `conector` dice cuál y con qué parámetros. Cualquier rol que opere en la organización. 200 `{columnas, filas, hayMas, tope, "
-        "milisegundos, consulta, explicacion, intentos, preguntaId, origen, reusoDe, conversacion, turno, usaAnteriores, sugerencias, conector}`; 400 "
+        "milisegundos, consulta, explicacion, intentos, preguntaId, origen, reusoDe, conversacion, turno, usaAnteriores, sugerencias, conector, columnasDinero}`; 400 "
         "pregunta vacía o larga; 422 "
         "`no_se_puede`, `consulta_invalida` o `tardo` (con `conversacion` y `turno`); 429 `tope` (con `reintentarEn`) o cuota del modelo; 502/503 el "
         "modelo o la conexión no están disponibles."
@@ -182,6 +183,7 @@ async def preguntar(entrada: Pregunta, authorization: str | None = Header(defaul
         "expediente": r.expediente,
         "aviso": r.aviso,
         "conector": r.conector,
+        "columnasDinero": r.columnas_dinero,
     }
 
 
