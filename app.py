@@ -461,6 +461,25 @@ app.include_router(
     dependencies=[Depends(exigir_llave)],
 )
 
+# Los ejemplos CANDIDATOS (HU 8 de HITL, NEX-625, migración 0035): un documento revisado en su expediente se registra como candidato a ejemplo de
+# su tipo, y quien administra el tipo lo activa (queda como un ejemplo etiquetado más) o lo descarta. Lo del tipo va bajo `/tipos-documentales` y lo
+# del documento bajo `/expedientes`; las dos con llave Y JWT.
+from routers.ejemplos_candidatos import router as ejemplos_candidatos_router  # noqa: E402
+from routers.ejemplos_candidatos import router_documentos as ejemplos_candidatos_documentos_router  # noqa: E402
+
+app.include_router(
+    ejemplos_candidatos_router,
+    prefix="/tipos-documentales",
+    tags=["Tipos documentales"],
+    dependencies=[Depends(exigir_llave)],
+)
+app.include_router(
+    ejemplos_candidatos_documentos_router,
+    prefix="/expedientes",
+    tags=["Expedientes"],
+    dependencies=[Depends(exigir_llave)],
+)
+
 # Los procesos de cada organización (el motor de reglas: tipos documentales como entradas y operadores como reglas). Aquí solo se
 # GUARDA el dibujo del lienzo; no hay motor que los corra todavía. Como los tipos documentales: llave de servicio Y JWT (HU11).
 from routers.procesos import router as procesos_router  # noqa: E402
