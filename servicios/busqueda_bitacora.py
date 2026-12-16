@@ -7,6 +7,9 @@ Quién, de qué organización y cuándo; cómo terminó (`outcome`), la consulta
 igual anterior), cuántos renglones dio, cuánto tardó, los tokens del modelo y lo que costó. **Los renglones de la respuesta no se guardan.** Se guarda
 TODA pregunta que llega con una organización válida y texto: también las que fallan, las que se cortan por tiempo y las que frenó el tope.
 
+Si usó un conector (NEX-659, migración 0038), `connectorJson` dice cuál, con qué plan y qué parámetros llevó cada llamada y cómo salió; lo que contestó la
+API tampoco se guarda. Un ejemplo se queda solo con el plan, que es lo que se vuelve a usar.
+
 ## Topes
 
 Por persona en la última hora y por organización en las últimas 24 horas (`config.BUSQUEDA_TOPE_*`), contando lo que hay en la bitácora salvo lo que ya
@@ -138,6 +141,8 @@ def nuevo_registro(tenant: str, usuario: str, pregunta: str, clave: str) -> dict
         "conversacion": None, "turno": None, "usaAnteriores": None, "sugerencias": None,
         # NEX-612: el expediente desde el que se preguntó (None: el Módulo de uso).
         "expediente": None,
+        # NEX-659: lo que se consultó en un conector (`busqueda_conectores.Consultado.bitacora`).
+        "conector": None,
     }
 
 
@@ -158,8 +163,8 @@ def guardar(r: dict) -> str | None:
             cur.execute(
                 "INSERT INTO nexus.searchQuestions (publicId, tenant, userGuid, question, questionKey, outcome, origin, reusedFrom, sqlText, explanation, "
                 "detail, resultRows, hasMore, attempts, durationMs, databaseMs, model, inputTokens, cachedTokens, outputTokens, embeddingTokens, costUsd, "
-                "catalogHash, examplesJson, conversationId, turn, usesContext, suggestionsJson, caseId) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "catalogHash, examplesJson, conversationId, turn, usesContext, suggestionsJson, caseId, connectorJson) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 publico, r["tenant"], r["usuario"], r["pregunta"][:500], r["clave"][:500], r["resultado"], r["origen"], r["reusoDe"], r["consulta"],
                 (r["explicacion"] or None) and r["explicacion"][:300], (r["detalle"] or None) and str(r["detalle"])[:500], r["renglones"],
                 r["hayMas"], min(255, int(r["intentos"])), max(0, int(r["ms"])), r["msBase"], r["modelo"],
@@ -167,6 +172,7 @@ def guardar(r: dict) -> str | None:
                 Decimal(str(round(costo(r["entrada"], r["cache"], r["salida"], r["embeddings"]), 6))) if usados else Decimal("0"),
                 r["huella"], json.dumps(r["ejemplos"]) if r["ejemplos"] is not None else None,
                 conversacion, turno, usa, json.dumps(sugerencias, ensure_ascii=False) if sugerencias else None, r.get("expediente"),
+                json.dumps(r["conector"], ensure_ascii=False) if r.get("conector") and r["resultado"] == "ok" else None,
             )
         return publico
     except Exception:  # noqa: BLE001 — la bitácora nunca tumba una respuesta
@@ -217,10 +223,21 @@ def sugerencias_de(texto: object) -> list[str]:
     return [s for s in v if isinstance(s, str) and s.strip()][:MAX_SUGERENCIAS] if isinstance(v, list) else []
 
 
+def conector_de(texto: object) -> dict | None:
+    """Lo guardado en `connectorJson` (NEX-659); None si no se usó un conector."""
+    return json.loads(texto) if texto else None
+
+
+def conector_usado(texto: object) -> dict | None:
+    """El conector de una pregunta o de un ejemplo, para quien lo revisa: `{nombre, titulo}` (la operación)."""
+    plan = (conector_de(texto) or {}).get("plan")
+    return {"nombre": plan["conector"], "titulo": plan["titulo"]} if plan else None
+
+
 def conversacion(tenant: str, usuario: str, conversacion_id: str, limite: int = 5, expediente: str | None = None) -> dict | None:
     """Lo anterior de una conversación de ESA persona en ESA organización: `{turno, historial}`, con `turno` el número que le toca a la pregunta nueva y
     `historial` las últimas `limite` preguntas que salieron bien o que el modelo dijo que no se pueden responder, de la más vieja a la más reciente:
-    `[{pregunta, explicacion, consulta, noSePuede, usaAnteriores}]`. `None` si no hay nada (un id que no existe, o de otra persona u organización): entonces
+    `[{pregunta, explicacion, consulta, conector, noSePuede, usaAnteriores}]`. `None` si no hay nada (un id que no existe, o de otra persona u organización): entonces
     la pregunta empieza una conversación nueva. NEX-612: y del mismo ámbito, `expediente` (None: el Módulo de uso): una conversación de un expediente
     no sigue en otro ni en el Módulo de uso."""
     if not isinstance(conversacion_id, str) or not RE_CONVERSACION.fullmatch(conversacion_id):
@@ -236,7 +253,7 @@ def conversacion(tenant: str, usuario: str, conversacion_id: str, limite: int = 
         if ultimo is None:
             return None
         cur.execute(
-            "SELECT TOP (?) question, explanation, sqlText, outcome, detail, usesContext FROM nexus.searchQuestions "
+            "SELECT TOP (?) question, explanation, sqlText, outcome, detail, usesContext, connectorJson FROM nexus.searchQuestions "
             f"WHERE tenant = ? AND userGuid = ? AND conversationId = ? {ambito} AND outcome IN ('ok', 'no_se_puede') ORDER BY questionId DESC",
             max(1, min(20, int(limite))), tenant, usuario, conversacion_id, *extra,
         )
@@ -246,6 +263,7 @@ def conversacion(tenant: str, usuario: str, conversacion_id: str, limite: int = 
             "pregunta": f["question"],
             "explicacion": (f["explanation"] or "") if f["outcome"] == "ok" else "",
             "consulta": f["sqlText"] if f["outcome"] == "ok" else None,
+            "conector": conector_de(f["connectorJson"]),
             "noSePuede": (f["detail"] or "") if f["outcome"] == "no_se_puede" else None,
             "usaAnteriores": bool(f["usesContext"]),
         }
@@ -302,7 +320,7 @@ def expediente(tenant: str, expediente_id: str) -> dict | None:
 # ── Reusar ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def reusable(tenant: str, clave: str, huella: str, en_expediente: bool = False) -> dict | None:
-    """La consulta que ya existe para esta misma pregunta en la organización: `{origen, id, consulta, explicacion, sugerencias}` o `None`. Una respuesta que
+    """La consulta que ya existe para esta misma pregunta en la organización: `{origen, id, consulta, conector, explicacion, sugerencias}` o `None`. Una respuesta que
     tomó algo de su conversación (NEX-611) no cuenta: suelta, la misma pregunta quiere decir otra cosa. NEX-612: solo del mismo ámbito (`en_expediente`:
     lo que se preguntó desde CUALQUIER expediente —la base acota la consulta al de ahora—; si no, lo del Módulo de uso). Un ejemplo es del ámbito de la
     pregunta de la que salió (uno sin ella cuenta como del Módulo de uso)."""
@@ -310,16 +328,17 @@ def reusable(tenant: str, clave: str, huella: str, en_expediente: bool = False) 
     ambito = "caseId IS NOT NULL" if en_expediente else "caseId IS NULL"
     with tablas.lectura() as cur:
         cur.execute(
-            "SELECT e.publicId, e.sqlText, e.explanation, q.suggestionsJson FROM nexus.searchExamples e "
+            "SELECT e.publicId, e.sqlText, e.explanation, e.connectorJson, q.suggestionsJson FROM nexus.searchExamples e "
             "LEFT JOIN nexus.searchQuestions q ON q.questionId = e.sourceQuestionId AND q.tenant = e.tenant WHERE e.tenant = ? AND e.questionKey = ? "
             f"AND {ambito_ejemplo}",
             tenant, clave,
         )
         e = tablas.una(cur)
         if e:
-            return {"origen": "ejemplo", "id": e["publicId"], "consulta": e["sqlText"], "explicacion": e["explanation"] or "", "sugerencias": sugerencias_de(e["suggestionsJson"])}
+            return {"origen": "ejemplo", "id": e["publicId"], "consulta": e["sqlText"], "conector": conector_de(e["connectorJson"]),
+                    "explicacion": e["explanation"] or "", "sugerencias": sugerencias_de(e["suggestionsJson"])}
         cur.execute(
-            "SELECT TOP (1) publicId, sqlText, explanation, useful, suggestionsJson FROM nexus.searchQuestions "
+            "SELECT TOP (1) publicId, sqlText, explanation, useful, suggestionsJson, connectorJson FROM nexus.searchQuestions "
             f"WHERE tenant = ? AND questionKey = ? AND outcome = 'ok' AND catalogHash = ? AND (usesContext IS NULL OR usesContext = 0) AND {ambito} "
             "ORDER BY questionId DESC",
             tenant, clave, huella,
@@ -327,7 +346,8 @@ def reusable(tenant: str, clave: str, huella: str, en_expediente: bool = False) 
         p = tablas.una(cur)
     # `useful` es bit: True, False o None. Una respuesta marcada «no me sirvió» no se repite: se le vuelve a preguntar al modelo.
     if p and p["sqlText"] and p["useful"] is not False:
-        return {"origen": "anterior", "id": p["publicId"], "consulta": p["sqlText"], "explicacion": p["explanation"] or "", "sugerencias": sugerencias_de(p["suggestionsJson"])}
+        return {"origen": "anterior", "id": p["publicId"], "consulta": p["sqlText"], "conector": conector_de(p["connectorJson"]),
+                "explicacion": p["explanation"] or "", "sugerencias": sugerencias_de(p["suggestionsJson"])}
     return None
 
 
@@ -383,13 +403,13 @@ def por_revisar(tenant: str, limite: int = 50) -> list[dict]:
         cur.execute(
             # (SQL Server no acepta COUNT(DISTINCT …) OVER: las personas se cuentan con una subconsulta.)
             "WITH utiles AS ("
-            "  SELECT q.questionId, q.publicId, q.questionKey, q.question, q.sqlText, q.explanation, q.resultRows, q.createdAt, q.userGuid,"
+            "  SELECT q.questionId, q.publicId, q.questionKey, q.question, q.sqlText, q.explanation, q.connectorJson, q.resultRows, q.createdAt, q.userGuid,"
             "    ROW_NUMBER() OVER (PARTITION BY q.questionKey ORDER BY q.questionId DESC) AS n"
             "  FROM nexus.searchQuestions q"
             "  WHERE q.tenant = ? AND q.outcome = 'ok' AND q.useful = 1 AND q.dismissedAt IS NULL AND (q.usesContext IS NULL OR q.usesContext = 0)"
             "    AND NOT EXISTS (SELECT 1 FROM nexus.searchExamples e WHERE e.tenant = q.tenant AND e.questionKey = q.questionKey)"
             ") "
-            "SELECT TOP (?) u.publicId, u.question, u.sqlText, u.explanation, u.resultRows, u.createdAt,"
+            "SELECT TOP (?) u.publicId, u.question, u.sqlText, u.explanation, u.connectorJson, u.resultRows, u.createdAt,"
             "  (SELECT COUNT(DISTINCT y.userGuid) FROM nexus.searchQuestions y WHERE y.tenant = ? AND y.questionKey = u.questionKey AND y.useful = 1"
             "     AND y.dismissedAt IS NULL AND (y.usesContext IS NULL OR y.usesContext = 0)) AS personas,"
             "  (SELECT COUNT(*) FROM nexus.searchQuestions x WHERE x.tenant = ? AND x.questionKey = u.questionKey AND x.outcome <> 'tope'"
@@ -402,7 +422,7 @@ def por_revisar(tenant: str, limite: int = 50) -> list[dict]:
             {
                 "id": f["publicId"], "pregunta": f["question"], "consulta": f["sqlText"], "explicacion": f["explanation"] or "",
                 "renglones": f["resultRows"], "en": momento(f["createdAt"]), "veces": int(f["veces"]), "personasUtil": int(f["personas"]),
-                "autor": _persona(f, "autor"),
+                "autor": _persona(f, "autor"), "conector": conector_usado(f["connectorJson"]),
             }
             for f in tablas.filas(cur)
         ]
@@ -412,7 +432,7 @@ def ejemplos(tenant: str) -> list[dict]:
     """Los ejemplos aprobados de la organización, el más reciente primero, con quién lo aprobó y cuántas veces se reusó su consulta tal cual."""
     with tablas.lectura() as cur:
         cur.execute(
-            "SELECT e.publicId, e.question, e.sqlText, e.explanation, e.approvedAt,"
+            "SELECT e.publicId, e.question, e.sqlText, e.explanation, e.connectorJson, e.approvedAt,"
             "  (SELECT COUNT(*) FROM nexus.searchQuestions q WHERE q.tenant = e.tenant AND q.reusedFrom = e.publicId) AS reusos,"
             "  us.guid AS aprobadorGuid, us.firstName AS aprobadorNombre, us.lastName AS aprobadorApellido, us.email AS aprobadorCorreo "
             "FROM nexus.searchExamples e LEFT JOIN nexus.users us ON us.guid = e.approvedBy WHERE e.tenant = ? ORDER BY e.exampleId DESC",
@@ -422,6 +442,7 @@ def ejemplos(tenant: str) -> list[dict]:
             {
                 "id": f["publicId"], "pregunta": f["question"], "consulta": f["sqlText"], "explicacion": f["explanation"] or "",
                 "aprobadoEn": momento(f["approvedAt"]), "reusos": int(f["reusos"]), "aprobadoPor": _persona(f, "aprobador"),
+                "conector": conector_usado(f["connectorJson"]),
             }
             for f in tablas.filas(cur)
         ]
@@ -433,7 +454,8 @@ def aprobar(tenant: str, actor: str, pregunta_id: str) -> dict:
     try:
         with tablas.transaccion() as cur:
             cur.execute(
-                "SELECT questionId, question, questionKey, sqlText, explanation, outcome, usesContext FROM nexus.searchQuestions WHERE publicId = ? AND tenant = ?",
+                "SELECT questionId, question, questionKey, sqlText, explanation, outcome, usesContext, connectorJson FROM nexus.searchQuestions "
+                "WHERE publicId = ? AND tenant = ?",
                 pregunta_id, tenant,
             )
             q = tablas.una(cur)
@@ -448,9 +470,10 @@ def aprobar(tenant: str, actor: str, pregunta_id: str) -> dict:
             if ya:
                 raise YaEsEjemplo(ya[0])
             cur.execute(
-                "INSERT INTO nexus.searchExamples (publicId, tenant, question, questionKey, sqlText, explanation, sourceQuestionId, approvedBy) "
-                "OUTPUT INSERTED.approvedAt VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                publico, tenant, q["question"], q["questionKey"], q["sqlText"], q["explanation"], q["questionId"], actor,
+                "INSERT INTO nexus.searchExamples (publicId, tenant, question, questionKey, sqlText, explanation, connectorJson, sourceQuestionId, approvedBy) "
+                "OUTPUT INSERTED.approvedAt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                publico, tenant, q["question"], q["questionKey"], q["sqlText"], q["explanation"],
+                json.dumps({"plan": conector_de(q["connectorJson"])["plan"]}, ensure_ascii=False) if q["connectorJson"] else None, q["questionId"], actor,
             )
             en = cur.fetchone()[0]
     except pyodbc.IntegrityError as exc:
@@ -497,11 +520,11 @@ def quitar_ejemplo(tenant: str, actor: str, ejemplo_id: str) -> dict:
 # ── Para elegir ejemplos ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def ejemplos_para_elegir(tenant: str) -> list[dict]:
-    """Los ejemplos aprobados de la organización con su vector (si ya lo tienen): `[{id, pregunta, consulta, vector, etiqueta}]`, los más viejos primero
+    """Los ejemplos aprobados de la organización con su vector (si ya lo tienen): `[{id, pregunta, consulta, conector, vector, etiqueta}]`, los más viejos primero
     (hasta `MAX_EJEMPLOS_A_ELEGIR`, los más recientes)."""
     with tablas.lectura() as cur:
         cur.execute(
-            "SELECT * FROM (SELECT TOP (?) exampleId, publicId, question, sqlText, embeddingJson, embeddingModel FROM nexus.searchExamples "
+            "SELECT * FROM (SELECT TOP (?) exampleId, publicId, question, sqlText, connectorJson, embeddingJson, embeddingModel FROM nexus.searchExamples "
             "WHERE tenant = ? ORDER BY exampleId DESC) x ORDER BY exampleId",
             MAX_EJEMPLOS_A_ELEGIR, tenant,
         )
@@ -514,7 +537,8 @@ def ejemplos_para_elegir(tenant: str) -> list[dict]:
                     vector = v if isinstance(v, list) else None
                 except ValueError:
                     vector = None
-            salida.append({"id": f["publicId"], "pregunta": f["question"], "consulta": f["sqlText"], "vector": vector, "etiqueta": f["embeddingModel"]})
+            salida.append({"id": f["publicId"], "pregunta": f["question"], "consulta": f["sqlText"], "conector": conector_de(f["connectorJson"]),
+                           "vector": vector, "etiqueta": f["embeddingModel"]})
         return salida
 
 

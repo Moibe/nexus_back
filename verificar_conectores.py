@@ -9,25 +9,46 @@ lo rechaza. Lo que se prueba:
 - leer la especificación: OpenAPI 3.1 en JSON y 3.0 en YAML, Swagger 2; `$ref` locales, `anyOf [X, null]`, arreglos y cómo viajan, ejemplos,
   valores por omisión, enums; solo GET (las demás se cuentan como ignoradas); ids únicos; rechazos (vacía, sin paths, sin versión, sin GET, YAML
   con alias, más de 3 MB);
-- la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL;
+- qué datos trae cada operación, para la Búsqueda (NEX-659): los que declara la especificación (`$ref`, `allOf`, listas, Swagger 2, un ejemplo) y los que se
+  aprenden de una respuesta, de los que solo se guardan nombres y tipos (lo demás de la Búsqueda está en `verificar_busqueda_conectores.py`);
+- la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL, un certificado que no firmó
+  ninguna autoridad conocida;
 - la ruta: alta (con y sin credencial), listado, detalle, edición (conserva la credencial si no se manda, la pide si cambia el tipo), nombre
   repetido 409, borrado; la credencial NUNCA sale en una respuesta ni en la bitácora y en la base va cifrada;
 - probar: parámetros de ruta, consulta (también arreglos repetidos o con comas) y cabecera; la credencial llega a la API por cabecera, por consulta
   (tapada en la URL que se enseña) o basic; obligatorios que faltan; un 404 de la API; una redirección no se sigue; la última prueba queda anotada;
+- OAuth2 con client credentials (NEX-660): lo que sugiere la especificación; el client id y el secret cifrados y sin volver a salir; el token se pide al
+  momento, se reutiliza, se renueva al vencer o si la API lo rechaza, y lo pide uno solo aunque lleguen varias llamadas a la vez; la credencial en la
+  cabecera o en el cuerpo, según el servidor; qué dice la prueba cuando no se consigue; qué pasa al editar;
+- que la credencial no salga por un costado: en una respuesta que la repite, en una redirección ni en el log del servidor;
 - permisos y aislamiento: un Viewer recibe 403; otra organización no ve ni toca el conector (404 y CROSS_TENANT_ACCESS);
-- la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo).
+- la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo);
+- lo que ve Nexus Monitor (NEX-661): cada llamada deja un renglón sin sus parámetros, con de dónde vino y cómo terminó; las de 7 y 30 días, también las
+  de un conector ya borrado; y nunca la credencial, ni siquiera si va en la ruta de la URL base.
 """
 
 import base64
+import ipaddress
 import json
+import logging
 import os
 import secrets
+import socket
+import ssl
 import sys
 import tempfile
 import threading
+import time
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from types import SimpleNamespace
+from urllib.parse import parse_qs, quote_plus, unquote_plus, urlsplit
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -44,6 +65,7 @@ import pruebas_sql  # noqa: E402
 
 BASE = pruebas_sql.preparar("nexus-conectores", 14345)
 
+import pyodbc  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
 
 os.environ["WEBHOOKS_CLAVE_CIFRADO"] = Fernet.generate_key().decode()
@@ -52,7 +74,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import app  # noqa: E402
 import config  # noqa: E402
-from servicios import auditoria, auth, usuarios  # noqa: E402
+from servicios import auditoria, auth, conectores_uso, usuarios  # noqa: E402
 from servicios import conectores as servicio  # noqa: E402
 
 config.WEBHOOKS_CLAVE_CIFRADO = os.environ["WEBHOOKS_CLAVE_CIFRADO"]
@@ -107,13 +129,79 @@ def sumar_persona(bearer_admin: str, correo: str, rol: str, contrasena: str) -> 
 recibidas: list[dict] = []
 
 
+class Autorizacion:
+    """El servidor de autorización de la «API de terceros»: lo que acepta y lo que ha entregado."""
+
+    cliente = "biblio-cliente-01"
+    secreto = "Zx/9+k=&% " + secrets.token_hex(8)  # con lo que hay que codificar en la cabecera y en el cuerpo
+    donde = "cabecera"  # dónde acepta la credencial: «cabecera» o «cuerpo»
+    vida: object = 3600  # expires_in; None = no lo dice
+    demora = 0.0
+    pedidos: list[dict] = []
+    vigentes: set[str] = set()
+
+
 class Api(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silencio
         pass
 
+    def do_POST(self):  # noqa: N802
+        partes = urlsplit(self.path)
+        crudo = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
+        formulario = {k: v[0] for k, v in parse_qs(crudo, keep_blank_values=True).items()}
+        Autorizacion.pedidos.append({"ruta": partes.path, "cabeceras": {k.lower(): v for k, v in self.headers.items()}, "formulario": formulario})
+        time.sleep(Autorizacion.demora)
+        if partes.path == "/oauth/mudado":
+            self.send_response(302)
+            self.send_header("Location", API + "/oauth/token")
+            self.end_headers()
+        elif partes.path == "/oauth/pagina":
+            self._texto(200, "<!doctype html><html><body>Entrar</body></html>", "text/html")
+        elif partes.path == "/oauth/caido":
+            self._texto(500, "Internal Server Error", "text/plain")
+        elif partes.path == "/oauth/eco":
+            self._json(400, {"error": "invalid_grant", "error_description": f"No se aceptó {Autorizacion.cliente} con {Autorizacion.secreto}."})
+        elif partes.path in ("/oauth/token", "/oauth/v2/token"):
+            self._entregar(formulario)
+        else:
+            self._json(404, {"mensaje": "aquí no es"})
+
+    def _entregar(self, formulario):
+        basic = self.headers.get("authorization") or ""
+        if Autorizacion.donde == "cabecera":
+            par = base64.b64decode(basic[6:]).decode() if basic.startswith("Basic ") else ":"
+            credencial = tuple(unquote_plus(x) for x in par.split(":", 1))
+        else:
+            credencial = (formulario.get("client_id"), formulario.get("client_secret"))
+        if credencial != (Autorizacion.cliente, Autorizacion.secreto):
+            self._json(401, {"error": "invalid_client"})
+        elif formulario.get("grant_type") != "client_credentials":
+            self._json(400, {"error": "unsupported_grant_type"})
+        elif set((formulario.get("scope") or "").split()) - {"leer", "escribir", "clima:leer"}:
+            self._json(400, {"error": "invalid_scope", "error_description": "Permiso desconocido"})
+        else:
+            token = "tok." + secrets.token_urlsafe(24)
+            Autorizacion.vigentes.add(token)
+            self._json(200, {"access_token": token, "token_type": "Bearer", **({} if Autorizacion.vida is None else {"expires_in": Autorizacion.vida})})
+
     def do_GET(self):  # noqa: N802
         partes = urlsplit(self.path)
         recibidas.append({"ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": {k.lower(): v for k, v in self.headers.items()}})
+        if partes.path == "/v1/saldo":
+            portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+            self._json(200, {"saldo": 1250.5}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
+            return
+        if partes.path == "/v1/rechaza":
+            self._json(401, {"error": "insufficient_scope"})
+            return
+        if partes.path == "/v1/eco":  # como httpbin o postman-echo: repite lo que recibió
+            self._json(200, {"cabeceras": dict(self.headers.items()), "url": API + self.path, "numero": 12345678})
+            return
+        if partes.path == "/v1/con-barra":  # como FastAPI: redirige con la consulta completa
+            self.send_response(307)
+            self.send_header("Location", f"{API}{partes.path}/?{partes.query}")
+            self.end_headers()
+            return
         if partes.path.startswith("/v1/clima/"):
             ciudad = partes.path.rsplit("/", 1)[1]
             cuerpo = {"ciudad": ciudad, "temperatura": 21.5, "unidades": parse_qs(partes.query).get("unidades", ["c"])[0]}
@@ -179,6 +267,22 @@ SPEC_31 = {
     },
 }
 
+SPEC_OAUTH = {
+    "openapi": "3.0.3",
+    "info": {"title": "Banco"},
+    "servers": [{"url": API + "/v1"}],
+    "components": {"securitySchemes": {
+        "llave": {"type": "apiKey", "in": "header", "name": "X-API-Key"},
+        "oauth": {"type": "oauth2", "flows": {"clientCredentials": {"tokenUrl": API + "/oauth/token", "scopes": {"leer": "Ver saldos", "escribir": "Mover"}}}},
+    }},
+    "paths": {
+        "/saldo": {"get": {"operationId": "saldo", "parameters": [{"name": "Authorization", "in": "header", "schema": {"type": "string"}}]}},
+        "/rechaza": {"get": {"operationId": "rechaza"}},
+        "/eco": {"get": {"operationId": "eco", "parameters": [{"name": "rfc", "in": "query", "schema": {"type": "string"}}]}},
+        "/con-barra": {"get": {"operationId": "con_barra"}},
+    },
+}
+
 SPEC_YAML = f"""
 openapi: 3.0.3
 info:
@@ -241,6 +345,51 @@ for texto, motivo in (
     except servicio.Invalido as exc:
         rev(f"se rechaza ({motivo}): {exc}", motivo.lower() in str(exc).lower(), str(exc))
 
+# ── [1b] Qué datos trae una operación (NEX-659) ─────────────────────────────
+titulo("1b · qué datos trae una operación")
+
+
+def declara(respuestas, esquemas: dict | None = None, **doc) -> dict[str, str]:
+    """`{campo: tipo}` de una operación que contesta `respuestas`."""
+    op = {"responses": respuestas}
+    doc = {"openapi": "3.0.0", "components": {"schemas": esquemas or {}}, "paths": {"/x": {"get": op}}, **doc}
+    analisis, crudas = servicio._analizar(doc)
+    return {d["campo"]: d["tipo"] for d in servicio._datos_declarados(doc, crudas[analisis["operaciones"][0]["id"]])}
+
+
+def en_json(**medio) -> dict:
+    return {"200": {"content": {"application/json": medio}}}
+
+
+TEXTO, NUMERO = {"type": "string"}, {"type": "number"}
+persona = {"type": "object", "properties": {"nombre": TEXTO, "jefe": {"$ref": "#/components/schemas/Persona"}}}
+anidados = declara(en_json(schema={"$ref": "#/components/schemas/Persona"}), {"Persona": persona})
+rev("un esquema que se llama a sí mismo no se cicla: los menos anidados primero, hasta seis niveles", list(anidados)[:2] == ["nombre", "jefe.nombre"] and len(anidados) == 6, anidados)
+rev("allOf suma lo heredado, y de oneOf y anyOf se toma lo de todas",
+    declara(en_json(schema={"allOf": [{"$ref": "#/components/schemas/Base"}, {"properties": {"b": NUMERO}}], "oneOf": [{"properties": {"c": TEXTO}}, {"properties": {"d": {"type": "boolean"}}}]}),
+            {"Base": {"properties": {"a": TEXTO}}}) == {"a": "texto", "b": "numero", "c": "texto", "d": "si_no"})
+rev("una lista en la raíz, una de textos y una dentro de otra",
+    declara(en_json(schema={"type": "array", "items": {"properties": {"x": NUMERO, "etiquetas": {"type": "array", "items": TEXTO}, "hijos": {"type": "array", "items": {"properties": {"y": {"type": "string", "format": "date-time"}}}}}}}))
+    == {"[].x": "numero", "[].etiquetas[]": "texto", "[].hijos[].y": "fecha"})
+rev("OpenAPI 3.1 con un tipo que acepta null, y un 201 cuando no hay 200", declara({"201": {"content": {"application/json; charset=utf-8": {"schema": {"properties": {"x": {"type": ["integer", "null"]}}}}}}}) == {"x": "numero"})
+rev("`default` si no hay otra; un 404 no cuenta", declara({"default": {"content": {"text/json": {"schema": {"properties": {"x": TEXTO}}}}}}) == {"x": "texto"} and declara({"404": {"content": {"application/json": {"schema": {"properties": {"x": TEXTO}}}}}}) == {})
+rev("Swagger 2: el esquema va directo en la respuesta", declara({"200": {"schema": {"$ref": "#/definitions/C"}}}, openapi="2.0", swagger="2.0", definitions={"C": {"properties": {"monto": NUMERO}}}) == {"monto": "numero"})
+rev("sin esquema, los de su ejemplo (suelto o de la lista de ejemplos)",
+    declara(en_json(example={"folio": "A1", "total": 3})) == {"folio": "texto", "total": "numero"} and declara(en_json(examples={"uno": {"value": {"activo": True}}})) == {"activo": "si_no"})
+rev("un nombre con punto, corchetes o comillas angulares no se puede escribir en una ruta: se deja fuera", declara(en_json(schema={"properties": {"a.b": TEXTO, "c[0]": TEXTO, "d»": TEXTO, "con espacio": TEXTO}})) == {"con espacio": "texto"})
+rev("una respuesta que no es JSON, sin respuestas o mal formada: ninguno", declara({"200": {"content": {"text/csv": {"schema": TEXTO}}}}) == {} and declara(None) == {} and declara({"200": "ok"}) == {} and declara(en_json(schema="x")) == {})
+rev("una especificación con cientos de datos se conoce entera (la del clima declara más de 800), hasta 1,000",
+    [len(declara(en_json(schema={"properties": {f"c{i}": TEXTO for i in range(n)}}))) for n in (850, 1500)] == [850, 1000])
+aprende = lambda x: {d["campo"]: d["tipo"] for d in servicio._datos_aprendidos(x)}  # noqa: E731
+rev("de una respuesta se aprende el nombre y el tipo de cada dato; el que vino vacío toma el tipo del siguiente elemento",
+    aprende({"rfc": "XAXX010101000", "n": 1.5, "ok": False, "dia": "2026-01-31T10:00:00", "lista": [{"a": None}, {"a": 3}], "nada": None, "vacia": []})
+    == {"rfc": "texto", "n": "numero", "ok": "si_no", "dia": "fecha", "nada": "texto", "lista[].a": "numero"})
+rev("un nombre con pinta de dato no se guarda: un RFC, una fecha, un correo, una persona",
+    aprende({"XAXX010101000": {"x": 1}, "2026-01-31": 2, "ana@ejemplo.com": 3, "Ana Pérez": 4, "situación_fiscal": 5, "$id": 6, "col2": 7}) == {"situación_fiscal": "numero", "col2": "numero"})
+rev("un objeto con cientos de llaves es un directorio, no un registro", aprende({"clientes": {f"cliente_{'abcdefghij'[i % 10]}{i}": 1 for i in range(200)}, "total": 200}) == {"total": "numero"})
+rev("y de una respuesta se aprenden hasta 60", len(aprende([{f"a{'bcdefghij'[i % 9]}{i}": 1 for i in range(50)}, {f"z{'bcdefghij'[i % 9]}{i}": 1 for i in range(50)}])) == 60)
+rev("un texto, un número o nada: ninguno", aprende("hola") == aprende(3) == aprende(None) == {})
+
 # ── [2] La guarda ───────────────────────────────────────────────────────────
 titulo("2 · la guarda contra SSRF")
 for url, pista in (
@@ -263,6 +412,38 @@ try:
 except servicio.Rechazo as exc:
     rev("sin el permiso de desarrollo, loopback (http://127.0.0.1) se rechaza", True)
 config.WEBHOOKS_PERMITIR_LOCAL = True
+
+
+def certificado_propio() -> bytes:
+    """Un certificado para 127.0.0.1 firmado por él mismo; con su llave, en `prueba.pem`."""
+    llave, nombre, ahora = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "prueba")]), datetime.now(timezone.utc)
+    certificado = (
+        x509.CertificateBuilder().subject_name(nombre).issuer_name(nombre).public_key(llave.public_key()).serial_number(1)
+        .not_valid_before(ahora - timedelta(days=1)).not_valid_after(ahora + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False).sign(llave, hashes.SHA256())
+    ).public_bytes(serialization.Encoding.PEM)
+    (RAIZ / "prueba.pem").write_bytes(
+        certificado + llave.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    return certificado
+
+
+SUYO = certificado_propio()
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(RAIZ / "prueba.pem")
+con_https = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+con_https.socket = tls.wrap_socket(con_https.socket, server_side=True)
+threading.Thread(target=con_https.serve_forever, daemon=True).start()
+POR_HTTPS = f"https://127.0.0.1:{con_https.server_address[1]}/v1/lista"
+try:
+    servicio._pedir(POR_HTTPS)
+    rev("un certificado que no firmó ninguna autoridad conocida se rechaza", False, "pasó")
+except servicio.Rechazo as exc:
+    rev(f"un certificado que no firmó ninguna autoridad conocida se rechaza: {exc}", "certificado" in str(exc).lower(), str(exc))
+servicio._autoridades().load_verify_locations(cadata=SUYO.decode())
+rev("las autoridades se cargan una sola vez: con esa dada de alta, la siguiente llamada pasa", servicio._pedir(POR_HTTPS)["estatus"] == 200)
+con_https.shutdown()
 
 # ── [3] La ruta ─────────────────────────────────────────────────────────────
 titulo("3 · alta, listado, detalle, edición y borrado")
@@ -384,6 +565,267 @@ rev("un conector que no existe: 404", r.status_code == 404, r.text)
 r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_analista))
 rev("el Analista sigue sin poder administrar conectores (listarlos): 403", r.status_code == 403, r.text)
 
+titulo("4c · OAuth2: lo que se guarda")
+sugerido = servicio.analizar_spec(json.dumps(SPEC_OAUTH))["oauth2"]
+rev("la especificación (OpenAPI 3) sugiere la dirección del token y los permisos",
+    sugerido == {"urlToken": API + "/oauth/token", "permisos": [{"nombre": "leer", "descripcion": "Ver saldos"}, {"nombre": "escribir", "descripcion": "Mover"}]}, sugerido)
+
+
+def con_flujo(esquema: dict, **mas) -> dict:
+    return {**SPEC_OAUTH, "components": {"securitySchemes": {"o": {"type": "oauth2", **esquema}}}, **mas}
+
+
+rev("…una dirección relativa se completa con la URL base",
+    servicio.analizar_spec(json.dumps(con_flujo({"flows": {"clientCredentials": {"tokenUrl": "/oauth/token", "scopes": {}}}})))["oauth2"] == {"urlToken": API + "/oauth/token", "permisos": []})
+rev("…en Swagger 2 es el flujo «application»",
+    servicio.analizar_spec(json.dumps({**SWAGGER_2, "securityDefinitions": {"o": {"type": "oauth2", "flow": "application", "tokenUrl": "https://auth.ejemplo.com/token",
+                                                                                 "scopes": {"read": "Leer"}}}}))["oauth2"]
+    == {"urlToken": "https://auth.ejemplo.com/token", "permisos": [{"nombre": "read", "descripcion": "Leer"}]})
+rev("…y si solo declara otro flujo (el de entrar como persona) o ninguno, no sugiere nada",
+    servicio.analizar_spec(json.dumps(con_flujo({"flows": {"authorizationCode": {"authorizationUrl": "https://a.com", "tokenUrl": "https://a.com/t", "scopes": {}}}})))["oauth2"] is None
+    and a["oauth2"] is None)
+
+servicio.limite._llamadas.clear()
+OAUTH = {"tipo": "oauth2", "urlToken": API + "/oauth/token", "nombre": Autorizacion.cliente, "secreto": Autorizacion.secreto, "permisos": "leer, escribir  leer"}
+alta_o = {"tenant": ORG_A, "nombre": "Banco", "spec": json.dumps(SPEC_OAUTH), "operaciones": ["saldo", "rechaza", "eco", "con_barra"], "auth": OAUTH}
+
+
+def en_la_base(identificador: str) -> tuple:
+    cur = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor()
+    return tuple(cur.execute("SELECT authType, authName, authSecretEncrypted, authTokenUrl, authScopes FROM nexus.connectors WHERE publicId = ?", identificador).fetchone())
+
+
+def descifrada(identificador: str) -> dict:
+    return json.loads(Fernet(config.WEBHOOKS_CLAVE_CIFRADO.encode()).decrypt(en_la_base(identificador)[2].encode()).decode())
+
+
+r = c.post("/conectores/", json=alta_o, headers=cab(a_admin))
+ID_O = r.json().get("id", "") if r.status_code == 201 else ""
+rev("alta: 201 con la dirección del token y los permisos (sin repetir); del client id y el secret solo dice que están",
+    r.status_code == 201 and r.json()["auth"] == {"tipo": "oauth2", "nombre": "", "configurada": True, "urlToken": API + "/oauth/token", "permisos": "leer escribir"}
+    and Autorizacion.cliente not in r.text and Autorizacion.secreto not in r.text, r.text[:500])
+fila = en_la_base(ID_O)
+rev("en la base, los dos van cifrados juntos (el client id tampoco queda a la vista)",
+    fila[0] == "oauth2" and fila[1] is None and Autorizacion.cliente not in fila[2] and descifrada(ID_O) == {"id": Autorizacion.cliente, "secreto": Autorizacion.secreto}
+    and fila[3:] == (API + "/oauth/token", "leer escribir"), fila)
+for que, cambio, pista in (
+    ("sin dirección del token", {"urlToken": ""}, "dirección del token"),
+    ("con la dirección del token en http hacia fuera", {"urlToken": "http://auth.ejemplo.com/token"}, "https"),
+    ("con la credencial dentro de la dirección", {"urlToken": "https://id:clave@auth.ejemplo.com/token"}, "usuario"),
+    ("sin client id", {"nombre": " "}, "client id"),
+    ("sin secret", {"secreto": None}, "secret"),
+    ("sin ninguno de los dos", {"nombre": "", "secreto": ""}, "client id y el secret"),
+    ("con un permiso entre comillas", {"permisos": '"leer"'}, "permiso"),
+    ("con un carácter invisible en el secret", {"secreto": "abc​def"}, "invisible"),
+):
+    r = c.post("/conectores/", json={**alta_o, "nombre": "No entra", "auth": {**OAUTH, **cambio}}, headers=cab(a_admin))
+    rev(f"{que}: 400 ({r.json().get('detail', '')[:90]})", r.status_code == 400 and pista in r.json()["detail"], r.text[:300])
+
+titulo("4d · OAuth2: pedir, reutilizar y renovar el token")
+
+
+def probar_o(operacion: str = "saldo", identificador: str | None = None, **parametros) -> dict:
+    """La prueba y cuántas peticiones le costó al servidor de autorización y a la API."""
+    servicio.limite._llamadas.clear()
+    tokens, llamadas = len(Autorizacion.pedidos), len(recibidas)
+    r = c.post(f"/conectores/{identificador or ID_O}/probar", json={"tenant": ORG_A, "operacion": operacion, "parametros": parametros}, headers=cab(a_admin))
+    assert r.status_code == 200, r.text
+    assert Autorizacion.secreto not in r.text and not any(t in r.text for t in Autorizacion.vigentes), "la credencial o el token salieron en la respuesta"
+    return {**r.json(), "pidio": len(Autorizacion.pedidos) - tokens, "llamo": len(recibidas) - llamadas}
+
+
+res = probar_o()
+pedido = Autorizacion.pedidos[-1] if Autorizacion.pedidos else {}
+rev("la primera vez pide el token al momento y con él llama a la API: 200, «nuevo», vence en una hora",
+    res["ok"] and res["estatus"] == 200 and "1250.5" in res["cuerpo"] and res["token"]["estado"] == "nuevo" and 3590 <= res["token"]["venceEn"] <= 3600 and (res["pidio"], res["llamo"]) == (1, 1), res)
+rev("…lo pidió como manda el estándar: client credentials, los permisos y la credencial en la cabecera Basic (no en el cuerpo)",
+    pedido.get("formulario") == {"grant_type": "client_credentials", "scope": "leer escribir"}
+    and pedido["cabeceras"]["authorization"] == "Basic " + base64.b64encode(f"{quote_plus(Autorizacion.cliente)}:{quote_plus(Autorizacion.secreto)}".encode()).decode()
+    and pedido["cabeceras"]["content-type"] == "application/x-www-form-urlencoded", pedido)
+rev("…y la API recibió «Authorization: Bearer <token>»", recibidas[-1]["cabeceras"].get("authorization", "").removeprefix("Bearer ") in Autorizacion.vigentes, recibidas[-1])
+res = probar_o(Authorization="Bearer otro")
+rev("la segunda lo reutiliza: ninguna petición más al servidor de autorización", res["ok"] and res["token"]["estado"] == "reutilizado" and (res["pidio"], res["llamo"]) == (0, 1), res)
+rev("…y un parámetro «Authorization» de la especificación no pisa el token", res["estatus"] == 200, res)
+Autorizacion.vigentes.clear()
+res = probar_o()
+rev("si la API ya no lo acepta (lo revocaron), pide otro y repite la llamada una vez: 200, «renovado»",
+    res["ok"] and res["token"]["estado"] == "renovado" and (res["pidio"], res["llamo"]) == (1, 2), res)
+Autorizacion.vida = 1
+Autorizacion.vigentes.clear()
+probar_o()
+Autorizacion.vida = 3600
+time.sleep(1.1)
+res = probar_o()
+rev("cuando vence lo renueva solo, sin llamar antes a la API con el vencido", res["ok"] and res["token"]["estado"] == "renovado" and (res["pidio"], res["llamo"]) == (1, 1), res)
+servicio._tokens.olvidar(ID_O)
+res = probar_o("rechaza")
+rev("un 401 con un token recién pedido es la respuesta de la API: no insiste y habla de los permisos",
+    not res["ok"] and res["estatus"] == 401 and "permisos" in res["error"] and (res["pidio"], res["llamo"]) == (1, 1), res)
+res = probar_o("rechaza")
+rev("…y con uno reutilizado insiste una sola vez", res["estatus"] == 401 and (res["pidio"], res["llamo"]) == (1, 2), res)
+Autorizacion.vida = None
+servicio._tokens.olvidar(ID_O)
+res, otra = probar_o(), probar_o()
+rev("si el servidor no dice cuándo vence: se usa y se reutiliza un rato (5 min), sin prometer una hora",
+    res["token"] == {"estado": "nuevo", "venceEn": None} and otra["token"] == {"estado": "reutilizado", "venceEn": None} and otra["pidio"] == 0, (res, otra))
+Autorizacion.vida = "60"
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+guardado = servicio._tokens._guardados[ID_O]
+rev("una vida corta (60 s, y como texto) también vale: se renueva 6 s antes de vencer", 58 <= res["token"]["venceEn"] <= 60 and abs(guardado.vence - guardado.caduca - 6) < 0.01, (res["token"], guardado.vence - guardado.caduca))
+Autorizacion.vida = 3600
+
+servicio._tokens.olvidar(ID_O)
+Autorizacion.demora = 0.4
+antes_de = len(Autorizacion.pedidos)
+salidas: list[dict] = []
+hilos = [threading.Thread(target=lambda: salidas.append(servicio.consultar(ORG_A, ID_O, "saldo", {}))) for _ in range(8)]
+[h.start() for h in hilos]
+[h.join() for h in hilos]
+estados = sorted(x["token"]["estado"] for x in salidas)
+rev("ocho llamadas a la vez: el token lo pide una y las otras siete lo esperan", len(salidas) == 8 and all(x["ok"] for x in salidas) and estados == ["nuevo"] + ["reutilizado"] * 7
+    and len(Autorizacion.pedidos) - antes_de == 1, (estados, len(Autorizacion.pedidos) - antes_de))
+Autorizacion.demora = 0.0
+
+Autorizacion.donde = "cuerpo"
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+rev("un servidor que solo acepta la credencial en el cuerpo: lo intenta en la cabecera y luego así", res["ok"] and res["pidio"] == 2
+    and Autorizacion.pedidos[-1]["formulario"].get("client_secret") == Autorizacion.secreto and "authorization" not in Autorizacion.pedidos[-1]["cabeceras"], res)
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+rev("…y lo recuerda: la siguiente vez va directo", res["ok"] and res["pidio"] == 1, res)
+Autorizacion.donde = "cabecera"
+servicio._tokens.olvidar(ID_O)
+res = probar_o()
+servicio._tokens.olvidar(ID_O)
+otra = probar_o()
+rev("…si el servidor cambia de opinión, también se entera", res["ok"] and res["pidio"] == 2 and otra["ok"] and otra["pidio"] == 1, (res["pidio"], otra["pidio"]))
+
+titulo("4e · OAuth2: cuando no se consigue el token")
+
+
+def con_auth(**cambio) -> dict:
+    """Edita el conector y lo prueba."""
+    r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {**OAUTH, **cambio}}, headers=cab(a_admin))
+    assert r.status_code == 200, r.text
+    return probar_o()
+
+
+with socket.socket() as libre:
+    libre.bind(("127.0.0.1", 0))
+    PUERTO_CERRADO = libre.getsockname()[1]
+for que, cambio, pistas in (
+    ("secret equivocado", {"secreto": "este-no-es-el-secret"}, ("client id o el secret", "invalid_client")),
+    ("un permiso que no existe", {"permisos": "leer borrar-todo"}, ("permisos", "invalid_scope", "Permiso desconocido")),
+    ("la dirección no es la del token", {"urlToken": API + "/oauth/otra"}, ("404", "dirección del token")),
+    ("redirige", {"urlToken": API + "/oauth/mudado"}, ("redirección", "/oauth/token")),
+    ("contesta una página", {"urlToken": API + "/oauth/pagina"}, ("sin un token",)),
+    ("está caído", {"urlToken": API + "/oauth/caido"}, ("500",)),
+    ("no hay nadie en esa dirección", {"urlToken": f"http://127.0.0.1:{PUERTO_CERRADO}/token"}, ("conectar", "autorización")),
+    ("está en la red de CSI", {"urlToken": "https://172.10.30.15/oauth/token"}, ("interna",)),
+    ("repite la credencial en su error", {"urlToken": API + "/oauth/eco"}, ("invalid_grant", "••••")),
+):
+    res = con_auth(**cambio)
+    rev(f"{que}: «{res['error']}»", not res["ok"] and res["estatus"] is None and res["token"] == {"estado": "fallo", "venceEn": None} and res["llamo"] == 0
+        and res["error"].startswith("No se pudo obtener el token: ") and all(x in res["error"] for x in pistas) and Autorizacion.cliente not in res["error"], res)
+ultima = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID_O)["ultimaPrueba"]
+rev("la última prueba queda como fallida, sin código de la API", ultima["ok"] is False and ultima["estatus"] is None, ultima)
+c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {**OAUTH, "secreto": "este-no-es-el-secret"}}, headers=cab(a_admin))
+Autorizacion.demora = 0.3
+antes_de, salidas = len(Autorizacion.pedidos), []
+hilos = [threading.Thread(target=lambda: salidas.append(servicio.consultar(ORG_A, ID_O, "saldo", {}))) for _ in range(6)]
+[h.start() for h in hilos]
+[h.join() for h in hilos]
+Autorizacion.demora = 0.0
+rev("seis llamadas a la vez con el secret equivocado: el servidor de autorización solo ve el intento de una (cabecera y cuerpo)",
+    len(salidas) == 6 and all(x["token"]["estado"] == "fallo" for x in salidas) and len(Autorizacion.pedidos) - antes_de == 2, len(Autorizacion.pedidos) - antes_de)
+con_auth()
+
+titulo("4f · OAuth2: editar")
+
+
+def editar(**auth_nueva):
+    return c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": "oauth2", "urlToken": API + "/oauth/token", "permisos": "leer escribir", **auth_nueva}}, headers=cab(a_admin))
+
+
+antes_c = en_la_base(ID_O)[2]
+r = editar(permisos="leer")
+res = probar_o()
+rev("cambiar los permisos sin escribir la credencial la conserva, y pide un token nuevo con los de ahora",
+    r.status_code == 200 and en_la_base(ID_O)[2] == antes_c and en_la_base(ID_O)[4] == "leer" and res["token"]["estado"] == "nuevo"
+    and Autorizacion.pedidos[-1]["formulario"]["scope"] == "leer", (r.text[:200], res))
+r = editar(permisos="", urlToken=API + "/oauth/v2/token")
+res = probar_o()
+rev("…también al cambiar la dirección dentro del mismo servidor; sin permisos, no manda `scope`",
+    r.status_code == 200 and r.json()["auth"]["permisos"] == "" and en_la_base(ID_O)[4] is None and res["ok"] and Autorizacion.pedidos[-1]["ruta"] == "/oauth/v2/token"
+    and "scope" not in Autorizacion.pedidos[-1]["formulario"], (r.text[:200], res))
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "descripcion": "El banco"}, headers=cab(a_admin))
+res = probar_o()
+rev("editar otra cosa (la descripción) no toca el token", r.status_code == 200 and res["token"]["estado"] == "reutilizado", res)
+antes_de = len(Autorizacion.pedidos)
+r = editar(urlToken=f"http://127.0.0.1:{PUERTO_CERRADO}/token")
+rev("llevar la dirección del token a OTRO servidor pide escribir otra vez el client id y el secret (si no, se le entregarían)",
+    r.status_code == 400 and "otro servidor" in r.json()["detail"] and en_la_base(ID_O)[3] == API + "/oauth/v2/token" and len(Autorizacion.pedidos) == antes_de, r.text)
+r = editar(urlToken=f"http://127.0.0.1:{PUERTO_CERRADO}/token", secreto="otro-secret")
+rev("…y con el secret solo, también el client id", r.status_code == 400 and "client id" in r.json()["detail"], r.text)
+r = editar(nombre="otro-cliente")
+rev("cambiar el client id sin su secret: 400", r.status_code == 400 and "secret" in r.json()["detail"], r.text)
+viejo, Autorizacion.secreto = Autorizacion.secreto, "Nuevo-" + secrets.token_hex(10)
+r = editar(secreto=Autorizacion.secreto)
+res = probar_o()
+rev("rotar el secret: se escribe solo él y el client id sigue siendo el de antes", r.status_code == 200 and descifrada(ID_O) == {"id": Autorizacion.cliente, "secreto": Autorizacion.secreto}
+    and res["ok"] and res["token"]["estado"] == "nuevo", (r.text[:200], res))
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": "header", "nombre": "X-API-Key"}}, headers=cab(a_admin))
+rev("pasar a otra forma de autenticación sin su credencial: 400 (el secret no se reutiliza)", r.status_code == 400 and "credencial" in r.json()["detail"], r.text)
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": "llave-de-cabecera"}}, headers=cab(a_admin))
+rev("…con ella: se borran la dirección del token, los permisos y la credencial anterior", r.status_code == 200 and "urlToken" not in r.json()["auth"] and en_la_base(ID_O)[3:] == (None, None)
+    and ID_O not in servicio._tokens._guardados, (r.text[:200], en_la_base(ID_O)))
+r = editar()
+rev("…y al volver a OAuth2 se piden otra vez el client id y el secret", r.status_code == 400 and "client id y el secret" in r.json()["detail"], r.text)
+OAUTH["secreto"] = Autorizacion.secreto
+con_auth()
+campos = [e["campos"] for e in auditoria.eventos({auditoria.CONNECTOR_UPDATED}) if e.get("conector") == ID_O]
+rev("la bitácora dice qué cambió (la autenticación o la credencial), sin valores", ["auth"] in campos and ["credencial"] in campos and ["descripcion"] in campos
+    and not any(x in json.dumps(auditoria.eventos({auditoria.CONNECTOR_UPDATED, auditoria.CONNECTOR_CREATED, auditoria.CONNECTOR_TESTED}))
+                for x in (viejo, Autorizacion.secreto, Autorizacion.cliente)), campos)
+res = servicio.consultar(ORG_A, ID_O, "saldo", {})
+rev("el motor de reglas lo consulta igual que a los demás: la respuesta interpretada, con su token", res["ok"] and res["json"] == {"saldo": 1250.5} and res["token"]["estado"] == "reutilizado", res)
+
+titulo("4g · la credencial no sale por un costado")
+anotado: list[str] = []
+
+
+class Oido(logging.Handler):
+    def emit(self, registro):
+        anotado.append(registro.getMessage())
+
+
+oido = Oido()
+logging.getLogger().addHandler(oido)
+res = probar_o("eco", rfc="XAXX010101000")
+rev("una API que repite lo que recibió (como httpbin): el token va tapado y lo demás llega igual", res["ok"] and "Bearer ••••" in res["cuerpo"] and '"numero": 12345678' in res["cuerpo"], res)
+res = servicio.consultar(ORG_A, ID_O, "eco", {})
+rev("…también en lo que recibe el motor de reglas", res["json"]["cabeceras"]["Authorization"] == "Bearer ••••" and res["json"]["numero"] == 12345678, res["json"])
+CLARA = "clave+con/signos=" + secrets.token_hex(6)
+for tipo, nombre in (("header", "X-API-Key"), ("query", "api_key"), ("basic", "ana")):
+    r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": {"tipo": tipo, "nombre": nombre, "secreto": CLARA}}, headers=cab(a_admin))
+    textos = [json.dumps(probar_o(op, **({"rfc": "XAXX010101000"} if op == "eco" else {})), ensure_ascii=False) for op in ("eco", "con_barra")]
+    formas = (CLARA, quote_plus(CLARA), base64.b64encode(f"ana:{CLARA}".encode()).decode())
+    rev(f"con la credencial «{tipo}»: ni en la respuesta que la repite ni en la redirección que la lleva", r.status_code == 200 and not any(f in t for f in formas for t in textos)
+        and "redirección (307)" in textos[1], textos)
+logging.getLogger().removeHandler(oido)
+junto = "\n".join(anotado)
+rev("el log del servidor anota a qué host se llamó y cómo respondió, sin la dirección completa, ni la credencial, ni el token, ni los parámetros",
+    "Conectores: GET a 127.0.0.1 → 200" in junto and not any(x in junto for x in (CLARA, quote_plus(CLARA), Autorizacion.secreto, "XAXX010101000", "/v1/eco", *Autorizacion.vigentes)),
+    [x for x in anotado if "Conectores" in x or "/v1/" in x][:6])
+c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "auth": OAUTH}, headers=cab(a_admin))
+probar_o()
+habia = ID_O in servicio._tokens._guardados
+r = c.delete(f"/conectores/{ID_O}", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("al borrar el conector su token también se olvida", habia and r.status_code == 200 and ID_O not in servicio._tokens._guardados, r.text)
+servicio.limite._llamadas.clear()
+
 titulo("5 · descargar la especificación por URL")
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/openapi.json"}, headers=cab(a_admin))
 rev("por URL: la descarga, la analiza y devuelve el texto", r.status_code == 200 and r.json()["titulo"] == "Clima de prueba" and json.loads(r.json()["spec"]) == SPEC_31, r.text[:300])
@@ -413,6 +855,121 @@ acciones = {e["accion"] for e in eventos}
 rev("la bitácora tiene alta, edición, prueba y borrado", acciones == {"CONNECTOR_CREATED", "CONNECTOR_UPDATED", "CONNECTOR_DELETED", "CONNECTOR_TESTED"}, acciones)
 editado = [e for e in eventos if e["accion"] == "CONNECTOR_UPDATED" and "credencial" in (e.get("campos") or [])]
 rev("una edición con credencial nueva dice «credencial», sin su valor", editado and SECRETO not in json.dumps(eventos), editado[:1])
+
+titulo("8 · lo que ve Nexus Monitor: qué conectores tiene cada organización y cómo les va")
+sql = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor()
+ORG_C, _ = crear_organizacion(bearer_super, "Gama", "gala@ejemplo.com", "Rumbo-Sereno-Gris-49!")
+SECRETO_B = "clave-" + secrets.token_hex(8)
+EN_LA_RUTA = "bot" + secrets.token_hex(10)  # hay APIs que llevan la credencial en la ruta
+RFC = "XAXX010101000"
+
+
+def alta_b(nombre: str, **cambio) -> str:
+    r = c.post("/conectores/", json={"tenant": ORG_B, "nombre": nombre, "spec": SPEC, "operaciones": ["clima_de_ciudad", "lista", "no_existe"], **cambio}, headers=cab(b_admin))
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def llamar_b(identificador: str, operacion: str, como: str = "consultar", **parametros):
+    return c.post(f"/conectores/{identificador}/{como}", json={"tenant": ORG_B, "operacion": operacion, "parametros": parametros}, headers=cab(b_admin))
+
+
+def anotadas(identificador: str) -> list[tuple]:
+    return [tuple(f) for f in sql.execute("SELECT origin, outcome, httpStatus, operation FROM nexus.connectorCalls WHERE connectorPublicId = ? ORDER BY callId", identificador)]
+
+
+def monitor() -> dict:
+    r = c.get("/monitor-conectores/", headers=cab())
+    assert r.status_code == 200, r.text
+    return {**r.json(), "texto": r.text}
+
+
+def de_b(p: dict) -> dict[str, dict]:
+    return {x["nombre"]: x for o in p["organizaciones"] if o["guid"] == ORG_B for x in o["conectores"]}
+
+
+SALDOS = alta_b("Saldos", auth={"tipo": "header", "nombre": "X-Llave-Rara", "secreto": SECRETO_B})
+AVISOS = alta_b("Avisos", urlBase=f"{API}/{EN_LA_RUTA}")
+INTERNO = alta_b("Interno", urlBase="https://172.10.30.15/api")
+BANCO = alta_b("Banco", spec=json.dumps(SPEC_OAUTH), operaciones=["saldo"], auth={**OAUTH, "secreto": "este-no-es-el-secret"})
+alta_b("Sin usar")
+llamar_b(SALDOS, "lista", "probar")
+llamar_b(SALDOS, "no_existe", "probar")
+llamar_b(SALDOS, "clima_de_ciudad", "probar")
+llamar_b(SALDOS, "borrar", "probar")
+rev("una prueba que contestó y una con 404 dejan su renglón; sin el parámetro obligatorio o con una operación no expuesta no se llamó a nadie y no hay",
+    anotadas(SALDOS) == [("prueba", "ok", 200, "lista"), ("prueba", "error", 404, "no_existe")], anotadas(SALDOS))
+[llamar_b(SALDOS, "clima_de_ciudad", ciudad=RFC) for _ in range(3)]
+rev("lo que consulta el motor de reglas queda como «proceso»", anotadas(SALDOS)[2:] == [("proceso", "ok", 200, "clima_de_ciudad")] * 3, anotadas(SALDOS))
+servicio.limite_consultas._llamadas[ORG_B] = deque([time.monotonic()] * servicio.CONSULTAS_POR_MINUTO)
+r = llamar_b(SALDOS, "lista")
+rev("la que frena el tope por minuto tampoco es una llamada", r.status_code == 429 and len(anotadas(SALDOS)) == 5, r.text)
+servicio.limite_consultas._llamadas.clear()
+llamar_b(AVISOS, "lista")
+llamar_b(INTERNO, "lista")
+llamar_b(BANCO, "saldo")
+rev("una dirección a la que no se le puede hablar es «sin respuesta» y un token que no se consigue, «sin token»: sin código",
+    anotadas(INTERNO) == [("proceso", "sin_respuesta", None, "lista")] and anotadas(BANCO) == [("proceso", "sin_token", None, "saldo")], (anotadas(INTERNO), anotadas(BANCO)))
+buena, config.WEBHOOKS_CLAVE_CIFRADO = config.WEBHOOKS_CLAVE_CIFRADO, Fernet.generate_key().decode()
+r = llamar_b(SALDOS, "lista")
+config.WEBHOOKS_CLAVE_CIFRADO = buena
+rev("si el servidor ya no puede descifrar la credencial, también queda (la llamada no salió, pero el conector no sirve)",
+    r.status_code == 503 and anotadas(SALDOS)[5:] == [("proceso", "sin_credencial", None, "lista")], (r.text, anotadas(SALDOS)))
+buenas, conectores_uso.tablas = conectores_uso.tablas, SimpleNamespace()
+r = llamar_b(SALDOS, "lista")
+conectores_uso.tablas = buenas
+rev("si no se puede anotar, la llamada sale igual", r.status_code == 200 and r.json()["ok"] and len(anotadas(SALDOS)) == 6, r.text)
+columnas = {f[0] for f in sql.execute("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('nexus.connectorCalls')")}
+rev("el renglón no tiene dónde guardar los parámetros, la dirección ni la respuesta",
+    columnas == {"callId", "tenant", "connectorPublicId", "connectorName", "operation", "origin", "outcome", "httpStatus", "durationMs", "createdAt"}, columnas)
+for que, valores in (("un «ok» sin código", ("prueba", "ok", None, None)), ("un origen inventado", ("otro", "ok", 200, 5)), ("«sin respuesta» con código", ("prueba", "sin_respuesta", 200, 5))):
+    try:
+        sql.execute("INSERT INTO nexus.connectorCalls (tenant, connectorPublicId, connectorName, operation, origin, outcome, httpStatus, durationMs) "
+                    "VALUES (?, ?, 'x', 'x', ?, ?, ?, ?)", ORG_B, SALDOS, *valores)
+        rev(f"la base rechaza {que}", False, "pasó")
+    except pyodbc.IntegrityError:
+        rev(f"la base rechaza {que}", True)
+
+p = monitor()
+b = de_b(p)
+rev("Monitor: cada organización con sus conectores, también el que nadie ha usado; la que no tiene ninguno no sale",
+    sorted(b) == ["Avisos", "Banco", "Interno", "Saldos", "Sin usar"] and [o["nombre"] for o in p["organizaciones"] if o["guid"] == ORG_B] == ["Beta"]
+    and ORG_C not in {o["guid"] for o in p["organizaciones"]}, p["texto"][:500])
+x = b["Saldos"]
+rev("…de «Saldos»: 6 llamadas y 2 fallidas, de dónde vinieron y por qué fallaron",
+    x["en7"] == x["en30"] == {"llamadas": 6, "fallidas": 2} and x["porOrigen"] == {"prueba": 2, "proceso": 4, "busqueda": 0}
+    and sorted(map(lambda f: (f["motivo"], f["estatus"], f["veces"]), x["fallas"]), key=str) == [("error", 404, 1), ("sin_credencial", None, 1)]
+    and isinstance(x["msPromedio"], int) and x["ultimaEn"] and x["borrado"] is False, x)
+rev("…a qué servidor le habla, con qué tipo de autenticación y cuántas operaciones expone",
+    (x["servidor"], x["autenticacion"], x["operaciones"]) == (API.removeprefix("http://"), "header", 3) and b["Banco"]["autenticacion"] == "oauth2" and b["Banco"]["operaciones"] == 1, x)
+rev("…«Sin usar» en ceros, sin fecha ni promedio", b["Sin usar"]["en30"] == {"llamadas": 0, "fallidas": 0} and b["Sin usar"]["ultimaEn"] is None and b["Sin usar"]["msPromedio"] is None, b["Sin usar"])
+suma = {k: sum(v["en30"][k] for v in b.values()) for k in ("llamadas", "fallidas")}
+org = next(o for o in p["organizaciones"] if o["guid"] == ORG_B)
+todas = sql.execute("SELECT COUNT(*), SUM(CASE WHEN outcome <> 'ok' THEN 1 ELSE 0 END) FROM nexus.connectorCalls").fetchone()
+rev("…las sumas de la organización y los totales cuadran con la bitácora", org["en30"] == suma == {"llamadas": 9, "fallidas": 5} and p["totales"]["en30"] == {"llamadas": todas[0], "fallidas": todas[1]}
+    and p["totales"]["conectores"] == sql.execute("SELECT COUNT(*) FROM nexus.connectors").fetchone()[0] and p["totales"]["organizaciones"] == len(p["organizaciones"]), (org["en30"], suma, p["totales"], tuple(todas)))
+rev("…nunca la credencial (ni la que va en la ruta de la URL base), ni el client id, ni el nombre de la cabecera, ni un parámetro",
+    not any(t in p["texto"] for t in (SECRETO_B, EN_LA_RUTA, Autorizacion.cliente, "X-Llave-Rara", "este-no-es-el-secret", RFC)), p["texto"][:300])
+rev("…y desde cuándo se cuenta: el día en que esta base recibió la 0037",
+    p["cuentaDesde"] == sql.execute("SELECT aplicadaEn FROM nexus.schemaMigrations WHERE version = 37").fetchone()[0].strftime("%Y-%m-%dT%H:%M:%SZ"), p["cuentaDesde"])
+sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -8, createdAt) WHERE connectorPublicId = ? AND origin = 'proceso' AND outcome = 'ok'", SALDOS)
+x = de_b(monitor())["Saldos"]
+rev("las de hace 8 días cuentan en los 30 pero no en los 7", x["en7"] == {"llamadas": 3, "fallidas": 2} and x["en30"] == {"llamadas": 6, "fallidas": 2}, x)
+sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -31, createdAt) WHERE connectorPublicId = ? AND outcome = 'error'", SALDOS)
+x = de_b(monitor())["Saldos"]
+rev("…y las de hace 31, en ninguno", x["en7"] == {"llamadas": 2, "fallidas": 1} and x["en30"] == {"llamadas": 5, "fallidas": 1} and [f["motivo"] for f in x["fallas"]] == ["sin_credencial"], x)
+c.put(f"/conectores/{AVISOS}", json={"tenant": ORG_B, "nombre": "Avisos nuevos"}, headers=cab(b_admin))
+llamar_b(AVISOS, "lista")
+rev("uno renombrado sale con su nombre de ahora y todas sus llamadas", de_b(monitor()).get("Avisos nuevos", {}).get("en30") == {"llamadas": 2, "fallidas": 2}, sorted(de_b(monitor())))
+c.delete(f"/conectores/{AVISOS}", params={"tenant": ORG_B}, headers=cab(b_admin))
+p = monitor()
+x = de_b(p).get("Avisos nuevos", {})
+rev("uno borrado sigue saliendo mientras tenga llamadas en los 30 días, marcado y con el último nombre que tuvo; ya no cuenta como conector",
+    x.get("borrado") is True and x["en30"] == {"llamadas": 2, "fallidas": 2} and x["servidor"] is None and x["operaciones"] is None
+    and p["totales"]["conectores"] == sql.execute("SELECT COUNT(*) FROM nexus.connectors").fetchone()[0], x)
+sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -31, createdAt) WHERE connectorPublicId = ?", AVISOS)
+rev("…y después ya no", "Avisos nuevos" not in de_b(monitor()))
+rev("sin la llave de servicio: 401", c.get("/monitor-conectores/").status_code == 401)
 
 servidor.shutdown()
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

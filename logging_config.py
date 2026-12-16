@@ -12,6 +12,11 @@ incidente.
 
 import logging
 import sys
+from contextvars import ContextVar
+
+#: La llamada saliente en curso lleva datos de una organización en su dirección: un RFC en la ruta, la credencial de un conector en la consulta. Con
+#: esto encendido `httpx` no la escribe en el log (ver `FiltroDeDirecciones`); quien la enciende anota lo suyo, sin esos datos.
+llamada_reservada: ContextVar[bool] = ContextVar("llamada_reservada", default=False)
 
 
 class FiltroNivelMaximo(logging.Filter):
@@ -23,6 +28,25 @@ class FiltroNivelMaximo(logging.Filter):
 
     def filter(self, record):
         return record.levelno < self.nivel_maximo
+
+
+class FiltroDeDirecciones(logging.Filter):
+    """Lo que `httpx` escribe de cada llamada saliente, sin lo que no debe quedar en un archivo.
+
+    `httpx` anota en INFO el método y la dirección COMPLETA de cada petición («HTTP Request: GET https://…?api_key=…»), y el logger raíz está en INFO:
+    la credencial de un conector que viaja «como un parámetro en la dirección» quedaba en claro en `<app>-out.log` (visto el 2026-12-16, al hacer
+    NEX-660). Aquí se quita la consulta (`?…`) de todas, y las reservadas (`llamada_reservada`) no se escriben: en ellas también la ruta puede traer un
+    dato de una persona. Las demás (Document AI, Gemini, avisos) se siguen viendo con su host, su ruta y su código, que es lo que sirve para diagnosticar.
+    """
+
+    def filter(self, record):
+        if llamada_reservada.get():
+            return False
+        if isinstance(record.args, tuple) and len(record.args) > 1:
+            direccion = str(record.args[1])
+            if "?" in direccion:
+                record.args = (record.args[0], direccion.split("?", 1)[0] + "?…", *record.args[2:])
+        return True
 
 
 def configurar_logging(nivel=logging.INFO):
@@ -46,3 +70,7 @@ def configurar_logging(nivel=logging.INFO):
     root = logging.getLogger()
     root.setLevel(nivel)
     root.handlers = [handler_stdout, handler_stderr]
+
+    cliente_http = logging.getLogger("httpx")
+    if not any(isinstance(f, FiltroDeDirecciones) for f in cliente_http.filters):
+        cliente_http.addFilter(FiltroDeDirecciones())

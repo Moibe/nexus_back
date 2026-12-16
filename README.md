@@ -1915,7 +1915,7 @@ vacía (una base nueva, o el SQL Server desechable de las pruebas). Tiene guarda
 base ya tiene el esquema. No incluye usuarios ni permisos (del DBA).
 
 **Cómo se agrega una migración:** (1) `python -m migraciones nueva "..."` y se escribe el SQL (lotes separados por una línea `GO`); (2) se prueba contra un SQL
-Server desechable con `verificar_migraciones_sql.py` (necesita Docker); (3) `aplicar` en dev, luego en staging, luego en producción, de a una y revisando el
+Server desechable (necesita Docker): `pruebas_sql.preparar` las aplica todas en orden, así que basta la prueba que use lo nuevo; (3) `aplicar` en dev, luego en staging, luego en producción, de a una y revisando el
 archivo antes; (4) un cambio de esquema en la base real que no esté en un archivo es un error: la prueba del círculo (`generar(leer_catalogo(base))` contra una
 base construida desde cero con los archivos) lo detecta.
 
@@ -1987,6 +1987,11 @@ trae lo que dijo Google (eso va al log). Prueba: `verificar_busqueda.py` (Docker
 trae ahora también `documento: {id, nombre, mime, rutaRelativa, tamanoBytes}`. Los renglones que vengan de una ejecución de proceso abrirán la ejecución cuando
 existan sus vistas en `[consulta]` (NEX-612).
 
+**Un campo buscado por su nombre (2026-12-16).** El catálogo le enseña al modelo cada campo con su llave y su nombre (`fecha_emision («Fecha emisión», fecha)`), y en las
+preguntas que cruzan tipos documentales a veces escribe `nombreCampo = 'Fecha emisión'`, donde la vista guarda la llave. Esa consulta corre y contesta que no hay,
+habiendo. `llaves_por_nombre` lo cambia por la llave, o por las de todos los campos que se llaman igual en distintos tipos (`fecha_de_emision`, `fecha_emision`), antes
+de revisarla y sin otra llamada al modelo. También en las consultas guardadas que se vuelven a usar.
+
 ### Bitácora, topes y ejemplos de la búsqueda (NEX-609, 2026-11-23; migración `0018`)
 
 Todo el SQL vive en `servicios/busqueda_bitacora.py`, sobre dos tablas nuevas de `[nexus]` (el usuario de solo lectura no las ve):
@@ -2020,6 +2025,71 @@ Variables (`.env`, todas con default): `BUSQUEDA_TOPE_PERSONA_POR_HORA` (60), `B
 `GEMINI_PRECIO_ENTRADA_USD_MILLON` (0.25), `GEMINI_PRECIO_ENTRADA_CACHE_USD_MILLON` (0.025), `GEMINI_PRECIO_SALIDA_USD_MILLON` (1.50) y
 `EMBEDDINGS_PRECIO_USD_MILLON` (0.15), consultados el 2026-11-23. Prueba: `verificar_busqueda_bitacora.py` (Docker, Google falseado).
 
+### Los montos en la búsqueda (NEX-666, 2026-12-16; migración `0040`)
+
+«¿Cuánto pagó… en total por su recibo?» contestaba «—» con el recibo a la vista («$9,048.00»). Eran dos cosas:
+
+- **El monto no tenía número.** `valorNumero` salía de convertir el texto tal cual, y «$9,048.00» no se convierte: ninguna suma, comparación u orden por dinero servía.
+  La `0040` rehace `nexus.vDatoExtraido` y `consulta.vValorFinalDeEjecucion` para que entiendan un monto escrito (con «$», comas de miles, PESOS, MXN o M.N.). Si el texto no
+  es UNA cifra en pesos (dos montos, otra moneda, «5,000 UMA», un porcentaje, coma decimal), `valorNumero` sigue en NULL. `valor` no cambia: es el texto del documento.
+- **La consulta no podía traerlo.** Se quedaba con `campo = 'contratante'` en el WHERE y pedía `campo = 'importe_pagado'`. `campo_que_no_llega` ya frenaba eso, pero se callaba
+  si había un JOIN. Ahora opina también ahí, cuando todos los `campo` son de la misma fuente, y el modelo la corrige.
+
+Y una tercera, vista al medirlo con el modelo real: hecha sola, la segunda pregunta del reporte buscaba en «Comprobante de domicilio», un tipo que ese expediente no tiene (el
+catálogo que ve el modelo es el de toda la organización). Si desde un expediente la consulta no trae nada y busca en tipos que no están en él, se le pide otra diciéndole cuáles
+sí hay (`tipo_que_no_esta`; solo los nombres de los tipos). Si tampoco trae nada, queda la primera respuesta: «no hay» sigue siendo «no hay».
+
+La respuesta trae además `columnasDinero`: qué columnas son montos (las que salen de `valorNumero` de campos de tipo Moneda), para que la pantalla escriba «$9,048.00» y no «9,048».
+Prueba: `verificar_montos.py`.
+
+### La búsqueda con conectores (NEX-659, 2026-12-16; migración `0038`)
+
+Para preguntar cosas como «¿qué contribuyentes de este expediente no están al corriente?». Código: `servicios/busqueda_conectores.py`.
+
+**Quién elige.** Quien administra decide qué operaciones de cada conector puede usar la Búsqueda: `GET`/`PUT /conectores/{id}/busqueda` (`{tenant, operaciones}`; 20 entre todos los
+conectores de la organización; queda en la auditoría como `CONNECTOR_UPDATED` con `campos: ["busqueda"]`). Para elegir una hay que saber qué datos trae: los que declara la
+especificación o, si no los declara, los que trajo la última prueba que salió bien (se guardan sus NOMBRES y su tipo, nunca los valores).
+
+**Cómo se contesta.** Al modelo se le cuenta qué recibe y qué trae cada operación permitida. Con la consulta de siempre escribe un plan, `conector`: a cuál llamar, de qué columna sale
+cada parámetro, qué datos enseñar y con qué filtro. El servidor revisa el plan, corre la consulta, llama a la API una vez por cada valor distinto y junta las dos cosas. **Al modelo no
+le llegan los datos de los documentos ni lo que contesta la API.** De Biblioratum solo sale el dato con que se pregunta (un RFC), y solo hacia esa API. Sin operaciones permitidas, al
+modelo le llega exactamente el mismo texto que antes.
+
+**Lo que no necesita un conector se contesta como siempre.** Con operaciones permitidas se le pregunta al modelo de las dos maneras a la vez: con los conectores a la vista y sin ellos, que
+es letra por letra el texto de siempre. Si con ellos no usa ninguno, vale la otra. Hizo falta porque, medido con el modelo real, solo por tener más instrucciones a la vista «¿cuántas
+sesiones le faltaron a…?» pasaba de 9 a 24; con las dos, las 26 preguntas de siempre (tres veces cada una) salen igual con seis operaciones permitidas que sin ninguna. Cuesta una llamada más al modelo por
+pregunta nueva (cerca de US$0.0015 con esas seis, una de ellas la del clima), solo en las organizaciones que permiten un conector. Si la de siempre falla o tarda de más (`ESPERA_DE_SIEMPRE_S`), vale la que sí llegó; si falla la
+de los conectores la pregunta falla, porque no se sabe si hacía falta uno.
+
+**Topes.** `BUSQUEDA_CONECTOR_POR_PREGUNTA` (3) llamadas por pregunta y `BUSQUEDA_CONECTOR_POR_MINUTO` (30) por organización, aparte de los de las pruebas y de los procesos. Lo que no
+cabe no se consulta, y la respuesta dice cuáles faltaron.
+
+**Qué se guarda.** Qué se consultó (`searchQuestions.connectorJson`: el plan y cada llamada con sus parámetros y cómo salió), no lo que contestó la API. Un ejemplo aprobado guarda el
+plan. Cada llamada queda además en la bitácora de uso de los conectores, con origen `busqueda`.
+
+**Qué contesta la ruta.** `conector`: `{conectorId, nombre, operacion, titulo, columnas, filtro, llamadas, llamadaDeFila, tope, avisos}` (ver `routers/busqueda.py`); `null` si no usó
+ninguno. En `avisos` va lo que hay que saber para no leer de más: lo que no se consultó y por qué, lo que falló y lo que no traía el dato.
+
+**Lo que se revisa antes de llamar** (casi todo, porque así se equivocó el modelo real al medirlo). Si algo no pasa, se le pide una corrección con el motivo:
+
+- Que un RFC o una CURP lo parezca: con el nombre de la empresa, la API diría que «no aparece».
+- Que un RFC, un folio o una clave lo haya dicho la persona o salga de una columna, y no del ejemplo de la API. Un código que la especificación explica («SF43718: tipo de cambio FIX») sí
+  lo puede poner el modelo.
+- Que las coordenadas no las ponga él si la consulta trae renglones de los documentos: no los ve, y «la temperatura donde vive» cada persona salía de la Ciudad de México para todas.
+- Que si preguntan por alguien la consulta lo busque: si no, traería a todos y a la API se le preguntaría por los primeros.
+- Que un filtro compare con algo que el dato pueda valer.
+- Que la consulta traiga el dato con que se pregunta. Si corregida tampoco, queda la primera respuesta, que lo dice.
+
+Dos cosas las pone el servidor porque el modelo no las sabe o las olvida: «hoy» y «hoy-3» (así la misma pregunta se puede reusar mañana) y la zona horaria de una API que recibe una (sin
+ella contesta con la hora de Greenwich). Si ningún renglón cumple el filtro se enseña lo que contestó la API sin filtrar, y se dice: el modelo no sabe con qué palabras contesta, y un
+«ninguno» podría ser falso.
+
+**Una API con cientos de datos** (la del clima declara 852) se le cuenta por grupos, con los primeros de cada uno y cuántos más hay; si pide uno que no existe, la corrección le dice cuáles
+se le parecen. Sus listas paralelas (los días en una, las lluvias en otra) salen juntas, renglón por renglón, y la fecha se agrega sola si él no la pidió: dos cantidades sin su día no
+contestan «¿va a llover mañana?».
+
+Solo lectura: nada más operaciones GET. Pruebas: `verificar_busqueda_conectores.py` (Docker, Google y la API falseados) y `verificar_conectores.py`.
+
 ### El piloto: los tipos documentales en SQL (migración `0002`, 2026-10-28)
 
 La primera entidad del producto que deja el almacén y pasa a una tabla es el catálogo de tipos documentales: `nexus.documentTypes`.
@@ -2048,7 +2118,7 @@ creada del esquema `nexus`, y que un id repetido no se cuela ni escribiendo SQL 
 
 **Verificación:** `verificar_corredor.py`, `verificar_linea_base.py` y `verificar_health_esquema.py` (sin base, rápidas) y `verificar_migraciones_sql.py` (SQL Server de verdad en un contenedor:
 aplica la línea base a una base vacía y comprueba el círculo completo, la simulación que no deja nada, la transacción por migración, la cadena, `marcar`, el candado
-y que los procedimientos congelados funcionan con los permisos de `usrNexus`).
+y que los procedimientos congelados funcionan con los permisos de `usrNexus`; trabaja solo con la `0001`, las demás las corre cada prueba que usa la base).
 
 ### Usuarios en SQL: ya no queda ningún registro en JSONL (migración `0014`, 2026-11-11)
 
@@ -2189,14 +2259,26 @@ nada**: se calcula al leer, así que sacar uno de los dos quita la marca sola.
 
 | Ruta | Qué hace | Quién |
 |---|---|---|
-| `GET /expedientes/?tenant=` | los expedientes de la organización, cada uno con su `totalDocumentos` y su `tamanoBytes` (lo que pesan sus documentos juntos; se calcula al consultar) | cualquiera que opere en ella |
-| `GET /expedientes/{id}?tenant=` | el expediente (con los mismos totales) y sus documentos completos, en el orden en que se agregaron; cada documento con su `tipoDocumental` y `duplicado`, y el expediente con sus `duplicados` (ver arriba) | ídem |
+| `GET /expedientes/?tenant=` | los expedientes de la organización, cada uno con su `totalDocumentos` y su `tamanoBytes` (lo que pesan sus documentos juntos; se calcula al consultar). Con `con_revision=true` (NEX-668), también `revision: {estado, porRevisar}`: `listo`, `con_dudas` o `null`, y cuántos documentos necesitan revisión; es la misma que al abrirlo | cualquiera que opere en ella |
+| `GET /expedientes/{id}?tenant=` | el expediente (con los mismos totales) y sus documentos completos, en el orden en que se agregaron; cada documento con su `tipoDocumental` y `duplicado`, y el expediente con sus `duplicados` (ver arriba) y su `revision` (ver abajo) | ídem |
 | `POST /expedientes/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | **registra el documento de una carga manual** (la del Pipeline del front): guarda los bytes y lo anota con `canal: MANUAL`; mismo formato que la bandeja (PDF, JPEG, PNG, TIFF) y mismos límites; cualquier persona de la organización (la sesión manda, como en `/archivos`); dos cargas del mismo archivo son dos documentos con los mismos bytes. Es lo que llena «Archivos procesados» con lo que no llegó por la API (desde el 2026-10-29; antes solo nacían los de la API) |
 | `GET /expedientes/documentos?tenant=&sin_expediente=` | los documentos y los expedientes en que está cada uno; `true` = solo el void, `false` = solo los organizados | ídem |
 | `POST /expedientes/` `{tenant, nombre}` | crea un expediente vacío (201). No tiene tipo (desde el 2026-10-29) ni grupo (desde el 2026-11-06: si el cuerpo trae `grupoId`, se ignora) | `roles.PUEDEN_ORGANIZAR` |
 | `PUT /expedientes/{id}/documentos/{documento_id}?tenant=` | mete un documento; idempotente (`agregado: false` si ya estaba) | ídem |
 | `DELETE /expedientes/{id}/documentos/{documento_id}?tenant=` | lo saca; el documento NO se borra y, si era su último expediente, vuelve al void | ídem |
-| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo`, `sin_clasificador` o `no_clasificado`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
+| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo`, `sin_clasificador` o `no_clasificado`, este último con su `motivo`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
+
+**«No se pudo leer» también al clasificar (NEX-664 y NEX-665, 2026-12-16; migración `0039`).** Cada documento del expediente trae `verificacion`, y
+`no_se_pudo_leer` quiere decir que se intentó procesar y no quedó ningún dato. Hasta ese día solo lo decía una EXTRACCIÓN fallida: si fallaba la
+CLASIFICACIÓN (el archivo no abre, el servicio no contestó, tardó más del tope) no se guardaba nada, y un PDF dañado se veía igual que uno que nunca se
+procesó. Ahora cada intento fallido deja un renglón en `nexus.documentReadFailures` con el motivo que ve la persona; el último manda mientras el documento
+no tenga ninguna clasificación ni extracción. Si el archivo no abre, `servicios/legibilidad.py` mira por qué (dañado o con contraseña: se arreglan
+distinto), solo después de que el proveedor lo rechazó. Una extracción que tardó demasiado o que no se pudo guardar también deja su corrida fallida.
+«Detectar campos» de un archivo que no abre responde 422 con el motivo.
+
+`revision` (`servicios/expedientes.py`) es el estado del EXPEDIENTE: `con_dudas` si algún documento necesita revisión (en duda, sin leer, de tipo repetido,
+con clasificación dudosa, sin tipo o sin procesar), `listo` si no, y `null` si está vacío o nada suyo se ha procesado. El front pinta la misma regla al
+abrirlo (`estadoDeExpediente`, `expedientes.ts`): si cambia una, cambia la otra. Prueba: `verificar_lecturas_fallidas.py`.
 
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.

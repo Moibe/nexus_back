@@ -22,7 +22,11 @@ organización sobre la cual preguntar: 400 al preguntar.
   `ejemplo` (la consulta de un ejemplo aprobado de la organización, la misma pregunta) o `anterior` (la de una pregunta igual que ya había salido bien);
   con `reusoDe` dice de cuál. `preguntaId` es para valorarla (null si la bitácora no se pudo escribir). `conversacion` y `turno` dicen en qué conversación
   quedó y qué número de pregunta es; `usaAnteriores`, si tomó algo de las anteriores (la explicación lo dice); `sugerencias`, hasta tres preguntas para
-  seguir.
+  seguir. `conector` (NEX-659; null si no usó ninguno) dice qué se consultó fuera: `{conectorId, nombre, operacion, titulo, columnas, filtro, llamadas,
+  llamadaDeFila, tope, avisos}`. `columnas` son los índices de las columnas que trajo la API; `llamadas`, una por cada valor distinto con que se le preguntó,
+  `{parametros: [{nombre, valor}], ok, estatus, ms, error}`; `llamadaDeFila`, de cada renglón, cuál fue la suya (null: no se consultó); `tope`, `pregunta` o
+  `minuto` si se llegó a uno; y `avisos`, lo que la persona tiene que saber (a cuáles no se les preguntó y por qué, cuáles fallaron). `columnasDinero`
+  (NEX-666): los índices de las columnas que son montos; sus valores viajan como número y se enseñan como «$9,048.00».
 - 400 pregunta vacía o demasiado larga, o el espacio de plataforma.
 - 422 con `codigo`: `no_se_puede` (la pregunta no se responde con estos datos, con el motivo que dio el modelo; también «¿y de esas?» sin preguntas
   anteriores), `consulta_invalida` (lo que escribió el modelo no pasó la revisión ni corregido, o la base lo rechazó dos veces), `tardo` (pasó del tiempo
@@ -114,8 +118,10 @@ def _anotar(accion: str, actor: aislamiento.Actor, tenant: str, **datos) -> None
         "documentales y campos) y los ejemplos más parecidos; el servidor la revisa y la corre con la conexión de solo lectura que solo ve esa "
         "organización (NEX-605). La misma pregunta que un ejemplo aprobado o que una que ya salió bien reusa su consulta sin llamar al modelo. Los datos "
         "de los documentos no se mandan al modelo. Con `conversacion` (NEX-611) la pregunta se entiende con las anteriores de esa conversación (al modelo "
-        "solo van esas preguntas y sus consultas). Cualquier rol que opere en la organización. 200 `{columnas, filas, hayMas, tope, milisegundos, "
-        "consulta, explicacion, intentos, preguntaId, origen, reusoDe, conversacion, turno, usaAnteriores, sugerencias}`; 400 pregunta vacía o larga; 422 "
+        "solo van esas preguntas y sus consultas). Si quien administra dejó que la Búsqueda use algún conector (NEX-659), la respuesta puede traer además lo "
+        "que contestó su API, y `conector` dice cuál y con qué parámetros. Cualquier rol que opere en la organización. 200 `{columnas, filas, hayMas, tope, "
+        "milisegundos, consulta, explicacion, intentos, preguntaId, origen, reusoDe, conversacion, turno, usaAnteriores, sugerencias, conector, columnasDinero}`; 400 "
+        "pregunta vacía o larga; 422 "
         "`no_se_puede`, `consulta_invalida` o `tardo` (con `conversacion` y `turno`); 429 `tope` (con `reintentarEn`) o cuota del modelo; 502/503 el "
         "modelo o la conexión no están disponibles."
     ),
@@ -176,6 +182,8 @@ async def preguntar(entrada: Pregunta, authorization: str | None = Header(defaul
         "sugerencias": r.sugerencias,
         "expediente": r.expediente,
         "aviso": r.aviso,
+        "conector": r.conector,
+        "columnasDinero": r.columnas_dinero,
     }
 
 

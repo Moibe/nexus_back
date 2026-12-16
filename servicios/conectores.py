@@ -12,7 +12,10 @@ válidos, un ejemplo y su valor por omisión— y la URL base que declara. Elige
 (una cabecera, un parámetro o usuario y contraseña). Después puede PROBAR cada operación: el servidor la llama con los parámetros que dé y enseña
 la respuesta. Solo GET, como en la referencia: un conector trae información a Biblioratum, no cambia nada en el sistema del tercero.
 
-Usar esos datos dentro de Biblioratum (en un proceso del motor de reglas, en la búsqueda) es lo que sigue; aquí está el registro y la prueba.
+Los procesos del motor de reglas lo consultan con `consultar` («Consultar API»). La Búsqueda también, pero solo con las operaciones que quien administra
+le deje usar (`permitir_en_busqueda`, NEX-659; ver `servicios/busqueda_conectores.py`). Para eso hace falta saber qué DATOS trae cada una: los que declara
+la especificación (`_datos_declarados`) y, como muchas no lo hacen, los que trajo la última prueba que salió bien (`_datos_aprendidos`): solo sus nombres y
+tipos, nunca lo que contestó la API.
 
 ## La credencial
 
@@ -20,6 +23,26 @@ Se guarda CIFRADA con Fernet y la misma llave del servidor que cifra los secrets
 cuidar y que ya está en los `.env` de los tres ambientes. Nunca sale del servidor —el front solo sabe si hay una— ni va a la bitácora. Al editar,
 no mandarla conserva la que había. Sin la llave del servidor no se puede dar de alta un conector CON credencial (`SinCifrado`, 503); uno sin
 autenticación, sí.
+
+Tampoco sale por un costado: si la API la repite en su respuesta, se tapa antes de enseñarla, y la dirección de la llamada no se escribe en el log del
+servidor (`logging_config.llamada_reservada`), porque ahí puede ir la credencial o el dato de una persona.
+
+## OAuth2 (client credentials)
+
+NEX-660, 2026-12-16, migración `0036`: «quiero conectar APIs cuyo token caduca, para no tener que renovarlo a mano». Se guarda la dirección del token,
+los permisos que se piden y, cifrados juntos, el client id y el secret (aquí el client id tampoco se vuelve a ver). Antes de llamar a la API se consigue
+un token (`_token_oauth2`):
+
+- se pide AL MOMENTO, la primera vez que hace falta, con un POST a la dirección del token: la única petición de este módulo que no es GET, porque así lo
+  manda el estándar (RFC 6749 §4.4), y solo lleva la credencial y los permisos. Pasa por la misma guarda contra SSRF y no sigue redirecciones;
+- se REUTILIZA mientras sirve, en memoria (`_tokens`): ni la base ni el log lo ven, y al reiniciar el servidor se pide otro. Con varias llamadas a la
+  vez lo pide una sola y las demás lo esperan;
+- se RENUEVA solo: un poco antes de que venza (`expires_in`), o si la API contesta 401 con uno reutilizado (lo revocaron antes), y entonces la llamada
+  se repite una vez. Editar la credencial, la dirección o los permisos lo descarta;
+- la credencial viaja como lo pida el servidor: primero en la cabecera Basic, que es lo que el estándar obliga a aceptar, y si la rechaza, en el cuerpo.
+  Se recuerda cuál sirvió.
+
+Si no se consigue, no se llama a la API y la prueba dice por qué.
 
 ## La guarda contra SSRF
 
@@ -32,21 +55,30 @@ prueba de una operación no sigue ninguna (la credencial podría viajar a otro l
 hacia loopback y con `WEBHOOKS_PERMITIR_LOCAL`, que es de desarrollo. Las respuestas se leen hasta 1 MB y se enseñan hasta 20,000 caracteres.
 
 Además, `limite` deja 30 llamadas salientes por minuto por organización (descargas y pruebas juntas): el servidor no debe servir de relevo de
-ráfagas hacia terceros. Vive en memoria: con un solo proceso uvicorn alcanza.
+ráfagas hacia terceros. Los procesos y la Búsqueda tienen el suyo. Viven en memoria: con un solo proceso uvicorn alcanza. Conseguir el token de OAuth2 es
+parte de la llamada y no cuenta aparte.
+
+Cada llamada deja un renglón, sin sus parámetros, para ver en Nexus Monitor cómo le va a cada conector: ver `servicios/conectores_uso.py`.
 """
 
 from __future__ import annotations
 
+import base64
+import functools
+import hashlib
 import ipaddress
 import json
+import logging
 import math
 import re
 import secrets
+import ssl
 import threading
 import time
 from collections import deque
-from typing import Any
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from collections.abc import Callable
+from typing import Any, NamedTuple
+from urllib.parse import quote, quote_plus, urlencode, urljoin, urlsplit
 
 import httpx
 import pyodbc
@@ -54,7 +86,10 @@ from cryptography.fernet import Fernet, InvalidToken
 
 import config
 from db import tablas
-from servicios import entrega_webhooks
+from logging_config import llamada_reservada
+from servicios import conectores_uso, entrega_webhooks
+
+logger = logging.getLogger(__name__)
 
 # ── Límites ─────────────────────────────────────────────────────────────────
 
@@ -70,8 +105,18 @@ MAX_AUTH_NOMBRE = 200
 MAX_SECRETO = 2000
 MAX_LARGO_EJEMPLO = 300
 MAX_OPERACIONES = 300
+#: Cuántos de los valores que acepta un parámetro se guardan. Con estos puede haber más: la API del clima tiene uno que acepta 356.
+MAX_OPCIONES = 60
 LLAMADAS_POR_MINUTO = 30
-AUTH_TIPOS = ("none", "header", "query", "basic")
+AUTH_TIPOS = ("none", "header", "query", "basic", "oauth2")
+MAX_CLIENT_ID = 500
+MAX_PERMISOS = 1000
+#: Lo que cabe en `authSecretEncrypted` ya cifrado.
+MAX_CIFRADO = 4000
+#: Cuánto se reutiliza un token cuyo servidor no dice cuándo vence (`expires_in` es recomendado, no obligatorio).
+VIDA_DE_TOKEN_SIN_DATO_S = 300
+#: Un token se renueva este rato antes de vencer (o un décimo de su vida, si es corta), para que no venza en el camino.
+MARGEN_DE_TOKEN_S = 30
 USER_AGENT = "Biblioratum-Conectores/1.0"
 PREFIJO_ID = "conector-"
 _RE_ID = re.compile(r"^conector-[0-9a-f]{32}$")
@@ -128,7 +173,10 @@ def _fernet() -> Fernet:
 
 
 def _cifrar(texto: str) -> str:
-    return _fernet().encrypt(texto.encode("utf-8")).decode("ascii")
+    cifrado = _fernet().encrypt(texto.encode("utf-8")).decode("ascii")
+    if len(cifrado) > MAX_CIFRADO:
+        raise Invalido("La credencial es demasiado larga para guardarla.")
+    return cifrado
 
 
 def _descifrar(cifrado: str) -> str:
@@ -344,7 +392,7 @@ def _parametro(doc: dict, p: Any) -> dict | None:
         "requerido": bool(p.get("required")) or donde == "path",
         "tipo": tipo,
         "descripcion": _texto_corto(p.get("description"), 1000),
-        "enum": _valor_json(enum[:60]) if isinstance(enum, list) and enum else None,
+        "enum": _valor_json(enum[:MAX_OPCIONES]) if isinstance(enum, list) and enum else None,
         "ejemplo": _valor_corto(_ejemplo(doc, p, esquema, items)),
         "porDefecto": _valor_corto(esquema["default"] if "default" in esquema else p.get("default")),
         "lista": lista,
@@ -353,10 +401,41 @@ def _parametro(doc: dict, p: Any) -> dict | None:
     return d
 
 
+def _oauth2_declarado(doc: dict, url_base: str) -> dict | None:
+    """Lo que la especificación dice de su OAuth2 con client credentials, para no tener que escribirlo: `{urlToken, permisos: [{nombre, descripcion}]}`,
+    o None si no lo declara. En OpenAPI 3 va en `components.securitySchemes` (flujo `clientCredentials`); en Swagger 2, en `securityDefinitions`
+    (flujo `application`). Una dirección relativa se completa con la URL base."""
+    componentes = doc.get("components") if isinstance(doc.get("components"), dict) else {}
+    esquemas = componentes.get("securitySchemes") or doc.get("securityDefinitions")
+    for esquema in (esquemas.values() if isinstance(esquemas, dict) else ()):
+        esquema = _resolver_ref(doc, esquema)
+        if not isinstance(esquema, dict) or esquema.get("type") != "oauth2":
+            continue
+        flujos = esquema.get("flows")
+        flujo = flujos.get("clientCredentials") if isinstance(flujos, dict) else (esquema if esquema.get("flow") == "application" else None)
+        if not isinstance(flujo, dict):
+            continue
+        url = _texto_corto(flujo.get("tokenUrl"), MAX_URL)
+        if url and not re.match(r"https?://", url, re.IGNORECASE):
+            url = urljoin(url_base.rstrip("/") + "/", url) if re.match(r"https?://", url_base, re.IGNORECASE) else ""
+        permisos = flujo.get("scopes") if isinstance(flujo.get("scopes"), dict) else {}
+        return {
+            "urlToken": url[:MAX_URL],
+            "permisos": [{"nombre": str(k)[:200], "descripcion": _texto_corto(v, 300)} for k, v in list(permisos.items())[:60] if str(k).strip()],
+        }
+    return None
+
+
 def analizar_spec(texto: str) -> dict:
-    """`{titulo, version, urlBaseSugerida, operaciones: [...], ignoradas}`: SOLO las operaciones GET (`ignoradas` cuenta las demás)."""
-    doc = _cargar_spec(texto)
+    """`{titulo, version, urlBaseSugerida, operaciones: [...], ignoradas, oauth2}`: SOLO las operaciones GET (`ignoradas` cuenta las demás). `oauth2`:
+    ver `_oauth2_declarado`."""
+    return _analizar(_cargar_spec(texto))[0]
+
+
+def _analizar(doc: dict) -> tuple[dict, dict[str, dict]]:
+    """Lo de `analizar_spec` y, por id, cada operación como viene en la especificación."""
     operaciones, ignoradas = [], 0
+    crudas: list[dict] = []
     for ruta, item in (doc.get("paths") or {}).items():
         item = _resolver_ref(doc, item)
         if not isinstance(ruta, str) or not isinstance(item, dict):
@@ -379,6 +458,7 @@ def analizar_spec(texto: str) -> dict:
             "descripcion": _texto_corto(op.get("description"), 2000),
             "parametros": parametros,
         })
+        crudas.append(op)
         if len(operaciones) >= MAX_OPERACIONES:
             break
     if not operaciones:
@@ -392,20 +472,127 @@ def analizar_spec(texto: str) -> dict:
             o["id"] = f"{o['id']}_{n + 1}"[:64]
     info = doc.get("info") if isinstance(doc.get("info"), dict) else {}
     version = f"OpenAPI {doc['openapi']}" if doc.get("openapi") else f"Swagger {doc.get('swagger')}"
+    url_base = _url_base_sugerida(doc)[:MAX_URL]
     return {
         "titulo": _texto_corto(info.get("title"), 200),
         "version": version[:40],
-        "urlBaseSugerida": _url_base_sugerida(doc)[:MAX_URL],
+        "urlBaseSugerida": url_base,
         "operaciones": operaciones,
         "ignoradas": ignoradas,
-    }
+        "oauth2": _oauth2_declarado(doc, url_base),
+    }, {o["id"]: cruda for o, cruda in zip(operaciones, crudas)}
+
+
+# ── Qué datos trae una operación (NEX-659) ──────────────────────────────────
+
+#: De la respuesta de una operación: cuántos datos se conocen (los que declara la especificación, que en la del clima son más de 800, y los que se aprenden
+#: al probarla), a cuántos niveles y cuántos valores posibles de cada uno.
+MAX_DECLARADOS = 1000
+MAX_APRENDIDOS = 60
+MAX_NIVELES_DE_DATOS = 6
+MAX_VALORES_DE_DATO = 12
+
+
+def _nombre_declarado(nombre: Any) -> bool:
+    """¿El nombre de un dato se puede escribir en una ruta («adeudos[].monto»)? Sus puntos y corchetes se confundirían con los de ella."""
+    return isinstance(nombre, str) and 0 < len(nombre.strip()) <= 60 and not re.search(r"[.\[\]«»\r\n]", nombre)
+
+
+def _nombre_aprendido(nombre: Any) -> bool:
+    """Un nombre que no declaró nadie sino que venía en una respuesta: con pinta de dato (un RFC, una fecha, un correo, una persona) no se guarda."""
+    return _nombre_declarado(nombre) and re.fullmatch(r"[^\W\d][\w$-]*", nombre) is not None and not re.search(r"\d{4}", nombre)
+
+
+def _bajo(campo: str, nombre: str) -> str:
+    return f"{campo}.{nombre}" if campo else nombre
+
+
+def _propiedades(doc: dict, esquema: dict, nivel: int = 0) -> dict:
+    """Las propiedades de un objeto con las de sus variantes: `allOf` es herencia y, de `oneOf` y `anyOf`, puede venir cualquiera."""
+    salida: dict = {}
+    for llave in ("allOf", "oneOf", "anyOf"):
+        for variante in esquema.get(llave) if isinstance(esquema.get(llave), list) and nivel < MAX_NIVELES_DE_DATOS else ():
+            salida |= _propiedades(doc, _esquema_efectivo(doc, variante), nivel + 1)
+    return salida | (esquema["properties"] if isinstance(esquema.get("properties"), dict) else {})
+
+
+def _respuesta_declarada(doc: dict, op: dict) -> tuple[Any, Any]:
+    """`(esquema, ejemplo)` de lo que contesta una operación cuando sale bien: 200, otro 2xx o `default`."""
+    respuestas = {str(k).upper(): v for k, v in op["responses"].items()} if isinstance(op.get("responses"), dict) else {}
+    llave = "200" if "200" in respuestas else next((k for k in sorted(respuestas) if k.startswith("2")), "DEFAULT")
+    r = _resolver_ref(doc, respuestas.get(llave))
+    if not isinstance(r, dict):
+        return None, None
+
+    def de_json(por_tipo: Any) -> Any:
+        return next((v for k, v in por_tipo.items() if "json" in str(k).lower()), None) if isinstance(por_tipo, dict) else None
+
+    if "content" not in r:
+        return r.get("schema"), de_json(r.get("examples"))  # Swagger 2
+    medio = de_json(r["content"])
+    medio = medio if isinstance(medio, dict) else {}
+    ejemplo = medio.get("example")
+    if ejemplo is None and isinstance(medio.get("examples"), dict):
+        primero = _resolver_ref(doc, next(iter(medio["examples"].values()), None))
+        ejemplo = primero.get("value") if isinstance(primero, dict) else None
+    return medio.get("schema"), ejemplo
+
+
+def _datos_declarados(doc: dict, op: dict) -> list[dict]:
+    """Los datos sueltos que la especificación dice que trae una operación, los menos anidados primero: `[{campo, tipo, descripcion, valores}]`. `campo` es
+    su ruta, con `[]` por cada lista («adeudos[].monto»); `tipo`, texto, numero, si_no o fecha. Si no declara su forma, los de su ejemplo."""
+    esquema, ejemplo = _respuesta_declarada(doc, op)
+    datos: dict[str, dict] = {}
+    cola = deque([(esquema, "", 0)])
+    while cola and len(datos) < MAX_DECLARADOS:
+        esquema, campo, nivel = cola.popleft()
+        esquema = _esquema_efectivo(doc, esquema)
+        propiedades = _propiedades(doc, esquema)
+        if propiedades or "items" in esquema or esquema.get("type") in ("array", "object"):
+            if nivel < MAX_NIVELES_DE_DATOS:
+                cola.extend((hijo, _bajo(campo, n), nivel + 1) for n, hijo in propiedades.items() if _nombre_declarado(n))
+                if not propiedades and "items" in esquema:
+                    cola.append((esquema["items"], campo + "[]", nivel + 1))
+        elif campo:
+            tipo, formato, valores = esquema.get("type"), esquema.get("format"), esquema.get("enum")
+            datos.setdefault(campo, {
+                "campo": campo,
+                "tipo": {"integer": "numero", "number": "numero", "boolean": "si_no"}.get(str(tipo)) or ("fecha" if formato in ("date", "date-time") else "texto"),
+                "descripcion": _texto_corto(esquema.get("description"), 160),
+                "valores": [_texto(v)[:60] for v in valores if v is not None][:MAX_VALORES_DE_DATO] if isinstance(valores, list) else [],
+            })
+    return list(datos.values()) or _datos_aprendidos(ejemplo)
+
+
+def _datos_aprendidos(respuesta: Any) -> list[dict]:
+    """Lo mismo, de una respuesta de verdad: `[{campo, tipo}]`, SOLO los nombres y su tipo. Un objeto con más llaves que `MAX_APRENDIDOS` no es un registro
+    sino un directorio de datos (por fecha, por persona), y se deja fuera."""
+    datos: dict[str, str | None] = {}
+    cola = deque([(respuesta, "", 0)])
+    while cola and len(datos) < MAX_APRENDIDOS:
+        v, campo, nivel = cola.popleft()
+        if isinstance(v, dict):
+            if nivel < MAX_NIVELES_DE_DATOS and len(v) <= MAX_APRENDIDOS:
+                cola.extend((hijo, _bajo(campo, n), nivel + 1) for n, hijo in v.items() if _nombre_aprendido(n))
+        elif isinstance(v, list):
+            if nivel < MAX_NIVELES_DE_DATOS:
+                cola.extend((x, campo + "[]", nivel + 1) for x in v[:5])
+        elif campo and datos.get(campo) is None:  # el que vino vacío se queda sin tipo hasta que otro de la lista lo traiga
+            datos[campo] = (
+                None if v is None else "si_no" if isinstance(v, bool) else "numero" if isinstance(v, (int, float))
+                else "fecha" if isinstance(v, str) and re.match(r"\d{4}-\d{2}-\d{2}(?!\d)", v) else "texto"
+            )
+    return [{"campo": c, "tipo": t or "texto"} for c, t in datos.items()]
 
 
 # ── Hablar con un tercero, sin pegarle a la red interna ─────────────────────
 
 
 class _Limite:
-    def __init__(self) -> None:
+    """Cuántas llamadas puede hacer una organización en un minuto."""
+
+    def __init__(self, tope: Callable[[], int], mensaje: str) -> None:
+        self._tope, self._mensaje = tope, mensaje
         self._candado = threading.Lock()
         self._llamadas: dict[str, deque] = {}
 
@@ -415,12 +602,19 @@ class _Limite:
             cola = self._llamadas.setdefault(tenant, deque())
             while cola and ahora - cola[0] > 60:
                 cola.popleft()
-            if len(cola) >= LLAMADAS_POR_MINUTO:
-                raise Limite("Se hicieron muchas llamadas a APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
+            if len(cola) >= self._tope():
+                raise Limite(self._mensaje)
             cola.append(ahora)
 
 
-limite = _Limite()
+#: Las consultas del motor de reglas (el lienzo con sus ejemplos y cada ejecución) tienen su propio tope, más holgado que el de las pruebas: una
+#: ejecución puede hacer varias y no debe quedarse sin ellas porque alguien estuvo probando. Las de la Búsqueda, también: preguntar no debe detener un proceso.
+CONSULTAS_POR_MINUTO = 120
+limite = _Limite(lambda: LLAMADAS_POR_MINUTO, "Se hicieron muchas llamadas a APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
+limite_consultas = _Limite(
+    lambda: CONSULTAS_POR_MINUTO, "Los procesos consultaron demasiadas veces las APIs externas en el último minuto. Espera un momento e intenta de nuevo."
+)
+limite_busqueda = _Limite(lambda: config.BUSQUEDA_CONECTOR_POR_MINUTO, "La Búsqueda llegó a su tope de llamadas por minuto a los conectores.")
 
 
 def _url_permitida(url: str) -> tuple[str, str, int]:
@@ -441,10 +635,24 @@ def _url_permitida(url: str) -> tuple[str, str, int]:
     return esquema, host, puerto or (443 if esquema == "https" else 80)
 
 
+def _de(quien: str) -> str:
+    """«de la API», «del servidor de autorización»."""
+    return f"del {quien[3:]}" if quien.startswith("el ") else f"de {quien}"
+
+
+@functools.lru_cache(maxsize=1)
+def _autoridades() -> ssl.SSLContext:
+    """Con qué autoridades se revisa el certificado de cada servidor: las de httpx, cargadas una sola vez. `httpx.Client` las volvería a cargar en cada
+    llamada, y ese tiempo (0.4 s en la laptop) se le achacaría a la API; una pregunta de la Búsqueda hace hasta tres a la vez."""
+    return httpx.create_ssl_context(trust_env=False)
+
+
 def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: dict | None = None, auth: tuple[str, str] | None = None,
-           maximo: int = MAX_BYTES_RESPUESTA) -> dict:
-    """UN GET a `url`, conectando a la IP ya revisada. `{estatus, cabeceras, cuerpo (bytes), recortado, ms, ubicacion}`; `ubicacion` es a dónde
-    redirige una 3xx (no se sigue). Levanta `Rechazo` si la dirección no está permitida o no se pudo hablar con ella."""
+           maximo: int = MAX_BYTES_RESPUESTA, formulario: dict[str, str] | None = None, quien: str = "la API") -> dict:
+    """UNA petición a `url`, conectando a la IP ya revisada: un GET o, con `formulario`, un POST de formulario (solo lo usa el token de OAuth2; una
+    operación de un conector siempre es GET). `{estatus, tipo, cuerpo (bytes), recortado, ms, ubicacion}`; `ubicacion` es a dónde redirige una 3xx (no
+    se sigue). Levanta `Rechazo` si la dirección no está permitida o no se pudo hablar con `quien`."""
+    quien_inicial = quien[:1].upper() + quien[1:]
     try:
         esquema, host, puerto = _url_permitida(url)
     except Invalido as exc:
@@ -470,10 +678,13 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
         "Host": nombre if puerto == defecto else f"{nombre}:{puerto}",
     }
     extensiones = {"sni_hostname": host} if esquema == "https" else {}
+    metodo = "GET" if formulario is None else "POST"
+    autoridades = _autoridades()
     inicio = time.monotonic()
+    reservada = llamada_reservada.set(True)  # la dirección puede llevar la credencial o el dato de una persona: httpx no la escribe en el log
     try:
-        with httpx.Client(timeout=TIMEOUT_S, follow_redirects=False, trust_env=False) as cliente:
-            with cliente.stream("GET", destino, headers=cabeceras, auth=auth, extensions=extensiones) as r:
+        with httpx.Client(verify=autoridades, timeout=TIMEOUT_S, follow_redirects=False, trust_env=False) as cliente:
+            with cliente.stream(metodo, destino, headers=cabeceras, auth=auth, data=formulario, extensions=extensiones) as r:
                 trozos, total, recortado = [], 0, False
                 for trozo in r.iter_bytes():
                     total += len(trozo)
@@ -486,19 +697,23 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
                 tipo = r.headers.get("content-type", "")
                 ubicacion = r.headers.get("location")
     except httpx.TimeoutException as exc:
-        raise Rechazo(f"La API no respondió en {TIMEOUT_S} segundos.") from exc
+        raise Rechazo(f"{quien_inicial} no respondió en {TIMEOUT_S} segundos.") from exc
     except httpx.ConnectError as exc:
         if "certificate" in str(exc).lower():
-            raise Rechazo("El certificado HTTPS de la API no es válido para ese nombre.") from exc
-        raise Rechazo("No se pudo conectar con la API.") from exc
+            raise Rechazo(f"El certificado HTTPS {_de(quien)} no es válido para ese nombre.") from exc
+        raise Rechazo(f"No se pudo conectar con {quien}.") from exc
     except httpx.HTTPError as exc:
-        raise Rechazo("La conexión con la API falló antes de recibir respuesta.") from exc
+        raise Rechazo(f"La conexión con {quien} falló antes de recibir respuesta.") from exc
+    finally:
+        llamada_reservada.reset(reservada)
+    ms = round((time.monotonic() - inicio) * 1000)
+    logger.info("Conectores: %s a %s → %s en %s ms", metodo, host, estatus, ms)
     return {
         "estatus": estatus,
         "tipo": tipo,
         "cuerpo": b"".join(trozos),
         "recortado": recortado,
-        "ms": round((time.monotonic() - inicio) * 1000),
+        "ms": ms,
         "ubicacion": urljoin(url, ubicacion) if ubicacion else None,
     }
 
@@ -527,6 +742,206 @@ def descargar_spec(tenant: str, url: str) -> str:
     return texto
 
 
+# ── El token de OAuth2 (client credentials) ─────────────────────────────────
+
+_SERVIDOR = "el servidor de autorización"
+#: Lo que significan los códigos de error del estándar (RFC 6749 §5.2), dicho para quien da de alta el conector.
+_ERRORES_DE_TOKEN = {
+    "invalid_client": "el client id o el secret no son correctos",
+    "unauthorized_client": "esa aplicación no tiene permiso para pedir tokens con client credentials",
+    "invalid_scope": "alguno de los permisos que se piden no existe o no está autorizado para esa aplicación",
+    "unsupported_grant_type": "ese servidor no entrega tokens con client credentials",
+    "invalid_request": "el servidor de autorización no aceptó la petición",
+}
+
+
+class SinToken(Rechazo):
+    """No se consiguió el token: a la API ni se le llamó."""
+
+
+class _Token(NamedTuple):
+    huella: str
+    valor: str
+    caduca: float  # reloj monótono: a partir de aquí se pide otro
+    vence: float | None  # cuándo vence de verdad, si el servidor lo dijo
+
+
+class _Tokens:
+    """Los tokens ya conseguidos, uno por conector, SOLO en memoria: ni la base ni el log los ven. Con un solo proceso uvicorn alcanza; al reiniciar se
+    piden otra vez. `huella` es la de la dirección, los permisos y la credencial con que se pidió: si el conector se edita, el de antes ya no sirve."""
+
+    def __init__(self) -> None:
+        self._candado = threading.Lock()
+        self._guardados: dict[str, _Token] = {}
+        self._turnos: dict[str, threading.Lock] = {}
+        self._fallas: dict[tuple[str, str], tuple[float, SinToken]] = {}
+        self._en_el_cuerpo: set[str] = set()
+
+    def turno(self, conector: str) -> threading.Lock:
+        """Quien pide el token de un conector lo hace solo; los demás esperan aquí y usan el suyo."""
+        with self._candado:
+            return self._turnos.setdefault(conector, threading.Lock())
+
+    def ver(self, conector: str, huella: str) -> _Token | None:
+        with self._candado:
+            t = self._guardados.get(conector)
+            return t if t is not None and t.huella == huella else None
+
+    def guardar(self, conector: str, token: _Token) -> None:
+        with self._candado:
+            self._guardados[conector] = token
+
+    def anotar_falla(self, conector: str, huella: str, exc: SinToken) -> None:
+        with self._candado:
+            self._fallas = {k: v for k, v in self._fallas.items() if k[0] != conector}
+            self._fallas[conector, huella] = (time.monotonic(), exc)
+
+    def falla_desde(self, conector: str, huella: str, momento: float) -> SinToken | None:
+        """La falla de quien lo pidió mientras yo esperaba mi turno: no hay que repetirla por cada uno que esperaba."""
+        with self._candado:
+            cuando, exc = self._fallas.get((conector, huella), (float("-inf"), None))
+            return exc if cuando >= momento else None
+
+    def olvidar(self, conector: str) -> None:
+        with self._candado:
+            self._guardados.pop(conector, None)
+            self._turnos.pop(conector, None)
+            self._fallas = {k: v for k, v in self._fallas.items() if k[0] != conector}
+
+    def va_en_el_cuerpo(self, url: str) -> bool:
+        with self._candado:
+            return url in self._en_el_cuerpo
+
+    def recordar_forma(self, url: str, en_el_cuerpo: bool) -> None:
+        with self._candado:
+            (self._en_el_cuerpo.add if en_el_cuerpo else self._en_el_cuerpo.discard)(url)
+
+
+_tokens = _Tokens()
+
+
+def _tapar(texto: str, secretos: tuple[str, ...]) -> str:
+    """`texto` sin la credencial, por si el otro lado la repite: en su respuesta o en la dirección a la que redirige, donde va codificada. Una de menos
+    de 8 caracteres se deja: se confundiría con un dato de la respuesta («1234» dentro de un folio), y la respuesta es lo que usa el motor de reglas."""
+    for secreto in secretos:
+        if len(secreto) >= 8:
+            for forma in {secreto, quote(secreto, safe=""), quote_plus(secreto)}:
+                texto = texto.replace(forma, "••••")
+    return texto
+
+
+def _tapar_json(v: Any, secretos: tuple[str, ...]) -> Any:
+    """Lo mismo en una respuesta ya interpretada: solo toca sus textos, así que sigue siendo el mismo JSON."""
+    if isinstance(v, str):
+        return _tapar(v, secretos)
+    if isinstance(v, list):
+        return [_tapar_json(x, secretos) for x in v]
+    if isinstance(v, dict):
+        return {_tapar(k, secretos): _tapar_json(x, secretos) for k, x in v.items()}
+    return v
+
+
+def _credencial_oauth2(cifrado: str) -> tuple[str, str]:
+    """`(client id, secret)` de lo que se guardó cifrado."""
+    datos = json.loads(_descifrar(cifrado))
+    return datos["id"], datos["secreto"]
+
+
+def _intento_de_token(url: str, cliente: str, secreto: str, permisos: str, en_el_cuerpo: bool) -> tuple[dict | None, str, str, int]:
+    """Un POST a la dirección del token. `(respuesta, "", "", estatus)` si lo entregó; `(None, código de error, lo que dijo, estatus)` si no."""
+    formulario = {"grant_type": "client_credentials", **({"scope": permisos} if permisos else {})}
+    auth = None
+    if en_el_cuerpo:
+        formulario |= {"client_id": cliente, "client_secret": secreto}
+    else:
+        auth = (quote_plus(cliente), quote_plus(secreto))  # RFC 6749 §2.3.1: en la cabecera van codificados como formulario
+    r = _pedir(url, formulario=formulario, auth=auth, headers={"Accept": "application/json"}, quien=_SERVIDOR)
+    if 300 <= r["estatus"] < 400:
+        raise Rechazo(f"el servidor de autorización respondió con una redirección ({r['estatus']})" + (f" a {r['ubicacion']}" if r["ubicacion"] else "")
+                      + ". Usa la dirección final como dirección del token.")
+    try:
+        cuerpo = json.loads(r["cuerpo"].decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        cuerpo = None
+    cuerpo = cuerpo if isinstance(cuerpo, dict) else {}
+    if 200 <= r["estatus"] < 300 and not cuerpo.get("error"):
+        valor = cuerpo.get("access_token")
+        # Va en una cabecera: ni espacios ni saltos de línea.
+        if not isinstance(valor, str) or not re.fullmatch(r"[\x21-\x7e]{1,16384}", valor):
+            raise Rechazo("el servidor de autorización contestó, pero sin un token que se pueda usar. Revisa la dirección del token.")
+        return cuerpo, "", "", r["estatus"]
+    error = cuerpo.get("error")
+    return None, error.strip()[:80] if isinstance(error, str) else "", _texto_corto(cuerpo.get("error_description"), 300), r["estatus"]
+
+
+def _que_tan_lejos(codigo: str) -> int:
+    """De dos rechazos se enseña el que llegó más lejos: «los permisos no existen» dice más que «falta la credencial»."""
+    return 0 if codigo in ("", "invalid_request") else 1 if codigo == "invalid_client" else 2
+
+
+def _segundos(v: Any) -> int | None:
+    try:
+        return None if v is None or isinstance(v, bool) else max(0, int(float(v)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _pedir_token(fila: dict, huella: str) -> _Token:
+    """Consigue un token nuevo. Levanta `Rechazo` con el motivo, sin la credencial."""
+    url, permisos = fila["authTokenUrl"], fila["authScopes"] or ""
+    cliente, secreto = _credencial_oauth2(fila["authSecretEncrypted"])
+    pedido = time.monotonic()
+    en_el_cuerpo = _tokens.va_en_el_cuerpo(url)
+    cuerpo, codigo, dicho, estatus = _intento_de_token(url, cliente, secreto, permisos, en_el_cuerpo)
+    if cuerpo is None and 400 <= estatus < 500 and estatus not in (404, 429) and _que_tan_lejos(codigo) < 2:
+        # No todos los servidores aceptan la credencial en la cabecera, y otros solo ahí: se prueba la otra forma antes de darse por vencido. Si ya la
+        # aceptó y rechaza otra cosa (los permisos), repetir no cambia nada.
+        otro, codigo2, dicho2, estatus2 = _intento_de_token(url, cliente, secreto, permisos, not en_el_cuerpo)
+        if otro is not None:
+            cuerpo = otro
+            _tokens.recordar_forma(url, not en_el_cuerpo)
+        elif _que_tan_lejos(codigo2) > _que_tan_lejos(codigo):
+            codigo, dicho, estatus = codigo2, dicho2, estatus2
+    if cuerpo is None:
+        motivo = _ERRORES_DE_TOKEN.get(codigo) or f"el servidor de autorización respondió {estatus}"
+        if codigo:
+            motivo += f" ({_tapar(codigo, (secreto, cliente))})"
+        if estatus == 404:
+            motivo += ". Revisa la dirección del token"
+        elif dicho:
+            motivo += f". Lo que contestó: «{_tapar(dicho, (secreto, cliente)).rstrip('.')}»"
+        raise Rechazo(motivo + ".")
+    vida = _segundos(cuerpo.get("expires_in"))
+    util = VIDA_DE_TOKEN_SIN_DATO_S if vida is None else vida - min(MARGEN_DE_TOKEN_S, vida // 10)
+    return _Token(huella, cuerpo["access_token"], pedido + util, None if vida is None else pedido + vida)
+
+
+def _token_oauth2(fila: dict, rechazado: str | None = None) -> tuple[str, dict]:
+    """El token para llamar a la API: el que se tenga si todavía sirve, o uno nuevo. `rechazado` es el que la API acaba de contestar con 401: ese ya no
+    sirve aunque no haya vencido. Devuelve `(token, {estado, venceEn})` con `estado` `nuevo`, `reutilizado` o `renovado` (había uno y ya no servía) y
+    `venceEn` en segundos, o None si el servidor no lo dijo."""
+    conector = fila["publicId"]
+    huella = hashlib.sha256("\n".join((fila["authTokenUrl"], fila["authScopes"] or "", fila["authSecretEncrypted"])).encode()).hexdigest()
+    llegada = time.monotonic()
+    with _tokens.turno(conector):
+        previo = _tokens.ver(conector, huella)
+        ahora = time.monotonic()
+        if previo and previo.valor != rechazado and ahora < previo.caduca:
+            token, estado = previo, "reutilizado"
+        else:
+            falla = _tokens.falla_desde(conector, huella, llegada)
+            if falla is not None:
+                raise falla
+            try:
+                token, estado = _pedir_token(fila, huella), "renovado" if previo else "nuevo"
+            except Rechazo as exc:
+                falla = SinToken(f"No se pudo obtener el token: {str(exc)[:1].lower()}{str(exc)[1:]}")
+                _tokens.anotar_falla(conector, huella, falla)
+                raise falla from exc
+            _tokens.guardar(conector, token)
+    return token.valor, {"estado": estado, "venceEn": None if token.vence is None else max(0, round(token.vence - time.monotonic()))}
+
+
 # ── Probar una operación ────────────────────────────────────────────────────
 
 
@@ -547,7 +962,8 @@ def _elementos(valor: Any) -> list[str]:
 
 def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = False) -> dict:
     """Llama a la operación con `argumentos` y la credencial del conector. `{ok, estatus, url, ms, tipoContenido, esJson, cuerpo, recortado,
-    error}`; en `url` la credencial que viaja en la consulta va tapada."""
+    error}`; en `url` la credencial que viaja en la consulta va tapada, y en la respuesta también, si la API la repite. Con OAuth2 trae además
+    `token` (`{estado, venceEn}`; ver `_token_oauth2`), con `estado` `fallo` si no se consiguió: entonces no se llamó a la API."""
     ruta = operacion["ruta"]
     params: list[tuple[str, str]] = []
     params_mostrados: list[tuple[str, str]] = []
@@ -585,9 +1001,11 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
         return {**vacio, "error": f"La ruta {ruta} tiene parámetros sin valor."}
 
     auth = None
+    secretos: tuple[str, ...] = ()
     tipo = fila.get("authType") or "none"
-    if tipo != "none":
+    if tipo in ("header", "query", "basic"):
         secreto = _descifrar(fila["authSecretEncrypted"]) if fila.get("authSecretEncrypted") else ""
+        secretos = (secreto,)
         if tipo == "header" and secreto:
             headers[fila["authName"]] = secreto
         elif tipo == "query" and secreto:
@@ -595,30 +1013,46 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
             params_mostrados.append((fila["authName"], "••••"))
         elif tipo == "basic" and secreto:
             auth = (fila["authName"], secreto)
+            secretos = (secreto, base64.b64encode(f"{fila['authName']}:{secreto}".encode()).decode())
 
     url = fila["baseUrl"].rstrip("/") + "/" + ruta.lstrip("/")
     mostrada = url + ("?" + urlencode(params_mostrados) if params_mostrados else "")
+    del_token: dict = {}
     try:
+        if tipo == "oauth2":
+            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}  # la pone el token, no un parámetro
+            token, del_token["token"] = _token_oauth2(fila)
+            headers["Authorization"], secretos = f"Bearer {token}", (token,)
         r = _pedir(url, params=params, headers=headers, auth=auth)
+        if tipo == "oauth2" and r["estatus"] == 401 and del_token["token"]["estado"] == "reutilizado":
+            # Lo revocaron antes de vencer: se pide otro y se repite UNA vez. Un 401 con un token recién pedido sí es la respuesta de la API.
+            token, del_token["token"] = _token_oauth2(fila, rechazado=token)
+            headers["Authorization"], secretos = f"Bearer {token}", (*secretos, token)
+            r = _pedir(url, params=params, headers=headers, auth=auth)
+    except SinToken as exc:
+        return {**vacio, "url": mostrada, "token": {"estado": "fallo", "venceEn": None}, "error": str(exc)}
     except Rechazo as exc:
-        return {**vacio, "url": mostrada, "error": str(exc)}
+        return {**vacio, "url": mostrada, **del_token, "error": str(exc)}
     texto = r["cuerpo"].decode("utf-8", errors="replace")
     es_json = False
     datos_json = None
     try:
-        datos_json = json.loads(texto)
+        datos_json = _tapar_json(json.loads(texto), secretos)
         texto = json.dumps(datos_json, ensure_ascii=False, indent=2)
         es_json = True
     except (ValueError, RecursionError):
-        pass
+        texto = _tapar(texto, secretos)
     recortado = r["recortado"] or len(texto) > MAX_CARACTERES_RESPUESTA
     ok = 200 <= r["estatus"] < 300
     if ok:
         error = None
     elif 300 <= r["estatus"] < 400:
-        error = f"La API respondió con una redirección ({r['estatus']})" + (f" a {r['ubicacion']}" if r["ubicacion"] else "") + ". Usa la dirección final como URL base."
+        a_donde = f" a {_tapar(r['ubicacion'], secretos)}" if r["ubicacion"] else ""
+        error = f"La API respondió con una redirección ({r['estatus']}){a_donde}. Usa la dirección final como URL base."
     else:
         error = f"La API respondió {r['estatus']}."
+        if tipo == "oauth2" and r["estatus"] in (401, 403):
+            error += " El token se obtuvo, pero la API no lo aceptó: revisa los permisos que se piden."
     salida = {
         "ok": ok,
         "estatus": r["estatus"],
@@ -629,6 +1063,7 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
         "cuerpo": texto[:MAX_CARACTERES_RESPUESTA],
         "recortado": recortado,
         "error": error,
+        **del_token,
     }
     if con_json:
         # Para el motor de reglas: la respuesta ya interpretada (de ella se toma el dato que entrega el nodo), si era JSON y llegó completa.
@@ -639,7 +1074,7 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
 # ── El registro (SQL) ───────────────────────────────────────────────────────
 
 _COLUMNAS = (
-    "publicId, tenant, name, description, baseUrl, specTitle, operationsJson, authType, authName, "
+    "publicId, tenant, name, description, baseUrl, specTitle, operationsJson, searchOperationsJson, authType, authName, authTokenUrl, authScopes, "
     "CASE WHEN authSecretEncrypted IS NULL THEN 0 ELSE 1 END AS conSecreto, createdAt, updatedAt, lastTestAt, lastTestOk, lastTestStatus"
 )
 
@@ -656,7 +1091,13 @@ def _publica(f: dict, spec: str | None = None) -> dict:
         "urlBase": f["baseUrl"],
         "titulo": f["specTitle"] or "",
         "operaciones": json.loads(f["operationsJson"] or "[]"),
-        "auth": {"tipo": f["authType"], "nombre": f["authName"] or "", "configurada": bool(f["conSecreto"])},
+        "busqueda": [o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")],  # las que puede usar la Búsqueda (NEX-659)
+        "auth": {
+            "tipo": f["authType"],
+            "nombre": f["authName"] or "",  # en OAuth2, siempre vacío: el client id va cifrado con el secret
+            "configurada": bool(f["conSecreto"]),
+            **({"urlToken": f["authTokenUrl"], "permisos": f["authScopes"] or ""} if f["authType"] == "oauth2" else {}),
+        },
         "creadoEn": _momento(f["createdAt"]),
         "actualizadoEn": _momento(f["updatedAt"]),
         "ultimaPrueba": (
@@ -671,7 +1112,7 @@ def _publica(f: dict, spec: str | None = None) -> dict:
 def _fila(cur: pyodbc.Cursor, tenant: str, identificador: str, completa: bool = False) -> dict | None:
     if not _RE_ID.match(identificador or ""):
         return None
-    extra = ", specText, authSecretEncrypted" if completa else ""
+    extra = ", specText, authSecretEncrypted, learnedFieldsJson" if completa else ""
     cur.execute(f"SELECT connectorId, {_COLUMNAS}{extra} FROM nexus.connectors WHERE tenant = ? AND publicId = ?", tenant, identificador)
     return tablas.una(cur)
 
@@ -729,8 +1170,10 @@ def _url_base(texto: Any, sugerida: str) -> str:
     return url
 
 
-def _operaciones(spec: str, elegidas: Any) -> tuple[list[dict], dict]:
-    analisis = analizar_spec(spec)
+def _operaciones(spec: str, elegidas: Any) -> tuple[list[dict], dict, Callable[[str], list[dict]]]:
+    """Las operaciones elegidas, el análisis de la especificación y una función que dice qué datos declara cada una."""
+    doc = _cargar_spec(spec)
+    analisis, crudas = _analizar(doc)
     por_id = {o["id"]: o for o in analisis["operaciones"]}
     ids = list(dict.fromkeys(str(x).strip() for x in (elegidas if isinstance(elegidas, list) else []) if str(x).strip()))
     if not ids:
@@ -738,16 +1181,36 @@ def _operaciones(spec: str, elegidas: Any) -> tuple[list[dict], dict]:
     desconocidas = [i for i in ids if i not in por_id]
     if desconocidas:
         raise Invalido(f"Estas operaciones no están en la especificación: {', '.join(desconocidas[:5])}.")
-    return [por_id[i] for i in ids], analisis
+    return [por_id[i] for i in ids], analisis, lambda i: _datos_declarados(doc, crudas[i])
 
 
-def _auth(tipo: Any, nombre: Any, secreto: Any, previo: str | None) -> tuple[str, str | None, str | None]:
-    """`(authType, authName, authSecretEncrypted)`. `secreto` None o vacío conserva `previo`."""
+class _Auth(NamedTuple):
+    """Cómo se autentica un conector, como se guarda: `authType, authName, authSecretEncrypted, authTokenUrl, authScopes`."""
+
+    tipo: str
+    nombre: str | None = None
+    cifrado: str | None = None
+    url_token: str | None = None
+    permisos: str | None = None
+
+
+def _auth_guardada(fila: dict) -> _Auth:
+    return _Auth(fila["authType"], fila["authName"], fila["authSecretEncrypted"], fila["authTokenUrl"], fila["authScopes"])
+
+
+def _auth(datos: dict, previa: _Auth | None) -> _Auth:
+    """Lo que mandó quien administra, revisado y cifrado. `previa` es la guardada: con el mismo tipo, una credencial vacía o ausente la conserva."""
+    tipo = datos.get("tipo")
     tipo = (tipo if isinstance(tipo, str) else "none").strip().lower() or "none"
     if tipo not in AUTH_TIPOS:
         raise Invalido("El tipo de autenticación no es válido.")
     if tipo == "none":
-        return "none", None, None
+        return _Auth("none")
+    if previa is not None and previa.tipo != tipo:
+        previa = None
+    if tipo == "oauth2":
+        return _auth_oauth2(datos, previa)
+    nombre = datos.get("nombre")
     nombre = (nombre if isinstance(nombre, str) else "").strip()
     if not nombre:
         raise Invalido({"header": "Escribe el nombre de la cabecera (por ejemplo, X-API-Key o Authorization).",
@@ -757,16 +1220,80 @@ def _auth(tipo: Any, nombre: Any, secreto: Any, previo: str | None) -> tuple[str
         raise Invalido(f"El nombre de la credencial no puede pasar de {MAX_AUTH_NOMBRE} caracteres.")
     if tipo == "header" and (nombre.lower() in _CABECERAS_RESERVADAS or not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", nombre)):
         raise Invalido("Ese nombre de cabecera no es válido.")
+    secreto = datos.get("secreto")
     secreto = secreto.strip() if isinstance(secreto, str) else ""
     if secreto:
         if len(secreto) > MAX_SECRETO:
             raise Invalido(f"La credencial no puede pasar de {MAX_SECRETO} caracteres.")
         if tipo == "header" and re.search(r"[\r\n]", secreto):
             raise Invalido("La credencial no puede llevar saltos de línea.")
-        return tipo, nombre, _cifrar(secreto)
-    if previo:
-        return tipo, nombre, previo
+        return _Auth(tipo, nombre, _cifrar(secreto))
+    if previa is not None and previa.cifrado:
+        return _Auth(tipo, nombre, previa.cifrado)
     raise Invalido("Escribe la credencial de la API.")
+
+
+def _permisos(texto: Any) -> str | None:
+    """Los permisos (scopes) como viajan: separados por UN espacio, sin repetir. Se aceptan también escritos con comas y espacios («leer, escribir»)."""
+    partes = list(dict.fromkeys(p for p in re.split(r",?\s+", (texto if isinstance(texto, str) else "").strip()) if p))
+    malo = next((p for p in partes if not re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", p)), None)
+    if malo is not None:
+        raise Invalido(f"«{malo[:60]}» no es un permiso válido: se escriben sin acentos ni comillas, separados por espacios.")
+    junto = " ".join(partes)
+    if len(junto) > MAX_PERMISOS:
+        raise Invalido(f"Los permisos no pueden pasar de {MAX_PERMISOS} caracteres.")
+    return junto or None
+
+
+def _de_credencial(texto: Any, tope: int, que: str) -> str:
+    """El client id o el secret como se escribió. El estándar solo admite caracteres visibles: así se nota uno invisible que vino al copiar y pegar."""
+    texto = (texto if isinstance(texto, str) else "").strip()
+    if len(texto) > tope:
+        raise Invalido(f"{que} no puede pasar de {tope} caracteres.")
+    if texto and not re.fullmatch(r"[\x20-\x7e]+", texto):
+        raise Invalido(f"{que} trae un carácter que no se acepta (un acento, un salto de línea o uno invisible). Vuelve a copiarlo.")
+    return texto
+
+
+def _auth_oauth2(datos: dict, previa: _Auth | None) -> _Auth:
+    url = datos.get("urlToken")
+    url = (url if isinstance(url, str) else "").strip()
+    if not url:
+        raise Invalido("Escribe la dirección del token (por ejemplo, https://auth.ejemplo.com/oauth/token).")
+    if len(url) > MAX_URL:
+        raise Invalido(f"La dirección del token no puede pasar de {MAX_URL} caracteres.")
+    if "#" in url:
+        raise Invalido("La dirección del token no lleva ancla (#…).")
+    try:
+        servidor = _url_permitida(url)
+    except Invalido as exc:
+        raise Invalido(f"Dirección del token: {exc}") from exc
+    permisos = _permisos(datos.get("permisos"))
+    cliente = _de_credencial(datos.get("nombre"), MAX_CLIENT_ID, "El client id")
+    secreto = _de_credencial(datos.get("secreto"), MAX_SECRETO, "El secret")
+    # Lo guardado solo se conserva para el MISMO servidor de autorización: si no, bastaría con cambiar la dirección para que Biblioratum le entregara el
+    # secret a quien fuera.
+    conservar = previa is not None and previa.cifrado is not None and previa.url_token is not None and _mismo_servidor(previa.url_token, servidor)
+    if not cliente and not secreto:
+        if conservar:
+            return _Auth("oauth2", None, previa.cifrado, url, permisos)
+        if previa is not None:
+            raise Invalido("La dirección del token cambió a otro servidor: escribe otra vez el client id y el secret.")
+        raise Invalido("Escribe el client id y el secret.")
+    if not secreto:
+        raise Invalido("Escribe también el secret: se guarda junto con el client id.")
+    if not cliente:
+        if not conservar:
+            raise Invalido("Escribe también el client id.")
+        cliente = _credencial_oauth2(previa.cifrado)[0]  # cambió solo el secret (lo rotaron): el client id es el de antes
+    return _Auth("oauth2", None, _cifrar(json.dumps({"id": cliente, "secreto": secreto}, ensure_ascii=False)), url, permisos)
+
+
+def _mismo_servidor(url: str, servidor: tuple[str, str, int]) -> bool:
+    try:
+        return _url_permitida(url) == servidor
+    except Invalido:
+        return False
 
 
 def _nuevo_id() -> str:
@@ -781,18 +1308,17 @@ def crear(tenant: str, actor: str, datos: dict) -> dict:
     nombre = _nombre(datos.get("nombre"))
     descripcion = _descripcion(datos.get("descripcion"))
     spec = datos.get("spec") if isinstance(datos.get("spec"), str) else ""
-    ops, analisis = _operaciones(spec, datos.get("operaciones"))
+    ops, analisis, _ = _operaciones(spec, datos.get("operaciones"))
     url = _url_base(datos.get("urlBase"), analisis["urlBaseSugerida"])
-    auth = datos.get("auth") if isinstance(datos.get("auth"), dict) else {}
-    tipo, auth_nombre, cifrado = _auth(auth.get("tipo"), auth.get("nombre"), auth.get("secreto"), None)
+    auth = _auth(datos["auth"] if isinstance(datos.get("auth"), dict) else {}, None)
     identificador = _nuevo_id()
     try:
         with tablas.transaccion() as cur:
             cur.execute(
                 "INSERT INTO nexus.connectors (publicId, tenant, name, description, baseUrl, specText, specTitle, operationsJson, authType, authName, "
-                "authSecretEncrypted, createdBy, updatedBy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "authSecretEncrypted, authTokenUrl, authScopes, createdBy, updatedBy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 identificador, tenant, nombre, descripcion, url, spec.strip(), analisis["titulo"] or None, json.dumps(ops, ensure_ascii=False),
-                tipo, auth_nombre, cifrado, actor, actor,
+                *auth, actor, actor,
             )
     except pyodbc.IntegrityError as exc:
         if _es_nombre_repetido(exc):
@@ -813,31 +1339,34 @@ def actualizar(tenant: str, actor: str, identificador: str, cambios: dict) -> tu
             descripcion = _descripcion(cambios["descripcion"]) if "descripcion" in cambios else actual["description"]
             spec = cambios["spec"] if isinstance(cambios.get("spec"), str) and cambios["spec"].strip() else actual["specText"]
             elegidas = cambios["operaciones"] if "operaciones" in cambios else [o["id"] for o in json.loads(actual["operationsJson"])]
-            ops, analisis = _operaciones(spec, elegidas)
+            ops, analisis, datos_de = _operaciones(spec, elegidas)
             url = _url_base(cambios["urlBase"], analisis["urlBaseSugerida"]) if "urlBase" in cambios else actual["baseUrl"]
-            auth = cambios.get("auth") if isinstance(cambios.get("auth"), dict) else None
-            if auth is not None:
-                previo = actual["authSecretEncrypted"] if (auth.get("tipo") or "none") == actual["authType"] else None
-                tipo, auth_nombre, cifrado = _auth(auth.get("tipo"), auth.get("nombre"), auth.get("secreto"), previo)
-            else:
-                tipo, auth_nombre, cifrado = actual["authType"], actual["authName"], actual["authSecretEncrypted"]
+            previa = _auth_guardada(actual)
+            auth = _auth(cambios["auth"], previa) if isinstance(cambios.get("auth"), dict) else previa
+            # Lo que ya no se expone tampoco lo usa la Búsqueda, y qué trae cada operación se vuelve a leer de la especificación (NEX-659).
+            en_busqueda = [o["id"] for o in json.loads(actual["searchOperationsJson"] or "[]")]
+            siguen = [o["id"] for o in ops if o["id"] in en_busqueda]
+            aprendidos = {k: v for k, v in json.loads(actual["learnedFieldsJson"] or "{}").items() if k in {o["id"] for o in ops}}
             campos = [c for c, antes, despues in (
                 ("nombre", actual["name"], nombre), ("descripcion", actual["description"], descripcion), ("urlBase", actual["baseUrl"], url),
                 ("spec", actual["specText"], spec.strip()), ("operaciones", json.loads(actual["operationsJson"]), ops),
-                ("auth", (actual["authType"], actual["authName"]), (tipo, auth_nombre)),
+                ("busqueda", set(en_busqueda), set(siguen)),
+                ("auth", previa._replace(cifrado=None), auth._replace(cifrado=None)),
+                ("credencial", previa.cifrado, auth.cifrado or previa.cifrado),  # cifrar dos veces lo mismo da distinto: cambió si se escribió
             ) if antes != despues]
-            if auth is not None and isinstance(auth.get("secreto"), str) and auth["secreto"].strip():
-                campos.append("credencial")
             cur.execute(
                 "UPDATE nexus.connectors SET name = ?, description = ?, baseUrl = ?, specText = ?, specTitle = ?, operationsJson = ?, authType = ?, "
-                "authName = ?, authSecretEncrypted = ?, updatedBy = ?, updatedAt = sysutcdatetime() WHERE connectorId = ?",
-                nombre, descripcion, url, spec.strip(), analisis["titulo"] or None, json.dumps(ops, ensure_ascii=False), tipo, auth_nombre,
-                cifrado, actor, actual["connectorId"],
+                "authName = ?, authSecretEncrypted = ?, authTokenUrl = ?, authScopes = ?, searchOperationsJson = ?, learnedFieldsJson = ?, updatedBy = ?, "
+                "updatedAt = sysutcdatetime() WHERE connectorId = ?",
+                nombre, descripcion, url, spec.strip(), analisis["titulo"] or None, json.dumps(ops, ensure_ascii=False), *auth,
+                _en_busqueda([{"id": i, "datos": datos_de(i)} for i in siguen]), json.dumps(aprendidos, ensure_ascii=False) if aprendidos else None, actor, actual["connectorId"],
             )
     except pyodbc.IntegrityError as exc:
         if _es_nombre_repetido(exc):
             raise Duplicado("Ya hay un conector con ese nombre.") from exc
         raise
+    if "auth" in campos or "credencial" in campos:
+        _tokens.olvidar(identificador)
     return obtener(tenant, identificador), list(dict.fromkeys(campos))
 
 
@@ -847,7 +1376,20 @@ def borrar(tenant: str, identificador: str) -> dict:
         if not f:
             raise NoEncontrado("Ese conector no existe.")
         cur.execute("DELETE FROM nexus.connectors WHERE connectorId = ?", f["connectorId"])
+    _tokens.olvidar(identificador)
     return {"id": identificador, "nombre": f["name"]}
+
+
+def _llamar(fila: dict, operacion: dict, argumentos: Any, origen: str, con_json: bool = False) -> dict:
+    """`ejecutar`, y su renglón en la bitácora de uso. Si faltaba un parámetro no se llamó a nadie (`url` viene vacía) y no hay nada que anotar."""
+    try:
+        resultado = ejecutar(fila, operacion, argumentos if isinstance(argumentos, dict) else {}, con_json)
+    except SinCifrado:
+        conectores_uso.anotar(fila, operacion["id"], origen, None)
+        raise
+    if resultado["url"] is not None:
+        conectores_uso.anotar(fila, operacion["id"], origen, resultado)
+    return resultado
 
 
 def probar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) -> tuple[dict, dict]:
@@ -860,34 +1402,21 @@ def probar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) 
     if not operacion:
         raise Invalido("Esa operación no está expuesta en este conector.")
     limite.tomar(tenant)
-    resultado = ejecutar(f, operacion, argumentos if isinstance(argumentos, dict) else {})
-    if resultado["estatus"] is not None or resultado["url"] is not None:
+    resultado = _llamar(f, operacion, argumentos, "prueba", con_json=True)
+    datos = _datos_aprendidos(resultado.pop("json", None)) if resultado["ok"] else []
+    if resultado["url"] is not None:
         with tablas.transaccion() as cur:
             cur.execute(
                 "UPDATE nexus.connectors SET lastTestAt = sysutcdatetime(), lastTestOk = ?, lastTestStatus = ? WHERE connectorId = ?",
                 bool(resultado["ok"]), resultado["estatus"], f["connectorId"],
             )
+            if datos:  # así la Búsqueda sabe qué trae aunque la especificación no lo declare
+                cur.execute("SELECT learnedFieldsJson FROM nexus.connectors WITH (UPDLOCK) WHERE connectorId = ?", f["connectorId"])
+                previos = cur.fetchone()
+                if previos:
+                    aprendidos = {**json.loads(previos[0] or "{}"), operacion["id"]: datos}
+                    cur.execute("UPDATE nexus.connectors SET learnedFieldsJson = ? WHERE connectorId = ?", json.dumps(aprendidos, ensure_ascii=False), f["connectorId"])
     return resultado, {"id": identificador, "nombre": f["name"], "operacion": operacion["id"]}
-
-
-#: Las consultas del motor de reglas (el lienzo con sus ejemplos y cada ejecución) tienen su propio tope, más holgado que el de las pruebas: una
-#: ejecución puede hacer varias y no debe quedarse sin ellas porque alguien estuvo probando.
-CONSULTAS_POR_MINUTO = 120
-
-
-class _LimiteDeConsultas(_Limite):
-    def tomar(self, tenant: str) -> None:
-        ahora = time.monotonic()
-        with self._candado:
-            cola = self._llamadas.setdefault(tenant, deque())
-            while cola and ahora - cola[0] > 60:
-                cola.popleft()
-            if len(cola) >= CONSULTAS_POR_MINUTO:
-                raise Limite("Los procesos consultaron demasiadas veces las APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
-            cola.append(ahora)
-
-
-limite_consultas = _LimiteDeConsultas()
 
 
 def consultar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) -> dict:
@@ -901,7 +1430,112 @@ def consultar(tenant: str, identificador: str, operacion_id: Any, argumentos: An
     if not operacion:
         raise Invalido(f"La operación ya no está expuesta en el conector «{f['name']}».")
     limite_consultas.tomar(tenant)
-    resultado = ejecutar(f, operacion, argumentos if isinstance(argumentos, dict) else {}, con_json=True)
+    resultado = _llamar(f, operacion, argumentos, "proceso", con_json=True)
     if resultado.get("json") is not None:
         resultado.pop("cuerpo", None)  # ya va interpretada: no se manda dos veces
     return {**resultado, "conector": f["name"]}
+
+
+# ── Lo que puede usar la Búsqueda (NEX-659) ─────────────────────────────────
+
+#: Cuántas operaciones puede usar la Búsqueda en una organización: todas se le cuentan al modelo en cada pregunta.
+MAX_EN_BUSQUEDA = 20
+
+
+def _en_busqueda(operaciones: list[dict]) -> str | None:
+    """`searchOperationsJson`: de cada una, su id y los datos que se sabe que trae (sin lo que viene vacío: pueden ser cientos)."""
+    if not operaciones:
+        return None
+    return json.dumps([{"id": o["id"], "datos": [{k: v for k, v in d.items() if v} for d in o["datos"]]} for o in operaciones], ensure_ascii=False)
+
+
+def _conocidos(declarados: list[dict], aprendidos: list[dict]) -> list[dict]:
+    """Los datos de una operación: los que declara la especificación y, de los que trajo una prueba, los que no declara."""
+    ya = {d["campo"] for d in declarados}
+    return [*declarados, *(d for d in aprendidos if d["campo"] not in ya)][:MAX_DECLARADOS]
+
+
+def _panel(f: dict) -> dict:
+    """Las operaciones del conector, si la Búsqueda las puede usar y qué datos se sabe que trae cada una."""
+    ops = json.loads(f["operationsJson"])
+    datos_de = _operaciones(f["specText"], [o["id"] for o in ops])[2]
+    permitidas = {o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")}
+    aprendidos = json.loads(f["learnedFieldsJson"] or "{}")
+    return {
+        "operaciones": [
+            {"id": o["id"], "resumen": o["resumen"], "ruta": o["ruta"], "permitida": o["id"] in permitidas,
+             "datos": _conocidos(datos_de(o["id"]), aprendidos.get(o["id"], []))}
+            for o in ops
+        ],
+        "topes": {"porPregunta": config.BUSQUEDA_CONECTOR_POR_PREGUNTA, "porMinuto": config.BUSQUEDA_CONECTOR_POR_MINUTO},
+    }
+
+
+def _completo(tenant: str, identificador: str) -> dict:
+    with tablas.lectura() as cur:
+        f = _fila(cur, tenant, identificador, completa=True)
+    if not f:
+        raise NoEncontrado("Ese conector no existe.")
+    return f
+
+
+def panel_de_busqueda(tenant: str, identificador: str) -> dict:
+    """Para elegir qué operaciones del conector puede usar la Búsqueda: `{operaciones: [{id, resumen, ruta, permitida, datos}], topes}`. Una sin `datos`
+    todavía no se puede elegir: ni la especificación los declara ni se ha probado."""
+    return _panel(_completo(tenant, identificador))
+
+
+def permitir_en_busqueda(tenant: str, actor: str, identificador: str, elegidas: list[str]) -> tuple[dict, dict]:
+    """Deja que la Búsqueda use esas operaciones del conector, y solo esas. Devuelve `(panel, {nombre, cambio})`."""
+    f = _completo(tenant, identificador)
+    panel = _panel(f)
+    desconocidas = [i for i in elegidas if i not in {o["id"] for o in panel["operaciones"]}]
+    if desconocidas:
+        raise Invalido(f"Esta operación no está expuesta en el conector: {', '.join(desconocidas[:5])}.")
+    for o in panel["operaciones"]:
+        o["permitida"] = o["id"] in elegidas
+        if o["permitida"] and not o["datos"]:
+            raise Invalido(f"Todavía no se sabe qué datos trae «{o['resumen'] or o['id']}»: la especificación no lo dice. Pruébala una vez y vuelve a intentarlo.")
+    permitidas = [o for o in panel["operaciones"] if o["permitida"]]
+    with tablas.transaccion() as cur:
+        # Con candado en los de toda la organización: el tope es entre todos.
+        cur.execute("SELECT publicId, searchOperationsJson FROM nexus.connectors WITH (UPDLOCK, HOLDLOCK) WHERE tenant = ?", tenant)
+        en_otros = sum(len(json.loads(x["searchOperationsJson"] or "[]")) for x in tablas.filas(cur) if x["publicId"] != identificador)
+        if len(permitidas) + en_otros > MAX_EN_BUSQUEDA:
+            raise Invalido(f"La Búsqueda puede usar hasta {MAX_EN_BUSQUEDA} operaciones entre todos los conectores de la organización.")
+        cur.execute(
+            "UPDATE nexus.connectors SET searchOperationsJson = ?, updatedBy = ?, updatedAt = sysutcdatetime() WHERE connectorId = ?",
+            _en_busqueda(permitidas), actor, f["connectorId"],
+        )
+    return panel, {"nombre": f["name"], "cambio": {o["id"] for o in permitidas} != {o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")}}
+
+
+def operaciones_en_busqueda(tenant: str) -> list[dict]:
+    """Lo que la Búsqueda de la organización puede consultar: `[{conectorId, conector, id, titulo, descripcion, parametros, datos}]`."""
+    with tablas.lectura() as cur:
+        cur.execute(
+            "SELECT publicId, name, operationsJson, searchOperationsJson, learnedFieldsJson FROM nexus.connectors "
+            "WHERE tenant = ? AND searchOperationsJson IS NOT NULL ORDER BY connectorId", tenant,
+        )
+        conectores = tablas.filas(cur)
+    salida = []
+    for f in conectores:
+        expuestas = {o["id"]: o for o in json.loads(f["operationsJson"])}
+        aprendidos = json.loads(f["learnedFieldsJson"] or "{}")
+        salida += [
+            {"conectorId": f["publicId"], "conector": f["name"], "id": o["id"], "titulo": o["resumen"] or o["id"], "descripcion": o["descripcion"],
+             "parametros": o["parametros"], "datos": _conocidos(permitida["datos"], aprendidos.get(o["id"], []))}
+            for permitida in json.loads(f["searchOperationsJson"]) if (o := expuestas.get(permitida["id"]))
+        ]
+    return salida
+
+
+def para_la_busqueda(tenant: str, identificador: str, operacion_id: str) -> Callable[[dict], dict]:
+    """La operación, lista para que la Búsqueda la llame varias veces (y desde varios hilos): recibe los parámetros y devuelve lo de `ejecutar`, con
+    `json`. Cada llamada queda en la bitácora de uso; el tope por minuto (`limite_busqueda`) lo toma quien llama."""
+    with tablas.lectura() as cur:
+        f = _fila(cur, tenant, identificador, completa=True)
+    if not f or operacion_id not in {o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")}:
+        raise NoEncontrado("La Búsqueda ya no puede usar esa operación.")
+    operacion = next(o for o in json.loads(f["operationsJson"]) if o["id"] == operacion_id)
+    return lambda argumentos: _llamar(f, operacion, argumentos, "busqueda", con_json=True)

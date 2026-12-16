@@ -980,7 +980,7 @@ try:
         EX.update(error=None)
 
         # ---- (d) tarda
-        titulo("23d · La extracción tarda más que el tope: 201, `no_extraido` y no queda corrida")
+        titulo("23d · La extracción tarda más que el tope: 201, `no_extraido`, y queda anotado que se intentó (NEX-665)")
         router_expedientes.ESPERA_EXTRAER_AL_SUBIR = 0.05
         EX.update(demora=1.0)
         n_antes = corridas_totales()
@@ -993,7 +993,9 @@ try:
         rev("201 con `extraccion.estado == no_extraido`", r.status_code == 201 and j["extraccion"] == {"estado": "no_extraido"}, r.text[:300])
         rev("no se quedó esperando: respondió bastante antes de que Document AI contestara (1 s)", dur < 0.9, f"{dur:.2f} s")
         time.sleep(1.2)
-        rev("pasada la demora tampoco aparece una corrida (la tarea se canceló) y el archivo sigue con su tipo", corridas_totales() == n_antes and corridas_de(j["documento"]["id"]) == [] and (en_exp(a_admin, org_a, ex_exp, j["documento"]["id"]) or {}).get("tipoDocumental", {}).get("id") == tx_ced)
+        filas = corridas_de(j["documento"]["id"])
+        rev("queda UNA corrida fallida que dice que tardó; pasada la demora no aparece otra (la tarea se canceló) y el archivo sigue con su tipo", corridas_totales() == n_antes + 1 and len(filas) == 1 and filas[0][1] == "error"
+            and "tardó demasiado" in (filas[0][6] or "") and filas[0][7] == 0 and (en_exp(a_admin, org_a, ex_exp, j["documento"]["id"]) or {}).get("tipoDocumental", {}).get("id") == tx_ced)
         rev("el tope de la extracción y el del clasificador son independientes: el del clasificador no se tocó", router_expedientes.ESPERA_CLASIFICAR_AL_SUBIR == orig_espera_cl)
 
         extrae_ok()  # (b) dejó a Document AI falseado diciendo «no reconocido»: de aquí en adelante, extrae bien

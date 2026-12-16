@@ -32,9 +32,11 @@ class Analisis(BaseModel):
 
 
 class Credencial(BaseModel):
-    tipo: str = Field("none", description="none, header, query o basic")
-    nombre: str | None = Field(None, description="La cabecera, el parámetro o el usuario")
+    tipo: str = Field("none", description="none, header, query, basic u oauth2 (client credentials)")
+    nombre: str | None = Field(None, description="La cabecera, el parámetro o el usuario; en oauth2, el client id (que tampoco vuelve a salir)")
     secreto: str | None = Field(None, description="La credencial; al editar, vacía o ausente conserva la que había")
+    urlToken: str | None = Field(None, description="Solo oauth2: a dónde se le pide el token (https://…/oauth/token)")
+    permisos: str | None = Field(None, description="Solo oauth2: los permisos (scopes) que se piden, separados por espacios")
 
 
 class Alta(BaseModel):
@@ -61,6 +63,11 @@ class Prueba(BaseModel):
     tenant: str
     operacion: str
     parametros: dict = Field(default_factory=dict)
+
+
+class EnBusqueda(BaseModel):
+    tenant: str
+    operaciones: list[str] = Field(..., description="Los id de las operaciones que puede usar la Búsqueda; vacía, ninguna")
 
 
 def _error(exc: Exception) -> HTTPException:
@@ -169,6 +176,36 @@ def borrar(identificador: str, tenant: str = Query(...), authorization: str | No
         raise _error(exc) from exc
     _anotar(auditoria.CONNECTOR_DELETED, actor, tenant, conector=identificador, nombre=previo["nombre"])
     return previo
+
+
+@router.get("/{identificador}/busqueda", summary="Qué operaciones del conector puede usar la Búsqueda, y qué datos trae cada una")
+def panel_de_busqueda(identificador: str, tenant: str = Query(...), authorization: str | None = Header(default=None)):
+    """`{operaciones: [{id, resumen, ruta, permitida, datos: [{campo, tipo}]}], topes: {porPregunta, porMinuto}}` (NEX-659). Una sin `datos` todavía no
+    se puede elegir: ni la especificación dice qué trae ni se ha probado."""
+    actor = aislamiento.exigir_administrar(authorization, tenant, "conector")
+    try:
+        return servicio.panel_de_busqueda(tenant, identificador)
+    except servicio.NoEncontrado as exc:
+        raise _no_existe(actor, tenant, identificador) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _error(exc) from exc
+
+
+@router.put("/{identificador}/busqueda", summary="Elegir qué operaciones del conector puede usar la Búsqueda")
+def permitir_en_busqueda(identificador: str, datos: EnBusqueda, authorization: str | None = Header(default=None)):
+    """Desde la siguiente pregunta, cualquiera que pregunte en la organización puede recibir lo que contesten esas operaciones, y la API recibe el dato
+    del documento con que se le pregunte. Solo quien administra. Devuelve lo mismo que el GET."""
+    actor = aislamiento.exigir_administrar(authorization, datos.tenant, "conector")
+    try:
+        panel, de = servicio.permitir_en_busqueda(datos.tenant, actor.guid, identificador, datos.operaciones)
+    except servicio.NoEncontrado as exc:
+        raise _no_existe(actor, datos.tenant, identificador) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _error(exc) from exc
+    if de["cambio"]:
+        _anotar(auditoria.CONNECTOR_UPDATED, actor, datos.tenant, conector=identificador, nombre=de["nombre"], campos=["busqueda"],
+                busqueda=[o["id"] for o in panel["operaciones"] if o["permitida"]])
+    return panel
 
 
 @router.post("/{identificador}/consultar", summary="Consultar una operación del conector desde el motor de reglas")

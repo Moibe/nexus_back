@@ -15,7 +15,7 @@ import logging
 from typing import Any
 
 from config import GEMINI_MODELO, SQLSERVER_HOST
-from servicios import gemini
+from servicios import gemini, legibilidad
 from servicios.ubicar_campos import ErrorUbicar, _preguntar
 
 logger = logging.getLogger(__name__)
@@ -80,7 +80,13 @@ async def detectar(contenido: bytes, mime: str) -> dict[str, Any]:
     puede mostrar. No guarda nada."""
     if mime not in gemini.MIME_PARA_GEMINI:
         raise ErrorUbicar("Ese formato no se puede leer para detectar campos.", 400)
-    texto, _fin = await _preguntar(contenido, mime, PROMPT, _ESQUEMA, "Detectar campos", MENSAJE_FALLO, MENSAJE_NO_DISPONIBLE, MAX_TOKENS)
+    try:
+        texto, _fin = await _preguntar(contenido, mime, PROMPT, _ESQUEMA, "Detectar campos", MENSAJE_FALLO, MENSAJE_NO_DISPONIBLE, MAX_TOKENS)
+    except ErrorUbicar as exc:
+        if exc.rechazado:
+            # El archivo no se pudo abrir: no es una falla del servidor, y con un 502 la persona solo veía un mensaje genérico (NEX-664).
+            raise ErrorUbicar(f"{legibilidad.por_que_no_abre(contenido, mime)}.", 422) from exc
+        raise
     try:
         crudo = json.loads(texto)
     except ValueError as exc:
