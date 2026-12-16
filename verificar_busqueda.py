@@ -23,6 +23,8 @@ llama a Google. Lo que se prueba:
   repite (`solo_filas_del_grupo`, 2026-12-09).
 - NEX-644 «BS-19»: dos subcampos de un grupo pivoteados sin agrupar por fila salen un renglón por fila (`agrupar_por_fila`), y un índice que no existe
   (`[n]`, `[0]`) se entiende como cualquier fila (`indice_que_no_existe`) (2026-12-09).
+- un campo que se busca por su nombre («Razón social») y no por su llave (`razon_social`) se encuentra igual, sin otra llamada al modelo
+  (`llaves_por_nombre`, 2026-12-16).
 """
 
 import asyncio
@@ -799,6 +801,49 @@ for igual, por_que in (
     ("SELECT documento, pagina, MAX(CASE WHEN campo = 'rfc' THEN valor END) AS [RFC] FROM consulta.vDatoExtraido GROUP BY documento, pagina", "si no agrupa por fila"),
 ):
     rev(f"no se toca {por_que}", busqueda.revisar(igual) == igual, busqueda.revisar(igual))
+
+titulo("15 · un campo que se busca por su nombre («Razón social») y no por su llave (2026-12-16)")
+# El catálogo enseña las dos cosas, `razon_social («Razón social», texto)`, y el modelo a veces escribe el nombre donde va la llave: salía «no hay» habiendo.
+DE = "SELECT archivo AS [Archivo], valor AS [Razón social] FROM consulta.vDatoExtraido WHERE "
+POR_SU_NOMBRE = DE + "nombreCampo = 'Razón social'"
+rev("sin el ajuste (como estaba): no encuentra nada", consulta.consultar(ORG_A, POR_SU_NOMBRE).filas == [])
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "¿Qué razones sociales hay?", {"consulta": POR_SU_NOMBRE, "explicacion": "Busqué la razón social.", "noSePuede": None})
+rev("se contesta con lo que sí hay, con UNA llamada al modelo",
+    r.status_code == 200 and [list(f) for f in r.json()["filas"]] == [["acta-acme.pdf", "ACME SA DE CV"]] and len(llamadas) == antes + 1, r.text[:300])
+rev("y lo que se guarda y se enseña es la consulta que corrió", r.status_code == 200 and "nombreCampo = 'razon_social'" in r.json()["consulta"], r.text[:300])
+de_siempre = bitacora.reusable
+bitacora.reusable = lambda *a, **kw: {"origen": "anterior", "id": "pregunta-" + "0" * 32, "consulta": POR_SU_NOMBRE, "conector": None, "explicacion": "Busqué.", "sugerencias": []}
+r = preguntar(a_admin, ORG_A, "¿Qué razones sociales hay?")
+bitacora.reusable = de_siempre
+rev("también si la consulta es de una respuesta de antes", r.status_code == 200 and len(r.json()["filas"]) == 1 and len(llamadas) == antes + 1, r.text[:300])
+JUNTOS = [
+    {"campos": [{"llave": "fecha_emision", "nombre": "Fecha emisión"}, {"llave": "poliza", "nombre": "Póliza"}, {"llave": "cp", "nombre": "C.P."}]},
+    {"campos": [{"llave": "fecha_de_emision", "nombre": "Fecha de emisión"},
+                {"llave": "beneficiario", "nombre": "Beneficiario", "subcampos": [{"llave": "nombre_completo", "nombre": "Nombre completo"}]}]},
+]
+for antes_, despues, que in (
+    ("nombreCampo = 'Fecha emisión'", "nombreCampo IN ('fecha_de_emision', 'fecha_emision')", "dos campos que se llaman igual, con llaves distintas: las dos"),
+    ("nombreCampo='fecha de la emision' OR campo = 'Fecha'", "nombreCampo IN ('fecha_de_emision', 'fecha_emision') OR campo = 'Fecha'", "sin acentos, y lo de junto se queda"),
+    ("campo IN (N'Fecha de emisión', 'fecha')", "campo IN ('fecha_de_emision', 'fecha_emision', 'fecha')", "dentro de una lista"),
+    ("nombreCampo = N'Nombre completo'", "nombreCampo = 'nombre_completo'", "el de un grupo, por su nombre"),
+    ("campo = 'C.P.'", "campo = 'cp'", "con signos"),
+):
+    sale = busqueda.llaves_por_nombre(DE + antes_, JUNTOS)
+    rev(f"se cambia {que}", sale == DE + despues, sale)
+    rev("  pasar dos veces no cambia nada", busqueda.llaves_por_nombre(sale, JUNTOS) == sale)
+for igual, por_que in (
+    ("campo = 'fecha_emision'", "una llave"),
+    ("campo = 'beneficiario[2].nombre_completo'", "la ruta de un campo de un grupo"),
+    ("campo = 'Póliza'", "lo que la base ya encuentra (no distingue acentos)"),
+    ("campo = 'Nombre completo'", "el de un grupo en `campo`, que es la ruta completa"),
+    ("nombreCampo = 'Monto total'", "un nombre que no es de ningún campo"),
+    ("valor = 'Fecha emisión'", "otra columna"),
+    ("archivo = 'nombreCampo = ''Fecha emisión'''", "lo que va dentro de un texto"),
+    ("campo IN (SELECT campo FROM consulta.vDatoExtraido WHERE valor = 'Fecha emisión')", "una subconsulta"),
+):
+    rev(f"no se toca {por_que}", busqueda.llaves_por_nombre(DE + igual, JUNTOS) == DE + igual, busqueda.llaves_por_nombre(DE + igual, JUNTOS))
+rev("sin consulta, nada", busqueda.llaves_por_nombre(None, JUNTOS) is None)
 
 ARCHIVO_LECTURA.unlink()
 os.rmdir(carpeta)

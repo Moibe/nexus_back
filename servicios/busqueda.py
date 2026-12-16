@@ -1403,6 +1403,63 @@ def indice_que_no_existe(sql: str) -> str:
     return "".join(partes) + sql[desde:]
 
 
+#: `campo = '…'`, `nombreCampo = '…'` o `… IN (…)` en el SQL enmascarado, desde el nombre de la columna: el texto de los literales se lee del original.
+_CAMPO_ES = re.compile(r"\b(campo|nombreCampo)\s*(?:(=)\s*N?'|IN\s*\()", re.I)
+_LITERAL = re.compile(r"N?'((?:[^']|'')*)'", re.I)
+#: Lo que puede ser una llave o su ruta (`fecha_emision`, `socios[2].nombre`): «Fecha emisión» no, porque lleva un espacio.
+_COMO_LLAVE = re.compile(r"[\w-]+(?:\[[^\]]*\])?(?:\.[\w-]+)*")
+#: Las palabras que no distinguen a un campo de otro: «Fecha emisión» y «Fecha de emisión» se llaman igual.
+_NEXOS = frozenset("de del la las el los y en".split())
+
+
+def _como_se_llama(texto: str) -> str:
+    """El nombre de un campo como se compara: sin acentos, mayúsculas ni signos, y sin las palabras que no lo distinguen de otro."""
+    palabras = bitacora.clave_de(texto).split()
+    return " ".join(p for p in palabras if p not in _NEXOS) or " ".join(palabras)
+
+
+def llaves_por_nombre(sql: str | None, catalogo: list[dict]) -> str | None:
+    """El catálogo le enseña al modelo cada campo con su llave y su nombre (`fecha_emision («Fecha emisión», fecha)`), y en las preguntas que cruzan tipos a
+    veces busca por el nombre donde la vista guarda la llave: `nombreCampo = 'Fecha emisión'`. Eso nunca coincide, así que la consulta corre y contesta que no
+    hay, o solo con lo que encontró de otro modo (2026-12-16, con el modelo real, 3 de 12 preguntas así: «¿qué documentos tienen fecha de emisión anterior a
+    junio?» salía vacía habiéndolos; en staging pasó con «Número de asegurados»). Aquí se cambia por la llave, o por las de todos los campos que se llaman
+    igual: `nombreCampo IN ('fecha_de_emision', 'fecha_emision')`.
+
+    Solo toca un texto que no puede ser una llave y que sí es el nombre de un campo del catálogo: esa comparación no encontraba nada, así que no cambia
+    ninguna que sí sirviera. En `campo`, que es la ruta completa, solo los campos sueltos: la de uno de un grupo lleva su grupo y su fila."""
+    if not isinstance(sql, str):
+        return sql
+    sueltos: dict[str, set[str]] = {}
+    todos: dict[str, set[str]] = {}
+    for c in (c for t in catalogo for c in t["campos"]):
+        if not c.get("subcampos"):
+            sueltos.setdefault(_como_se_llama(c["nombre"]), set()).add(c["llave"])
+        for x in c.get("subcampos") or [c]:
+            todos.setdefault(_como_se_llama(x["nombre"]), set()).add(x["llave"])
+
+    def llaves(columna: str, texto: str) -> str:
+        """`'fecha_de_emision', 'fecha_emision'`; vacío si el texto puede ser una llave o si ningún campo se llama así."""
+        if _COMO_LLAVE.fullmatch(texto):
+            return ""
+        return ", ".join(f"'{x}'" for x in sorted((sueltos if columna.lower() == "campo" else todos).get(_como_se_llama(texto), ())))
+
+    mascara = _enmascarar(sql)
+    partes, desde = [], 0
+    for m in _CAMPO_ES.finditer(mascara):
+        fin = mascara.find("'" if m[2] else ")", m.end())
+        if fin < 0:
+            break
+        if m[2]:
+            cuales = llaves(m[1], sql[m.end() : fin])
+            if cuales:
+                partes += [sql[desde : m.start(2)].rstrip(), f" IN ({cuales})" if "," in cuales else f" = {cuales}"]
+                desde = fin + 1
+        elif not re.search(r"[^\sN',]", mascara[m.end() : fin], re.I):  # una lista de textos, no una subconsulta
+            partes += [sql[desde : m.end()], _LITERAL.sub(lambda x, de=m[1]: llaves(de, x[1]) or x[0], sql[m.end() : fin])]
+            desde = fin
+    return "".join(partes) + sql[desde:]
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -1931,6 +1988,17 @@ async def _responder(
     # NEX-612: desde un expediente, la conexión lo fija (todas las vistas solo traen lo suyo).
     fijado = expediente["id"] if expediente else None
 
+    def por_llaves(sql: str | None) -> str | None:
+        """La consulta con los campos por su llave (`llaves_por_nombre`); tal cual, si eso fallara: es una ayuda, no una barrera."""
+        try:
+            arreglada = llaves_por_nombre(sql, catalogo)
+        except Exception:  # noqa: BLE001
+            logger.exception("Búsqueda: llaves_por_nombre falló; la consulta sigue sin ese ajuste.")
+            return sql
+        if arreglada != sql:
+            logger.info("Búsqueda: la consulta buscaba un campo por su nombre; se cambió por su llave, sin el modelo.")
+        return arreglada
+
     async def correr(sql: str) -> consulta.Resultado:
         if sql == busqueda_conectores.SIN_DOCUMENTOS:
             return consulta.Resultado(columnas=[], filas=[[]], tope=config.CONSULTA_TOPE_RENGLONES)
@@ -1970,7 +2038,7 @@ async def _responder(
     if fuente is not None:
         try:
             plan = busqueda_conectores.recordar(fuente["conector"], operaciones, pregunta)
-            sql = revisar(fuente["consulta"])
+            sql = revisar(por_llaves(fuente["consulta"]))
             r, del_conector = await con_conector(plan, await correr(sql))
         except (ConsultaInvalida, consulta.ConsultaRechazada, busqueda_conectores.PlanInvalido) as exc:
             logger.info("Búsqueda: la consulta de %s ya no corre (%s); se le pregunta al modelo.", fuente["id"], str(getattr(exc, "mensaje", exc))[:200])
@@ -2007,6 +2075,7 @@ async def _responder(
             _sumar_uso(registro, exc.uso)
             raise
         _sumar_uso(registro, escrito["uso"])
+        escrito["consulta"] = por_llaves(escrito["consulta"])
         return escrito
 
     async def con_y_sin_conectores() -> tuple[dict, bool]:

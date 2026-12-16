@@ -1987,6 +1987,11 @@ trae lo que dijo Google (eso va al log). Prueba: `verificar_busqueda.py` (Docker
 trae ahora también `documento: {id, nombre, mime, rutaRelativa, tamanoBytes}`. Los renglones que vengan de una ejecución de proceso abrirán la ejecución cuando
 existan sus vistas en `[consulta]` (NEX-612).
 
+**Un campo buscado por su nombre (2026-12-16).** El catálogo le enseña al modelo cada campo con su llave y su nombre (`fecha_emision («Fecha emisión», fecha)`), y en las
+preguntas que cruzan tipos documentales a veces escribe `nombreCampo = 'Fecha emisión'`, donde la vista guarda la llave. Esa consulta corre y contesta que no hay,
+habiendo. `llaves_por_nombre` lo cambia por la llave, o por las de todos los campos que se llaman igual en distintos tipos (`fecha_de_emision`, `fecha_emision`), antes
+de revisarla y sin otra llamada al modelo. También en las consultas guardadas que se vuelven a usar.
+
 ### Bitácora, topes y ejemplos de la búsqueda (NEX-609, 2026-11-23; migración `0018`)
 
 Todo el SQL vive en `servicios/busqueda_bitacora.py`, sobre dos tablas nuevas de `[nexus]` (el usuario de solo lectura no las ve):
