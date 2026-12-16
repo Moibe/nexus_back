@@ -11,7 +11,8 @@ lo rechaza. Lo que se prueba:
   con alias, más de 3 MB);
 - qué datos trae cada operación, para la Búsqueda (NEX-659): los que declara la especificación (`$ref`, `allOf`, listas, Swagger 2, un ejemplo) y los que se
   aprenden de una respuesta, de los que solo se guardan nombres y tipos (lo demás de la Búsqueda está en `verificar_busqueda_conectores.py`);
-- la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL;
+- la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL, un certificado que no firmó
+  ninguna autoridad conocida;
 - la ruta: alta (con y sin credencial), listado, detalle, edición (conserva la credencial si no se manda, la pide si cambia el tipo), nombre
   repetido 409, borrado; la credencial NUNCA sale en una respuesta ni en la bitácora y en la base va cifrada;
 - probar: parámetros de ruta, consulta (también arreglos repetidos o con comas) y cabecera; la credencial llega a la API por cabecera, por consulta
@@ -27,20 +28,27 @@ lo rechaza. Lo que se prueba:
 """
 
 import base64
+import ipaddress
 import json
 import logging
 import os
 import secrets
 import socket
+import ssl
 import sys
 import tempfile
 import threading
 import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urlsplit
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -404,6 +412,38 @@ try:
 except servicio.Rechazo as exc:
     rev("sin el permiso de desarrollo, loopback (http://127.0.0.1) se rechaza", True)
 config.WEBHOOKS_PERMITIR_LOCAL = True
+
+
+def certificado_propio() -> bytes:
+    """Un certificado para 127.0.0.1 firmado por él mismo; con su llave, en `prueba.pem`."""
+    llave, nombre, ahora = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "prueba")]), datetime.now(timezone.utc)
+    certificado = (
+        x509.CertificateBuilder().subject_name(nombre).issuer_name(nombre).public_key(llave.public_key()).serial_number(1)
+        .not_valid_before(ahora - timedelta(days=1)).not_valid_after(ahora + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False).sign(llave, hashes.SHA256())
+    ).public_bytes(serialization.Encoding.PEM)
+    (RAIZ / "prueba.pem").write_bytes(
+        certificado + llave.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    return certificado
+
+
+SUYO = certificado_propio()
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(RAIZ / "prueba.pem")
+con_https = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+con_https.socket = tls.wrap_socket(con_https.socket, server_side=True)
+threading.Thread(target=con_https.serve_forever, daemon=True).start()
+POR_HTTPS = f"https://127.0.0.1:{con_https.server_address[1]}/v1/lista"
+try:
+    servicio._pedir(POR_HTTPS)
+    rev("un certificado que no firmó ninguna autoridad conocida se rechaza", False, "pasó")
+except servicio.Rechazo as exc:
+    rev(f"un certificado que no firmó ninguna autoridad conocida se rechaza: {exc}", "certificado" in str(exc).lower(), str(exc))
+servicio._autoridades().load_verify_locations(cadata=SUYO.decode())
+rev("las autoridades se cargan una sola vez: con esa dada de alta, la siguiente llamada pasa", servicio._pedir(POR_HTTPS)["estatus"] == 200)
+con_https.shutdown()
 
 # ── [3] La ruta ─────────────────────────────────────────────────────────────
 titulo("3 · alta, listado, detalle, edición y borrado")

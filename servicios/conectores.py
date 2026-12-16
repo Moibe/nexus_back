@@ -64,6 +64,7 @@ Cada llamada deja un renglón, sin sus parámetros, para ver en Nexus Monitor c�
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import ipaddress
 import json
@@ -71,6 +72,7 @@ import logging
 import math
 import re
 import secrets
+import ssl
 import threading
 import time
 from collections import deque
@@ -638,6 +640,13 @@ def _de(quien: str) -> str:
     return f"del {quien[3:]}" if quien.startswith("el ") else f"de {quien}"
 
 
+@functools.lru_cache(maxsize=1)
+def _autoridades() -> ssl.SSLContext:
+    """Con qué autoridades se revisa el certificado de cada servidor: las de httpx, cargadas una sola vez. `httpx.Client` las volvería a cargar en cada
+    llamada, y ese tiempo (0.4 s en la laptop) se le achacaría a la API; una pregunta de la Búsqueda hace hasta tres a la vez."""
+    return httpx.create_ssl_context(trust_env=False)
+
+
 def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: dict | None = None, auth: tuple[str, str] | None = None,
            maximo: int = MAX_BYTES_RESPUESTA, formulario: dict[str, str] | None = None, quien: str = "la API") -> dict:
     """UNA petición a `url`, conectando a la IP ya revisada: un GET o, con `formulario`, un POST de formulario (solo lo usa el token de OAuth2; una
@@ -670,10 +679,11 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
     }
     extensiones = {"sni_hostname": host} if esquema == "https" else {}
     metodo = "GET" if formulario is None else "POST"
+    autoridades = _autoridades()
     inicio = time.monotonic()
     reservada = llamada_reservada.set(True)  # la dirección puede llevar la credencial o el dato de una persona: httpx no la escribe en el log
     try:
-        with httpx.Client(timeout=TIMEOUT_S, follow_redirects=False, trust_env=False) as cliente:
+        with httpx.Client(verify=autoridades, timeout=TIMEOUT_S, follow_redirects=False, trust_env=False) as cliente:
             with cliente.stream(metodo, destino, headers=cabeceras, auth=auth, data=formulario, extensions=extensiones) as r:
                 trozos, total, recortado = [], 0, False
                 for trozo in r.iter_bytes():
