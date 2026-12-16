@@ -144,6 +144,10 @@ CONSULTA_TOPE_RENGLONES = max(1, int(_numero("CONSULTA_TOPE_RENGLONES", 1000)))
 # llegar, la siguiente pregunta no llega al modelo y la persona ve cuándo puede volver a preguntar. Se cuentan en `nexus.searchQuestions`.
 BUSQUEDA_TOPE_PERSONA_POR_HORA = max(1, int(_numero("BUSQUEDA_TOPE_PERSONA_POR_HORA", 60)))
 BUSQUEDA_TOPE_ORGANIZACION_POR_DIA = max(1, int(_numero("BUSQUEDA_TOPE_ORGANIZACION_POR_DIA", 500)))
+# NEX-659 (Moibe, 2026-12-16): los conectores que quien administra deja usar en la Búsqueda. Cuántas veces puede llamar a una API UNA pregunta (una por
+# cada valor distinto: cada RFC, por ejemplo) y cuántas por minuto TODA la organización. Lo que no cabe no se consulta, y la respuesta lo dice.
+BUSQUEDA_CONECTOR_POR_PREGUNTA = max(1, int(_numero("BUSQUEDA_CONECTOR_POR_PREGUNTA", 3)))
+BUSQUEDA_CONECTOR_POR_MINUTO = max(1, int(_numero("BUSQUEDA_CONECTOR_POR_MINUTO", 30)))
 # Cuántos ejemplos (pregunta + consulta) se le dan al modelo en cada pregunta: los más parecidos por significado, entre los comunes y los que
 # aprobó la organización.
 BUSQUEDA_EJEMPLOS_POR_PREGUNTA = max(1, int(_numero("BUSQUEDA_EJEMPLOS_POR_PREGUNTA", 12)))

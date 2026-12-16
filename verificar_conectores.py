@@ -9,6 +9,8 @@ lo rechaza. Lo que se prueba:
 - leer la especificación: OpenAPI 3.1 en JSON y 3.0 en YAML, Swagger 2; `$ref` locales, `anyOf [X, null]`, arreglos y cómo viajan, ejemplos,
   valores por omisión, enums; solo GET (las demás se cuentan como ignoradas); ids únicos; rechazos (vacía, sin paths, sin versión, sin GET, YAML
   con alias, más de 3 MB);
+- qué datos trae cada operación, para la Búsqueda (NEX-659): los que declara la especificación (`$ref`, `allOf`, listas, Swagger 2, un ejemplo) y los que se
+  aprenden de una respuesta, de los que solo se guardan nombres y tipos (lo demás de la Búsqueda está en `verificar_busqueda_conectores.py`);
 - la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL;
 - la ruta: alta (con y sin credencial), listado, detalle, edición (conserva la credencial si no se manda, la pide si cambia el tipo), nombre
   repetido 409, borrado; la credencial NUNCA sale en una respuesta ni en la bitácora y en la base va cifrada;
@@ -334,6 +336,51 @@ for texto, motivo in (
         rev(f"se rechaza ({motivo})", False, "pasó")
     except servicio.Invalido as exc:
         rev(f"se rechaza ({motivo}): {exc}", motivo.lower() in str(exc).lower(), str(exc))
+
+# ── [1b] Qué datos trae una operación (NEX-659) ─────────────────────────────
+titulo("1b · qué datos trae una operación")
+
+
+def declara(respuestas, esquemas: dict | None = None, **doc) -> dict[str, str]:
+    """`{campo: tipo}` de una operación que contesta `respuestas`."""
+    op = {"responses": respuestas}
+    doc = {"openapi": "3.0.0", "components": {"schemas": esquemas or {}}, "paths": {"/x": {"get": op}}, **doc}
+    analisis, crudas = servicio._analizar(doc)
+    return {d["campo"]: d["tipo"] for d in servicio._datos_declarados(doc, crudas[analisis["operaciones"][0]["id"]])}
+
+
+def en_json(**medio) -> dict:
+    return {"200": {"content": {"application/json": medio}}}
+
+
+TEXTO, NUMERO = {"type": "string"}, {"type": "number"}
+persona = {"type": "object", "properties": {"nombre": TEXTO, "jefe": {"$ref": "#/components/schemas/Persona"}}}
+anidados = declara(en_json(schema={"$ref": "#/components/schemas/Persona"}), {"Persona": persona})
+rev("un esquema que se llama a sí mismo no se cicla: los menos anidados primero, hasta seis niveles", list(anidados)[:2] == ["nombre", "jefe.nombre"] and len(anidados) == 6, anidados)
+rev("allOf suma lo heredado, y de oneOf y anyOf se toma lo de todas",
+    declara(en_json(schema={"allOf": [{"$ref": "#/components/schemas/Base"}, {"properties": {"b": NUMERO}}], "oneOf": [{"properties": {"c": TEXTO}}, {"properties": {"d": {"type": "boolean"}}}]}),
+            {"Base": {"properties": {"a": TEXTO}}}) == {"a": "texto", "b": "numero", "c": "texto", "d": "si_no"})
+rev("una lista en la raíz, una de textos y una dentro de otra",
+    declara(en_json(schema={"type": "array", "items": {"properties": {"x": NUMERO, "etiquetas": {"type": "array", "items": TEXTO}, "hijos": {"type": "array", "items": {"properties": {"y": {"type": "string", "format": "date-time"}}}}}}}))
+    == {"[].x": "numero", "[].etiquetas[]": "texto", "[].hijos[].y": "fecha"})
+rev("OpenAPI 3.1 con un tipo que acepta null, y un 201 cuando no hay 200", declara({"201": {"content": {"application/json; charset=utf-8": {"schema": {"properties": {"x": {"type": ["integer", "null"]}}}}}}}) == {"x": "numero"})
+rev("`default` si no hay otra; un 404 no cuenta", declara({"default": {"content": {"text/json": {"schema": {"properties": {"x": TEXTO}}}}}}) == {"x": "texto"} and declara({"404": {"content": {"application/json": {"schema": {"properties": {"x": TEXTO}}}}}}) == {})
+rev("Swagger 2: el esquema va directo en la respuesta", declara({"200": {"schema": {"$ref": "#/definitions/C"}}}, openapi="2.0", swagger="2.0", definitions={"C": {"properties": {"monto": NUMERO}}}) == {"monto": "numero"})
+rev("sin esquema, los de su ejemplo (suelto o de la lista de ejemplos)",
+    declara(en_json(example={"folio": "A1", "total": 3})) == {"folio": "texto", "total": "numero"} and declara(en_json(examples={"uno": {"value": {"activo": True}}})) == {"activo": "si_no"})
+rev("un nombre con punto, corchetes o comillas angulares no se puede escribir en una ruta: se deja fuera", declara(en_json(schema={"properties": {"a.b": TEXTO, "c[0]": TEXTO, "d»": TEXTO, "con espacio": TEXTO}})) == {"con espacio": "texto"})
+rev("una respuesta que no es JSON, sin respuestas o mal formada: ninguno", declara({"200": {"content": {"text/csv": {"schema": TEXTO}}}}) == {} and declara(None) == {} and declara({"200": "ok"}) == {} and declara(en_json(schema="x")) == {})
+rev("una especificación con cientos de datos se conoce entera (la del clima declara más de 800), hasta 1,000",
+    [len(declara(en_json(schema={"properties": {f"c{i}": TEXTO for i in range(n)}}))) for n in (850, 1500)] == [850, 1000])
+aprende = lambda x: {d["campo"]: d["tipo"] for d in servicio._datos_aprendidos(x)}  # noqa: E731
+rev("de una respuesta se aprende el nombre y el tipo de cada dato; el que vino vacío toma el tipo del siguiente elemento",
+    aprende({"rfc": "XAXX010101000", "n": 1.5, "ok": False, "dia": "2026-01-31T10:00:00", "lista": [{"a": None}, {"a": 3}], "nada": None, "vacia": []})
+    == {"rfc": "texto", "n": "numero", "ok": "si_no", "dia": "fecha", "nada": "texto", "lista[].a": "numero"})
+rev("un nombre con pinta de dato no se guarda: un RFC, una fecha, un correo, una persona",
+    aprende({"XAXX010101000": {"x": 1}, "2026-01-31": 2, "ana@ejemplo.com": 3, "Ana Pérez": 4, "situación_fiscal": 5, "$id": 6, "col2": 7}) == {"situación_fiscal": "numero", "col2": "numero"})
+rev("un objeto con cientos de llaves es un directorio, no un registro", aprende({"clientes": {f"cliente_{'abcdefghij'[i % 10]}{i}": 1 for i in range(200)}, "total": 200}) == {"total": "numero"})
+rev("y de una respuesta se aprenden hasta 60", len(aprende([{f"a{'bcdefghij'[i % 9]}{i}": 1 for i in range(50)}, {f"z{'bcdefghij'[i % 9]}{i}": 1 for i in range(50)}])) == 60)
+rev("un texto, un número o nada: ninguno", aprende("hola") == aprende(3) == aprende(None) == {})
 
 # ── [2] La guarda ───────────────────────────────────────────────────────────
 titulo("2 · la guarda contra SSRF")

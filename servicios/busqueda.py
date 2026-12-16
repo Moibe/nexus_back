@@ -51,6 +51,13 @@ suyo: «este expediente» no depende de que el modelo escriba el filtro. Al mode
 Si una respuesta de un expediente no trae renglones porque no se le ha ejecutado ningún proceso o no tiene documentos, `aviso` lo dice. La conversación,
 el reuso y «Tus preguntas recientes» son de su ámbito: lo de un expediente no se mezcla con el Módulo de uso.
 
+## Lo que trae un conector (NEX-659, 2026-12-16)
+
+Si quien administra dejó que la Búsqueda use alguna operación de un conector, el modelo puede sumarle a la consulta un plan para llamarla
+(`servicios/busqueda_conectores.py`): de qué columna sale cada parámetro, qué datos enseñar y con qué filtro. El servidor llama a la API con lo que trajo la
+consulta y junta las dos cosas. Al modelo le sigue sin llegar ningún dato, tampoco lo que contesta la API. Sin conectores permitidos, todo es como antes; y
+con ellos, lo que no los necesita se contesta como antes (`con_y_sin_conectores`, en `_responder`).
+
 ## La segunda barrera: `revisar`
 
 La base ya impide escribir, salirse de `[consulta]` o cambiar la organización (NEX-604/605). `revisar` lo exige ANTES de correr nada, con un mensaje claro:
@@ -82,7 +89,7 @@ import logging
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -92,7 +99,7 @@ import config
 from config import GEMINI_MODELO, GEMINI_REGION, GEMINI_TIMEOUT
 from db import consulta
 from servicios import busqueda_bitacora as bitacora
-from servicios import embeddings, gemini, procesos, tipos_documentales
+from servicios import busqueda_conectores, embeddings, gemini, procesos, tipos_documentales
 from servicios.esquema import TIPO_GRUPO, nombres_en_google
 
 logger = logging.getLogger(__name__)
@@ -199,9 +206,11 @@ class Respuesta:
     #: documentos lo dice así, en vez de solo «no hay información»).
     expediente: str | None = None
     aviso: str | None = None
+    #: NEX-659: si usó un conector, cuál, con qué parámetros y cómo salió cada llamada (ver `busqueda_conectores.Consultado`).
+    conector: dict | None = None
     #: NEX-634 «BS-09»: en qué se fueron los milisegundos de ESTA respuesta, para que quien mide (QA, con las herramientas del navegador) vea dónde: `preparar`
     #: (el tope, el catálogo y buscar si ya se contestó), `ejemplos` (elegirlos por significado: un vector de la pregunta), `modelo` (la suma de sus
-    #: llamadas: dos si hubo que corregir), `base` (correr la consulta) y `total` (todo, hasta guardar en la bitácora).
+    #: llamadas: dos si hubo que corregir), `base` (correr la consulta), `conector` (las llamadas a su API) y `total` (todo, hasta guardar en la bitácora).
     tiempos: dict[str, int] = field(default_factory=dict)
 
 
@@ -211,12 +220,14 @@ class ExpedienteNoEncontrado(LookupError):
 
 @dataclass
 class Ejemplo:
-    """Una pregunta de ejemplo con su consulta: una común (`comun-NN`) o una aprobada por la organización (su `publicId`)."""
+    """Una pregunta de ejemplo con su consulta: una común (`comun-NN`) o una aprobada por la organización (su `publicId`). `conector`, el plan que la
+    acompañaba si usó uno, como lo escribe el modelo (NEX-659)."""
 
     id: str
     pregunta: str
     consulta: str
     aprobado: bool = False
+    conector: dict | None = None
 
 
 # ── Lo común: las vistas y cómo se preguntan ─────────────────────────────────────────────────────────────────────────────────────────
@@ -561,9 +572,14 @@ EJEMPLOS: tuple[tuple[str, str], ...] = (
 
 # ── El catálogo de la organización ─────────────────────────────────────────────────────────────────────────────────────────────────
 
+def _en_una_linea(texto: object, tope: int) -> str:
+    """Lo que escribe el modelo para la persona: sin saltos de línea y con tope."""
+    return " ".join(str(texto or "").split())[:tope].strip()
+
+
 def _limpio(texto: object, tope: int) -> str:
-    """Un texto dentro del prompt: sin saltos de línea ni comillas angulares (acotan los nombres), con tope."""
-    return " ".join(str(texto or "").replace("«", " ").replace("»", " ").split())[:tope].strip()
+    """Un texto dentro del prompt: además, sin comillas angulares (acotan los nombres)."""
+    return _en_una_linea(str(texto or "").replace("«", " ").replace("»", " "), tope)
 
 
 def catalogo_de(tenant: str) -> list[dict]:
@@ -753,6 +769,8 @@ def _ejemplos_en_texto(ejemplos: list[Ejemplo]) -> str:
     ]
     for e in ejemplos:
         lineas.append(f"- {'[aprobado por la organización] ' if e.aprobado else ''}{_limpio(e.pregunta, MAX_PREGUNTA)}\n  {' '.join(e.consulta.split())}")
+        if e.conector:
+            lineas.append(f"  con conector: {json.dumps(e.conector, ensure_ascii=False)}")
     return "\n".join(lineas)
 
 
@@ -775,6 +793,8 @@ def _historial_en_texto(historial: list[dict] | None) -> str:
             if h.get("explicacion"):
                 lineas.append(f"   Se entendió así: {_limpio(h.get('explicacion'), 300)}")
             lineas.append(f"   Su consulta: {' '.join(str(h['consulta']).split())[:MAX_CONSULTA_EN_CONTEXTO]}")
+            if h.get("conector"):
+                lineas.append(f"   Su conector: {json.dumps(h['conector'], ensure_ascii=False)}")
         else:
             lineas.append(f"   No se pudo responder: {_limpio(h.get('noSePuede'), 300) or 'no se responde con estos datos'}")
     lineas.append(
@@ -810,13 +830,16 @@ def armar_prompt(
     consulta_anterior: str | None = None,
     historial: list[dict] | None = None,
     en_expediente: bool = False,
+    conectores: str = "",
+    conector_anterior: object = None,
 ) -> str:
     """El texto que se le manda al modelo. `catalogo` es el texto del catálogo (o la lista, y se arma aquí); `ejemplos`, los elegidos para esta
     pregunta (sin ellos, el juego común). `correccion` y `consulta_anterior` van en la segunda vuelta: qué escribió y qué falló. `historial` (NEX-611),
-    las preguntas anteriores de la conversación, de la más vieja a la más reciente (vacío: es la primera).
+    las preguntas anteriores de la conversación, de la más vieja a la más reciente (vacío: es la primera). `conectores` (NEX-659), lo que se le cuenta de
+    los que puede usar (`busqueda_conectores.en_texto`); vacío, el texto es el mismo que sin ellos. `conector_anterior`, lo que escribió para uno.
 
     El orden importa para la caché de Google (lo que se repite entre preguntas de la misma organización va primero, la pregunta al final): las reglas,
-    las vistas, el catálogo, los ejemplos, la conversación y la pregunta."""
+    las vistas, el catálogo, los conectores, los ejemplos, la conversación y la pregunta."""
     texto_catalogo = catalogo if isinstance(catalogo, str) else _catalogo_en_texto(catalogo)
     partes = [
         "Eres el escritor de consultas SQL de Biblioratum: conviertes la pregunta de una persona, en español, en UNA consulta de solo lectura sobre los "
@@ -839,16 +862,20 @@ def armar_prompt(
         "sugerencias va vacía.",
         _COMUN,
         texto_catalogo,
+        *([conectores] if conectores else []),
         _ejemplos_en_texto(ejemplos if ejemplos is not None else comunes()),
         _ambito_en_texto(en_expediente),
         _historial_en_texto(historial),
     ]
     if correccion:
+        con_conector = f"Con este conector:\n{json.dumps(conector_anterior, ensure_ascii=False)[:MAX_CONSULTA_EN_CONTEXTO]}\n" if conector_anterior else ""
         partes.append(
-            f"Tu consulta anterior fue:\n{consulta_anterior}\nY falló así: {correccion}\nEscribe una consulta corregida que cumpla las reglas; "
+            f"Tu consulta anterior fue:\n{consulta_anterior}\n{con_conector}Y falló así: {correccion}\nEscribe una consulta corregida que cumpla las reglas; "
             "si no se puede, pon consulta en null y dilo en noSePuede."
         )
-        partes.append(SOLO_LA_CONSULTA)
+        partes.append(busqueda_conectores.SOLO_LA_CONSULTA_Y_EL_CONECTOR if conectores else SOLO_LA_CONSULTA)
+    if conectores:
+        partes.append(busqueda_conectores.hoy_en_texto())
     partes.append(f"Pregunta: «{_limpio(pregunta, MAX_PREGUNTA)}»")
     return "\n\n".join(partes)
 
@@ -1611,9 +1638,11 @@ async def escribir(
     consulta_anterior: str | None = None,
     historial: list[dict] | None = None,
     en_expediente: bool = False,
+    conectores: str = "",
+    conector_anterior: object = None,
 ) -> dict:
-    """Le pide al modelo la consulta. Devuelve `{consulta, explicacion, noSePuede, tomadoDeAntes, sugerencias, uso}` (con `consulta` ya como texto o None,
-    las sugerencias limpias y `uso` los tokens) o levanta `ModeloNoDisponible`."""
+    """Le pide al modelo la consulta. Devuelve `{consulta, conector, explicacion, noSePuede, tomadoDeAntes, sugerencias, uso}` (con `consulta` ya como texto o
+    None, `conector` tal como lo escribió, las sugerencias limpias y `uso` los tokens) o levanta `ModeloNoDisponible`."""
     if not gemini.DOCAI_PROJECT_ID:
         logger.warning("Búsqueda: falta DOCAI_PROJECT_ID en el .env; no se llama al modelo.")
         raise ModeloNoDisponible(MENSAJE_NO_DISPONIBLE, 503)
@@ -1623,7 +1652,9 @@ async def escribir(
         logger.warning("Búsqueda: no se pudo obtener la credencial de Google: %s", exc)
         raise ModeloNoDisponible(MENSAJE_NO_DISPONIBLE, 503) from exc
     cuerpo = {
-        "contents": [{"role": "user", "parts": [{"text": armar_prompt(pregunta, catalogo, ejemplos, correccion, consulta_anterior, historial, en_expediente)}]}],
+        "contents": [{"role": "user", "parts": [{"text": armar_prompt(
+            pregunta, catalogo, ejemplos, correccion, consulta_anterior, historial, en_expediente, conectores, conector_anterior
+        )}]}],
         "generationConfig": {"maxOutputTokens": MAX_TOKENS_SALIDA, "temperature": 0.1, "responseMimeType": "application/json"},
     }
     cabeceras = {"Authorization": f"Bearer {token}", "x-goog-user-project": gemini.DOCAI_PROJECT_ID}
@@ -1652,8 +1683,9 @@ async def escribir(
     sql = datos.get("consulta")
     return {
         "consulta": sql.strip() if isinstance(sql, str) and sql.strip() else None,
-        "explicacion": _limpio(datos.get("explicacion"), 300),
-        "noSePuede": _limpio(datos.get("noSePuede"), 300) or None,
+        "conector": datos.get("conector"),
+        "explicacion": _en_una_linea(datos.get("explicacion"), 300),
+        "noSePuede": _en_una_linea(datos.get("noSePuede"), 300) or None,
         "tomadoDeAntes": _tomado_de(datos.get("tomadoDeAntes")),
         "sugerencias": limpiar_sugerencias(datos.get("sugerencias"), pregunta),
         "uso": uso,
@@ -1683,19 +1715,40 @@ def _valor_json(v):
 _VECTORES_COMUNES: dict[tuple[str, str], list[float]] = {}
 #: Cuántos aprobados van, si los vectores fallan, junto con el juego común completo (los más recientes).
 APROBADOS_SIN_VECTORES = 8
+#: Cuántos de los que usan un conector van además de los de siempre (NEX-659).
+EJEMPLOS_CON_CONECTOR = 4
 
 
-async def elegir_ejemplos(tenant: str, pregunta: str, registro: dict | None = None) -> list[Ejemplo]:
+def _sin_conector(ejemplos: list[Ejemplo]) -> list[Ejemplo]:
+    return [e for e in ejemplos if e.conector is None]
+
+
+def _primeros(ejemplos: list[Ejemplo], cuantos: int) -> list[Ejemplo]:
+    """Los primeros `cuantos` de los de siempre y los primeros que usan un conector: estos no le quitan el lugar a aquellos."""
+    elegidos = _sin_conector(ejemplos)[:cuantos] + [e for e in ejemplos if e.conector is not None][:EJEMPLOS_CON_CONECTOR]
+    return [e for e in ejemplos if e in elegidos]
+
+
+async def elegir_ejemplos(
+    tenant: str, pregunta: str, registro: dict | None = None, operaciones: list[busqueda_conectores.Operacion] | None = None
+) -> list[Ejemplo]:
     """Los ejemplos para esta pregunta: los `BUSQUEDA_EJEMPLOS_POR_PREGUNTA` más parecidos por significado entre los comunes y los aprobados de ESTA
     organización, con el más parecido al final (junto a la pregunta). Si caben todos, van todos sin sacar vectores. Si los vectores fallan, el juego
-    común y los aprobados más recientes. Suma a `registro` los tokens del modelo de vectores."""
+    común y los aprobados más recientes. Suma a `registro` los tokens del modelo de vectores. `operaciones` (NEX-659), las de los conectores que la Búsqueda
+    puede usar: un ejemplo que usó otra se deja fuera, y los que usaron una de estas van además de los otros."""
     base = comunes()
-    filas = await asyncio.to_thread(bitacora.ejemplos_para_elegir, tenant)
-    aprobados = [Ejemplo(f["id"], f["pregunta"], f["consulta"], True) for f in filas]
+    filas, aprobados = [], []
+    for f in await asyncio.to_thread(bitacora.ejemplos_para_elegir, tenant):
+        try:
+            plan = busqueda_conectores.recordar(f["conector"], operaciones or [])
+        except busqueda_conectores.PlanInvalido:
+            continue
+        filas.append(f)
+        aprobados.append(Ejemplo(f["id"], f["pregunta"], f["consulta"], True, plan.para_el_modelo() if plan else None))
     candidatos = base + aprobados
     cuantos = config.BUSQUEDA_EJEMPLOS_POR_PREGUNTA
-    if len(candidatos) <= cuantos:
-        return candidatos
+    if len(_sin_conector(candidatos)) <= cuantos:
+        return _primeros(candidatos[::-1], cuantos)[::-1]
     etiqueta = embeddings.etiqueta()
     try:
         faltan_comunes = [e for e in base if (etiqueta, e.pregunta) not in _VECTORES_COMUNES]
@@ -1706,7 +1759,7 @@ async def elegir_ejemplos(tenant: str, pregunta: str, registro: dict | None = No
             registro["embeddings"] += tokens
     except embeddings.SinEmbeddings as exc:
         logger.warning("Búsqueda: sin vectores para elegir ejemplos (%s); van los comunes y los %s aprobados más recientes.", exc, APROBADOS_SIN_VECTORES)
-        return base + aprobados[-APROBADOS_SIN_VECTORES:]
+        return base + _primeros(aprobados[::-1], APROBADOS_SIN_VECTORES)[::-1]
     de_la_pregunta = vectores[0]
     resto = iter(vectores[1:])
     for e in faltan_comunes:
@@ -1721,8 +1774,8 @@ async def elegir_ejemplos(tenant: str, pregunta: str, registro: dict | None = No
     vector_de = {e.id: (_VECTORES_COMUNES[(etiqueta, e.pregunta)]) for e in base}
     for e, f in zip(aprobados, filas):
         vector_de[e.id] = nuevos.get(e.id) or f["vector"]
-    puntuados = sorted(candidatos, key=lambda e: embeddings.coseno(de_la_pregunta, vector_de.get(e.id) or []), reverse=True)[:cuantos]
-    return list(reversed(puntuados))
+    puntuados = sorted(candidatos, key=lambda e: embeddings.coseno(de_la_pregunta, vector_de.get(e.id) or []), reverse=True)
+    return list(reversed(_primeros(puntuados, cuantos)))
 
 
 async def precalentar() -> int:
@@ -1846,6 +1899,19 @@ def _datos_con_nombre(filas: list[list], catalogo: list[dict]) -> list[list]:
     return salida
 
 
+#: Con conectores, cuánto se espera lo que escribe el modelo sin ellos a la vista cuando ya se sabe que no hace falta ninguno (NEX-659). Casi siempre ya
+#: llegó; si se atora, vale lo que escribió con ellos.
+ESPERA_DE_SIEMPRE_S = 10
+#: Las que ya nadie espera y se dejan terminar: sin una referencia, Python las puede borrar a medias.
+_EN_CURSO: set[asyncio.Task] = set()
+
+
+def _termino(tarea: asyncio.Task) -> None:
+    _EN_CURSO.discard(tarea)
+    if not tarea.cancelled():
+        tarea.exception()  # ya se anotó en el log; sin leerla, asyncio se queja
+
+
 async def _responder(
     tenant: str, pregunta: str, clave: str, registro: dict, historial: list[dict] | None = None, expediente: dict | None = None
 ) -> Respuesta:
@@ -1858,17 +1924,36 @@ async def _responder(
     # NEX-612: también los procesos (sus nombres, las palabras de su Resultado y sus valores finales), para que «la Revisión de Completitud» se reconozca.
     procesos_org = await asyncio.to_thread(procesos_de, tenant)
     texto_catalogo = _catalogo_en_texto(catalogo, procesos_org)
-    registro["huella"] = hashlib.sha256(texto_catalogo.encode("utf-8")).hexdigest()
+    # NEX-659: y los conectores que puede usar la Búsqueda, si quien administra dejó alguno. Si cambian, una respuesta de antes ya no se reusa.
+    operaciones = await asyncio.to_thread(busqueda_conectores.disponibles, tenant)
+    texto_conectores = busqueda_conectores.en_texto(operaciones)
+    registro["huella"] = hashlib.sha256("\n\n".join(filter(None, (texto_catalogo, texto_conectores))).encode("utf-8")).hexdigest()
     # NEX-612: desde un expediente, la conexión lo fija (todas las vistas solo traen lo suyo).
     fijado = expediente["id"] if expediente else None
+
+    async def correr(sql: str) -> consulta.Resultado:
+        if sql == busqueda_conectores.SIN_DOCUMENTOS:
+            return consulta.Resultado(columnas=[], filas=[[]], tope=config.CONSULTA_TOPE_RENGLONES)
+        t_base = time.monotonic()
+        r = await asyncio.to_thread(lambda: consulta.consultar(tenant, sql, expediente=fijado))
+        tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
+        return r
+
+    async def con_conector(plan: busqueda_conectores.Plan | None, r: consulta.Resultado) -> tuple[consulta.Resultado, dict | None]:
+        """Lo que dio la base con lo que traiga el conector, y lo que se le dice de él a la persona. Sin plan, lo mismo que llegó."""
+        if plan is None:
+            return r, None
+        t_conector = time.monotonic()
+        c = await busqueda_conectores.consultar(tenant, plan, list(r.columnas), [[_valor_json(v) for v in fila] for fila in r.filas], r.hay_mas, r.tope)
+        tiempos["conector"] = _ms(t_conector)
+        registro["conector"] = c.bitacora
+        return replace(r, columnas=c.columnas, filas=c.filas, hay_mas=c.hay_mas), c.bloque
 
     # NEX-644: el resumen del expediente no se le pregunta al modelo (ver CONSULTA_RESUMEN). En la bitácora queda como origen «modelo» con 0 intentos:
     # el CHECK de la columna solo admite modelo, ejemplo y anterior, y esto no reusa nada.
     if fijado is not None and pide_resumen(pregunta):
         tiempos["preparar"] = _ms(t_preparar)
-        t_base = time.monotonic()
-        r = await asyncio.to_thread(lambda: consulta.consultar(tenant, CONSULTA_RESUMEN, expediente=fijado))
-        tiempos["base"] = _ms(t_base)
+        r = await correr(CONSULTA_RESUMEN)
         registro.update(origen="modelo", consulta=CONSULTA_RESUMEN, explicacion=EXPLICACION_RESUMEN, renglones=len(r.filas), hayMas=r.hay_mas,
                         msBase=r.milisegundos, sugerencias=[])
         respuesta = _respuesta_de(r, CONSULTA_RESUMEN, EXPLICACION_RESUMEN, 0, "modelo", None, [])
@@ -1884,11 +1969,10 @@ async def _responder(
     tiempos["preparar"] = _ms(t_preparar)
     if fuente is not None:
         try:
+            plan = busqueda_conectores.recordar(fuente["conector"], operaciones, pregunta)
             sql = revisar(fuente["consulta"])
-            t_base = time.monotonic()
-            r = await asyncio.to_thread(lambda: consulta.consultar(tenant, sql, expediente=fijado))
-            tiempos["base"] = _ms(t_base)
-        except (ConsultaInvalida, consulta.ConsultaRechazada) as exc:
+            r, del_conector = await con_conector(plan, await correr(sql))
+        except (ConsultaInvalida, consulta.ConsultaRechazada, busqueda_conectores.PlanInvalido) as exc:
             logger.info("Búsqueda: la consulta de %s ya no corre (%s); se le pregunta al modelo.", fuente["id"], str(getattr(exc, "mensaje", exc))[:200])
         else:
             sugerencias = limpiar_sugerencias(fuente.get("sugerencias"), pregunta)
@@ -1897,29 +1981,75 @@ async def _responder(
                             hayMas=r.hay_mas, msBase=r.milisegundos, sugerencias=sugerencias)
             respuesta = _respuesta_de(r, sql, fuente["explicacion"], 0, fuente["origen"], fuente["id"], sugerencias)
             respuesta.aviso = aviso_sin_renglones(sql, expediente) if not r.filas else None
+            respuesta.conector = del_conector
             return respuesta
 
     # Los ejemplos se eligen por el significado de la pregunta; si sigue una conversación, junto con la anterior («¿y de esas?» sola no dice nada).
     para_elegir = f"{historial[-1]['pregunta']} {pregunta}" if historial else pregunta
     t_ejemplos = time.monotonic()
-    ejemplos = await elegir_ejemplos(tenant, para_elegir, registro)
+    ejemplos = await elegir_ejemplos(tenant, para_elegir, registro, operaciones)
     tiempos["ejemplos"] = _ms(t_ejemplos)
     registro["ejemplos"] = [e.id for e in ejemplos]
     registro["modelo"] = GEMINI_MODELO
-    correccion = consulta_anterior = None
+    historial = [{**h, "conector": busqueda_conectores.para_el_modelo(h.get("conector"), operaciones)} for h in historial or []]
+    dicho = " ".join([pregunta, *(str(h.get("pregunta") or "") for h in historial)])
+
+    async def pedir(con_conectores: bool, *correccion: object) -> dict:
+        """Lo que escribe el modelo. Sin los conectores a la vista, el texto es letra por letra el de una organización que no tiene ninguno."""
+        fallo, consulta_fallida, conector_fallido = correccion or (None, None, None)
+        try:
+            escrito = await escribir(
+                pregunta, texto_catalogo, ejemplos if con_conectores else _sin_conector(ejemplos), fallo, consulta_fallida,
+                historial if con_conectores else [{**h, "conector": None} for h in historial], fijado is not None,
+                texto_conectores if con_conectores else "", conector_fallido,
+            )
+        except ModeloNoDisponible as exc:
+            _sumar_uso(registro, exc.uso)
+            raise
+        _sumar_uso(registro, escrito["uso"])
+        return escrito
+
+    async def con_y_sin_conectores() -> tuple[dict, bool]:
+        """La primera vuelta si hay conectores: se le pregunta a la vez con ellos y sin ellos. Si con ellos a la vista no usa ninguno, vale lo que escribió sin
+        ellos: con más instrucciones, algunas consultas que no los necesitan le salen distinto (medido el 2026-12-16: «¿cuántas sesiones le faltaron a…?»
+        pasaba de 9 a 24), y permitir un conector no debe cambiar lo que ya contestaban los documentos. El segundo valor: si se queda con los conectores."""
+        con, sin = asyncio.create_task(pedir(True)), asyncio.create_task(pedir(False))
+        _EN_CURSO.add(sin)
+        sin.add_done_callback(_termino)
+        escrito = await con  # si falla, la pregunta falla: no se sabe si hacía falta uno
+        if not busqueda_conectores.no_usa(escrito["conector"]):
+            return escrito, True  # la otra no se espera ni se cancela: ya se cobró, y al terminar suma sus tokens
+        await asyncio.wait({sin}, timeout=ESPERA_DE_SIEMPRE_S)
+        if sin.done() and not sin.cancelled() and sin.exception() is None:
+            de_siempre = sin.result()
+            # Si de ninguna manera se puede, el motivo que dice más es el de quien vio los conectores («falta saber de qué ciudad»).
+            ninguno = escrito["consulta"] is None and escrito["noSePuede"] and de_siempre["consulta"] is None
+            return (escrito, True) if ninguno else (de_siempre, False)
+        logger.info("Búsqueda: lo que escribe el modelo sin los conectores a la vista falló o tardó de más; vale lo otro.")
+        return escrito, True
+
+    con_conectores = False
+    correccion = consulta_anterior = conector_anterior = None
     ultimo: Exception | None = None
     primero: dict | None = None
+    plan: busqueda_conectores.Plan | None = None
+    sin_plan = False  # el que escribió no servía: si ya no da otro, su explicación no puede decir que se le preguntó al conector
+    respaldo: tuple[Respuesta, dict] | None = None  # una respuesta que se quiso mejorar: si la segunda vuelta falla, es la que queda
     for intento in range(1, INTENTOS + 1):
         registro["intentos"] = intento
         t_modelo = time.monotonic()
         try:
-            escrito = await escribir(pregunta, texto_catalogo, ejemplos, correccion, consulta_anterior, historial or [], fijado is not None)
-        except ModeloNoDisponible as exc:
-            tiempos["modelo"] = tiempos.get("modelo", 0) + _ms(t_modelo)
-            _sumar_uso(registro, exc.uso)
+            if operaciones and intento == 1:
+                escrito, con_conectores = await con_y_sin_conectores()
+                registro["ejemplos"] = [e.id for e in (ejemplos if con_conectores else _sin_conector(ejemplos))]
+            else:
+                escrito = await pedir(con_conectores, correccion, consulta_anterior, conector_anterior)
+        except ModeloNoDisponible:
+            if respaldo:
+                break
             raise
-        tiempos["modelo"] = tiempos.get("modelo", 0) + _ms(t_modelo)
-        _sumar_uso(registro, escrito["uso"])
+        finally:
+            tiempos["modelo"] = tiempos.get("modelo", 0) + _ms(t_modelo)
         if primero is None:
             primero = dict(escrito)
         else:
@@ -1928,16 +2058,43 @@ async def _responder(
                 if not escrito[llave]:
                     escrito[llave] = primero[llave]
         # NEX-633 «BS-08»: lo que lee la persona, sin llaves de campos ni razonamiento interno.
-        escrito["explicacion"] = legible(escrito["explicacion"], catalogo) or "Busqué en los datos extraídos de tus documentos."
         escrito["noSePuede"] = legible(escrito["noSePuede"], catalogo) or None
-        if escrito["consulta"] is None:
-            raise NoSePuede(escrito["noSePuede"] or MENSAJE_NO_SE_PUEDE)
-        registro["consulta"] = escrito["consulta"]
+        if escrito["consulta"] is None and respaldo:
+            break
+        if escrito["consulta"] is None and escrito["noSePuede"]:
+            raise NoSePuede(escrito["noSePuede"])
+        # NEX-659: el plan se revisa antes de correr nada. Si lo que falló fue la consulta y el modelo ya no repite el plan, sigue el de antes.
+        try:
+            nuevo = busqueda_conectores.leer(escrito["conector"], operaciones, dicho) if con_conectores else None
+            if nuevo and escrito["consulta"]:
+                busqueda_conectores.sin_inventar(escrito["consulta"], nuevo, dicho)
+        except busqueda_conectores.PlanInvalido as exc:
+            logger.info("Búsqueda: el plan del conector del intento %s no sirve (%s).", intento, str(exc)[:200])
+            ultimo, plan, sin_plan = exc, None, True
+            correccion, consulta_anterior, conector_anterior = f"el conector está mal: {exc}", escrito["consulta"] or "null", escrito["conector"]
+            continue
+        if sin_plan and nuevo is None and escrito["noSePuede"]:
+            raise NoSePuede(escrito["noSePuede"])  # se quedó sin el conector, y lo que traen los documentos no es lo que se preguntó
+        if escrito["consulta"] is None and nuevo is None:
+            raise NoSePuede(MENSAJE_NO_SE_PUEDE)
+        plan = nuevo or plan
+        if plan and intento < INTENTOS:  # es una sospecha: la segunda vuelta, que ya la tuvo a la vista, se queda como venga
+            de_quien = busqueda_conectores.de_quien_no_busca(pregunta, escrito["explicacion"], escrito["consulta"] or "", plan)
+            if de_quien:
+                logger.info("Búsqueda: la consulta del intento %s no busca a quien preguntan; se pide otra.", intento)
+                correccion = f"no busca a «{de_quien}», por quien preguntan: trae a todos. {busqueda_conectores.POR_NOMBRE}"
+                consulta_anterior, conector_anterior = escrito["consulta"], plan.para_el_modelo()
+                continue
+        explicacion = legible(escrito["explicacion"], catalogo)
+        if (sin_plan and plan is None) or (plan and busqueda_conectores.nombra_a_otro(explicacion, plan, operaciones)):
+            explicacion = ""  # diría que se preguntó donde no se preguntó
+        escrito["explicacion"] = explicacion or (
+            f"Busqué en tus documentos y pregunté en «{plan.operacion.conector}»." if plan else "Busqué en los datos extraídos de tus documentos."
+        )
+        registro["consulta"] = escrito["consulta"] = escrito["consulta"] or busqueda_conectores.SIN_DOCUMENTOS
         try:
             sql = revisar(escrito["consulta"])
-            t_base = time.monotonic()
-            r = await asyncio.to_thread(lambda: consulta.consultar(tenant, sql, expediente=fijado))
-            tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
+            r = await correr(sql)
         except (ConsultaInvalida, consulta.ConsultaRechazada) as exc:
             ultimo = exc
             motivo = str(exc) if isinstance(exc, ConsultaInvalida) else f"la base la rechazó: {exc.mensaje}"
@@ -1949,9 +2106,7 @@ async def _responder(
                     arreglada = llaves_como_columnas(escrito["consulta"].strip().rstrip(";"), exc.mensaje, catalogo)
                     if arreglada:
                         arreglada = revisar(arreglada)
-                        t_base = time.monotonic()
-                        r = await asyncio.to_thread(lambda: consulta.consultar(tenant, arreglada, expediente=fijado))
-                        tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
+                        r = await correr(arreglada)
                         if r.filas:
                             sql = arreglada
                             logger.info("Búsqueda: llaves usadas como columnas; la consulta se reescribió sin el modelo.")
@@ -1963,22 +2118,31 @@ async def _responder(
                     r = None
                     logger.info("Búsqueda: la consulta reescrita no corrió (%s); se le pide la corrección al modelo.", str(exc2)[:200])
             if r is None:
-                correccion, consulta_anterior = motivo, escrito["consulta"]
+                correccion, consulta_anterior, conector_anterior = motivo, escrito["consulta"], plan.para_el_modelo() if plan else None
                 continue
+        except (consulta.ConsultaTardo, consulta.ConsultaNoDisponible):
+            if respaldo:
+                break
+            raise
         # Vacía y buscaba a una persona en ciertos campos: la misma consulta con sus palabras en cualquier campo. Si así sí trae, esa es la respuesta.
         if not r.filas:
             try:
                 amplia = en_cualquier_campo(sql)
                 if amplia:
                     amplia = revisar(amplia)
-                    t_base = time.monotonic()
-                    r2 = await asyncio.to_thread(lambda: consulta.consultar(tenant, amplia, expediente=fijado))
-                    tiempos["base"] = tiempos.get("base", 0) + _ms(t_base)
+                    r2 = await correr(amplia)
                     if r2.filas:
                         logger.info("Búsqueda: salió vacía buscando a la persona en ciertos campos; en cualquier campo trae %s.", len(r2.filas))
                         sql, r = amplia, r2
             except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta vacía de antes)
                 logger.info("Búsqueda: la consulta en cualquier campo no corrió (%s); queda la original.", str(exc)[:200])
+        try:
+            r, del_conector = await con_conector(plan, r)
+        except busqueda_conectores.PlanInvalido as exc:
+            logger.info("Búsqueda: el plan del conector del intento %s no casa con la consulta (%s).", intento, str(exc)[:200])
+            ultimo = exc
+            correccion, consulta_anterior, conector_anterior = f"el conector no se puede usar con esa consulta: {exc}", escrito["consulta"], plan.para_el_modelo()
+            continue
         # Sin preguntas anteriores no hay de dónde tomar nada, diga lo que diga el modelo.
         tomado = tomado_verificado(escrito["tomadoDeAntes"], historial)
         # Si el modelo dijo que tomó algo de antes y no hay respaldo en la conversación, la frase en que lo afirma se quita (NEX-629).
@@ -1987,6 +2151,17 @@ async def _responder(
                         usaAnteriores=bool(tomado) if historial else None, sugerencias=escrito["sugerencias"])
         respuesta = _respuesta_de(r, sql, explicacion, intento, "modelo", None, escrito["sugerencias"], bool(tomado))
         respuesta.aviso = aviso_sin_renglones(sql, expediente) if not r.filas else None
+        respuesta.conector = del_conector
+        falta = busqueda_conectores.falta_con_que(plan, del_conector) if plan and intento < INTENTOS else None
+        if falta is None:
+            return respuesta
+        logger.info("Búsqueda: la consulta del intento %s no trajo con qué preguntarle al conector; se pide otra.", intento)
+        respaldo = respuesta, dict(registro)
+        correccion, consulta_anterior, conector_anterior = falta, escrito["consulta"], plan.para_el_modelo()
+    if respaldo:
+        respuesta, anotado = respaldo
+        registro.update({k: v for k, v in anotado.items() if k not in ("intentos", "entrada", "cache", "salida")})
+        respuesta.intentos = registro["intentos"]
         return respuesta
     raise ConsultaInvalida(str(ultimo) if ultimo else "sin consulta")
 

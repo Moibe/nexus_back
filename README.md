@@ -2020,6 +2020,54 @@ Variables (`.env`, todas con default): `BUSQUEDA_TOPE_PERSONA_POR_HORA` (60), `B
 `GEMINI_PRECIO_ENTRADA_USD_MILLON` (0.25), `GEMINI_PRECIO_ENTRADA_CACHE_USD_MILLON` (0.025), `GEMINI_PRECIO_SALIDA_USD_MILLON` (1.50) y
 `EMBEDDINGS_PRECIO_USD_MILLON` (0.15), consultados el 2026-11-23. Prueba: `verificar_busqueda_bitacora.py` (Docker, Google falseado).
 
+### La búsqueda con conectores (NEX-659, 2026-12-16; migración `0038`)
+
+Para preguntar cosas como «¿qué contribuyentes de este expediente no están al corriente?». Código: `servicios/busqueda_conectores.py`.
+
+**Quién elige.** Quien administra decide qué operaciones de cada conector puede usar la Búsqueda: `GET`/`PUT /conectores/{id}/busqueda` (`{tenant, operaciones}`; 20 entre todos los
+conectores de la organización; queda en la auditoría como `CONNECTOR_UPDATED` con `campos: ["busqueda"]`). Para elegir una hay que saber qué datos trae: los que declara la
+especificación o, si no los declara, los que trajo la última prueba que salió bien (se guardan sus NOMBRES y su tipo, nunca los valores).
+
+**Cómo se contesta.** Al modelo se le cuenta qué recibe y qué trae cada operación permitida. Con la consulta de siempre escribe un plan, `conector`: a cuál llamar, de qué columna sale
+cada parámetro, qué datos enseñar y con qué filtro. El servidor revisa el plan, corre la consulta, llama a la API una vez por cada valor distinto y junta las dos cosas. **Al modelo no
+le llegan los datos de los documentos ni lo que contesta la API.** De Biblioratum solo sale el dato con que se pregunta (un RFC), y solo hacia esa API. Sin operaciones permitidas, al
+modelo le llega exactamente el mismo texto que antes.
+
+**Lo que no necesita un conector se contesta como siempre.** Con operaciones permitidas se le pregunta al modelo de las dos maneras a la vez: con los conectores a la vista y sin ellos, que
+es letra por letra el texto de siempre. Si con ellos no usa ninguno, vale la otra. Hizo falta porque, medido con el modelo real, solo por tener más instrucciones a la vista «¿cuántas
+sesiones le faltaron a…?» pasaba de 9 a 24; con las dos, las 26 preguntas de siempre (tres veces cada una) salen igual con seis operaciones permitidas que sin ninguna. Cuesta una llamada más al modelo por
+pregunta nueva (cerca de US$0.0015 con esas seis, una de ellas la del clima), solo en las organizaciones que permiten un conector. Si la de siempre falla o tarda de más (`ESPERA_DE_SIEMPRE_S`), vale la que sí llegó; si falla la
+de los conectores la pregunta falla, porque no se sabe si hacía falta uno.
+
+**Topes.** `BUSQUEDA_CONECTOR_POR_PREGUNTA` (3) llamadas por pregunta y `BUSQUEDA_CONECTOR_POR_MINUTO` (30) por organización, aparte de los de las pruebas y de los procesos. Lo que no
+cabe no se consulta, y la respuesta dice cuáles faltaron.
+
+**Qué se guarda.** Qué se consultó (`searchQuestions.connectorJson`: el plan y cada llamada con sus parámetros y cómo salió), no lo que contestó la API. Un ejemplo aprobado guarda el
+plan. Cada llamada queda además en la bitácora de uso de los conectores, con origen `busqueda`.
+
+**Qué contesta la ruta.** `conector`: `{conectorId, nombre, operacion, titulo, columnas, filtro, llamadas, llamadaDeFila, tope, avisos}` (ver `routers/busqueda.py`); `null` si no usó
+ninguno. En `avisos` va lo que hay que saber para no leer de más: lo que no se consultó y por qué, lo que falló y lo que no traía el dato.
+
+**Lo que se revisa antes de llamar** (casi todo, porque así se equivocó el modelo real al medirlo). Si algo no pasa, se le pide una corrección con el motivo:
+
+- Que un RFC o una CURP lo parezca: con el nombre de la empresa, la API diría que «no aparece».
+- Que un RFC, un folio o una clave lo haya dicho la persona o salga de una columna, y no del ejemplo de la API. Un código que la especificación explica («SF43718: tipo de cambio FIX») sí
+  lo puede poner el modelo.
+- Que las coordenadas no las ponga él si la consulta trae renglones de los documentos: no los ve, y «la temperatura donde vive» cada persona salía de la Ciudad de México para todas.
+- Que si preguntan por alguien la consulta lo busque: si no, traería a todos y a la API se le preguntaría por los primeros.
+- Que un filtro compare con algo que el dato pueda valer.
+- Que la consulta traiga el dato con que se pregunta. Si corregida tampoco, queda la primera respuesta, que lo dice.
+
+Dos cosas las pone el servidor porque el modelo no las sabe o las olvida: «hoy» y «hoy-3» (así la misma pregunta se puede reusar mañana) y la zona horaria de una API que recibe una (sin
+ella contesta con la hora de Greenwich). Si ningún renglón cumple el filtro se enseña lo que contestó la API sin filtrar, y se dice: el modelo no sabe con qué palabras contesta, y un
+«ninguno» podría ser falso.
+
+**Una API con cientos de datos** (la del clima declara 852) se le cuenta por grupos, con los primeros de cada uno y cuántos más hay; si pide uno que no existe, la corrección le dice cuáles
+se le parecen. Sus listas paralelas (los días en una, las lluvias en otra) salen juntas, renglón por renglón, y la fecha se agrega sola si él no la pidió: dos cantidades sin su día no
+contestan «¿va a llover mañana?».
+
+Solo lectura: nada más operaciones GET. Pruebas: `verificar_busqueda_conectores.py` (Docker, Google y la API falseados) y `verificar_conectores.py`.
+
 ### El piloto: los tipos documentales en SQL (migración `0002`, 2026-10-28)
 
 La primera entidad del producto que deja el almacén y pasa a una tabla es el catálogo de tipos documentales: `nexus.documentTypes`.

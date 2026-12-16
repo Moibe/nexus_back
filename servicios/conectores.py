@@ -12,7 +12,10 @@ válidos, un ejemplo y su valor por omisión— y la URL base que declara. Elige
 (una cabecera, un parámetro o usuario y contraseña). Después puede PROBAR cada operación: el servidor la llama con los parámetros que dé y enseña
 la respuesta. Solo GET, como en la referencia: un conector trae información a Biblioratum, no cambia nada en el sistema del tercero.
 
-Los procesos del motor de reglas lo consultan con `consultar` («Consultar API»).
+Los procesos del motor de reglas lo consultan con `consultar` («Consultar API»). La Búsqueda también, pero solo con las operaciones que quien administra
+le deje usar (`permitir_en_busqueda`, NEX-659; ver `servicios/busqueda_conectores.py`). Para eso hace falta saber qué DATOS trae cada una: los que declara
+la especificación (`_datos_declarados`) y, como muchas no lo hacen, los que trajo la última prueba que salió bien (`_datos_aprendidos`): solo sus nombres y
+tipos, nunca lo que contestó la API.
 
 ## La credencial
 
@@ -52,7 +55,8 @@ prueba de una operación no sigue ninguna (la credencial podría viajar a otro l
 hacia loopback y con `WEBHOOKS_PERMITIR_LOCAL`, que es de desarrollo. Las respuestas se leen hasta 1 MB y se enseñan hasta 20,000 caracteres.
 
 Además, `limite` deja 30 llamadas salientes por minuto por organización (descargas y pruebas juntas): el servidor no debe servir de relevo de
-ráfagas hacia terceros. Vive en memoria: con un solo proceso uvicorn alcanza. Conseguir el token de OAuth2 es parte de la llamada y no cuenta aparte.
+ráfagas hacia terceros. Los procesos y la Búsqueda tienen el suyo. Viven en memoria: con un solo proceso uvicorn alcanza. Conseguir el token de OAuth2 es
+parte de la llamada y no cuenta aparte.
 
 Cada llamada deja un renglón, sin sus parámetros, para ver en Nexus Monitor cómo le va a cada conector: ver `servicios/conectores_uso.py`.
 """
@@ -70,6 +74,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from typing import Any, NamedTuple
 from urllib.parse import quote, quote_plus, urlencode, urljoin, urlsplit
 
@@ -98,6 +103,8 @@ MAX_AUTH_NOMBRE = 200
 MAX_SECRETO = 2000
 MAX_LARGO_EJEMPLO = 300
 MAX_OPERACIONES = 300
+#: Cuántos de los valores que acepta un parámetro se guardan. Con estos puede haber más: la API del clima tiene uno que acepta 356.
+MAX_OPCIONES = 60
 LLAMADAS_POR_MINUTO = 30
 AUTH_TIPOS = ("none", "header", "query", "basic", "oauth2")
 MAX_CLIENT_ID = 500
@@ -383,7 +390,7 @@ def _parametro(doc: dict, p: Any) -> dict | None:
         "requerido": bool(p.get("required")) or donde == "path",
         "tipo": tipo,
         "descripcion": _texto_corto(p.get("description"), 1000),
-        "enum": _valor_json(enum[:60]) if isinstance(enum, list) and enum else None,
+        "enum": _valor_json(enum[:MAX_OPCIONES]) if isinstance(enum, list) and enum else None,
         "ejemplo": _valor_corto(_ejemplo(doc, p, esquema, items)),
         "porDefecto": _valor_corto(esquema["default"] if "default" in esquema else p.get("default")),
         "lista": lista,
@@ -420,8 +427,13 @@ def _oauth2_declarado(doc: dict, url_base: str) -> dict | None:
 def analizar_spec(texto: str) -> dict:
     """`{titulo, version, urlBaseSugerida, operaciones: [...], ignoradas, oauth2}`: SOLO las operaciones GET (`ignoradas` cuenta las demás). `oauth2`:
     ver `_oauth2_declarado`."""
-    doc = _cargar_spec(texto)
+    return _analizar(_cargar_spec(texto))[0]
+
+
+def _analizar(doc: dict) -> tuple[dict, dict[str, dict]]:
+    """Lo de `analizar_spec` y, por id, cada operación como viene en la especificación."""
     operaciones, ignoradas = [], 0
+    crudas: list[dict] = []
     for ruta, item in (doc.get("paths") or {}).items():
         item = _resolver_ref(doc, item)
         if not isinstance(ruta, str) or not isinstance(item, dict):
@@ -444,6 +456,7 @@ def analizar_spec(texto: str) -> dict:
             "descripcion": _texto_corto(op.get("description"), 2000),
             "parametros": parametros,
         })
+        crudas.append(op)
         if len(operaciones) >= MAX_OPERACIONES:
             break
     if not operaciones:
@@ -465,14 +478,119 @@ def analizar_spec(texto: str) -> dict:
         "operaciones": operaciones,
         "ignoradas": ignoradas,
         "oauth2": _oauth2_declarado(doc, url_base),
-    }
+    }, {o["id"]: cruda for o, cruda in zip(operaciones, crudas)}
+
+
+# ── Qué datos trae una operación (NEX-659) ──────────────────────────────────
+
+#: De la respuesta de una operación: cuántos datos se conocen (los que declara la especificación, que en la del clima son más de 800, y los que se aprenden
+#: al probarla), a cuántos niveles y cuántos valores posibles de cada uno.
+MAX_DECLARADOS = 1000
+MAX_APRENDIDOS = 60
+MAX_NIVELES_DE_DATOS = 6
+MAX_VALORES_DE_DATO = 12
+
+
+def _nombre_declarado(nombre: Any) -> bool:
+    """¿El nombre de un dato se puede escribir en una ruta («adeudos[].monto»)? Sus puntos y corchetes se confundirían con los de ella."""
+    return isinstance(nombre, str) and 0 < len(nombre.strip()) <= 60 and not re.search(r"[.\[\]«»\r\n]", nombre)
+
+
+def _nombre_aprendido(nombre: Any) -> bool:
+    """Un nombre que no declaró nadie sino que venía en una respuesta: con pinta de dato (un RFC, una fecha, un correo, una persona) no se guarda."""
+    return _nombre_declarado(nombre) and re.fullmatch(r"[^\W\d][\w$-]*", nombre) is not None and not re.search(r"\d{4}", nombre)
+
+
+def _bajo(campo: str, nombre: str) -> str:
+    return f"{campo}.{nombre}" if campo else nombre
+
+
+def _propiedades(doc: dict, esquema: dict, nivel: int = 0) -> dict:
+    """Las propiedades de un objeto con las de sus variantes: `allOf` es herencia y, de `oneOf` y `anyOf`, puede venir cualquiera."""
+    salida: dict = {}
+    for llave in ("allOf", "oneOf", "anyOf"):
+        for variante in esquema.get(llave) if isinstance(esquema.get(llave), list) and nivel < MAX_NIVELES_DE_DATOS else ():
+            salida |= _propiedades(doc, _esquema_efectivo(doc, variante), nivel + 1)
+    return salida | (esquema["properties"] if isinstance(esquema.get("properties"), dict) else {})
+
+
+def _respuesta_declarada(doc: dict, op: dict) -> tuple[Any, Any]:
+    """`(esquema, ejemplo)` de lo que contesta una operación cuando sale bien: 200, otro 2xx o `default`."""
+    respuestas = {str(k).upper(): v for k, v in op["responses"].items()} if isinstance(op.get("responses"), dict) else {}
+    llave = "200" if "200" in respuestas else next((k for k in sorted(respuestas) if k.startswith("2")), "DEFAULT")
+    r = _resolver_ref(doc, respuestas.get(llave))
+    if not isinstance(r, dict):
+        return None, None
+
+    def de_json(por_tipo: Any) -> Any:
+        return next((v for k, v in por_tipo.items() if "json" in str(k).lower()), None) if isinstance(por_tipo, dict) else None
+
+    if "content" not in r:
+        return r.get("schema"), de_json(r.get("examples"))  # Swagger 2
+    medio = de_json(r["content"])
+    medio = medio if isinstance(medio, dict) else {}
+    ejemplo = medio.get("example")
+    if ejemplo is None and isinstance(medio.get("examples"), dict):
+        primero = _resolver_ref(doc, next(iter(medio["examples"].values()), None))
+        ejemplo = primero.get("value") if isinstance(primero, dict) else None
+    return medio.get("schema"), ejemplo
+
+
+def _datos_declarados(doc: dict, op: dict) -> list[dict]:
+    """Los datos sueltos que la especificación dice que trae una operación, los menos anidados primero: `[{campo, tipo, descripcion, valores}]`. `campo` es
+    su ruta, con `[]` por cada lista («adeudos[].monto»); `tipo`, texto, numero, si_no o fecha. Si no declara su forma, los de su ejemplo."""
+    esquema, ejemplo = _respuesta_declarada(doc, op)
+    datos: dict[str, dict] = {}
+    cola = deque([(esquema, "", 0)])
+    while cola and len(datos) < MAX_DECLARADOS:
+        esquema, campo, nivel = cola.popleft()
+        esquema = _esquema_efectivo(doc, esquema)
+        propiedades = _propiedades(doc, esquema)
+        if propiedades or "items" in esquema or esquema.get("type") in ("array", "object"):
+            if nivel < MAX_NIVELES_DE_DATOS:
+                cola.extend((hijo, _bajo(campo, n), nivel + 1) for n, hijo in propiedades.items() if _nombre_declarado(n))
+                if not propiedades and "items" in esquema:
+                    cola.append((esquema["items"], campo + "[]", nivel + 1))
+        elif campo:
+            tipo, formato, valores = esquema.get("type"), esquema.get("format"), esquema.get("enum")
+            datos.setdefault(campo, {
+                "campo": campo,
+                "tipo": {"integer": "numero", "number": "numero", "boolean": "si_no"}.get(str(tipo)) or ("fecha" if formato in ("date", "date-time") else "texto"),
+                "descripcion": _texto_corto(esquema.get("description"), 160),
+                "valores": [_texto(v)[:60] for v in valores if v is not None][:MAX_VALORES_DE_DATO] if isinstance(valores, list) else [],
+            })
+    return list(datos.values()) or _datos_aprendidos(ejemplo)
+
+
+def _datos_aprendidos(respuesta: Any) -> list[dict]:
+    """Lo mismo, de una respuesta de verdad: `[{campo, tipo}]`, SOLO los nombres y su tipo. Un objeto con más llaves que `MAX_APRENDIDOS` no es un registro
+    sino un directorio de datos (por fecha, por persona), y se deja fuera."""
+    datos: dict[str, str | None] = {}
+    cola = deque([(respuesta, "", 0)])
+    while cola and len(datos) < MAX_APRENDIDOS:
+        v, campo, nivel = cola.popleft()
+        if isinstance(v, dict):
+            if nivel < MAX_NIVELES_DE_DATOS and len(v) <= MAX_APRENDIDOS:
+                cola.extend((hijo, _bajo(campo, n), nivel + 1) for n, hijo in v.items() if _nombre_aprendido(n))
+        elif isinstance(v, list):
+            if nivel < MAX_NIVELES_DE_DATOS:
+                cola.extend((x, campo + "[]", nivel + 1) for x in v[:5])
+        elif campo and datos.get(campo) is None:  # el que vino vacío se queda sin tipo hasta que otro de la lista lo traiga
+            datos[campo] = (
+                None if v is None else "si_no" if isinstance(v, bool) else "numero" if isinstance(v, (int, float))
+                else "fecha" if isinstance(v, str) and re.match(r"\d{4}-\d{2}-\d{2}(?!\d)", v) else "texto"
+            )
+    return [{"campo": c, "tipo": t or "texto"} for c, t in datos.items()]
 
 
 # ── Hablar con un tercero, sin pegarle a la red interna ─────────────────────
 
 
 class _Limite:
-    def __init__(self) -> None:
+    """Cuántas llamadas puede hacer una organización en un minuto."""
+
+    def __init__(self, tope: Callable[[], int], mensaje: str) -> None:
+        self._tope, self._mensaje = tope, mensaje
         self._candado = threading.Lock()
         self._llamadas: dict[str, deque] = {}
 
@@ -482,12 +600,19 @@ class _Limite:
             cola = self._llamadas.setdefault(tenant, deque())
             while cola and ahora - cola[0] > 60:
                 cola.popleft()
-            if len(cola) >= LLAMADAS_POR_MINUTO:
-                raise Limite("Se hicieron muchas llamadas a APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
+            if len(cola) >= self._tope():
+                raise Limite(self._mensaje)
             cola.append(ahora)
 
 
-limite = _Limite()
+#: Las consultas del motor de reglas (el lienzo con sus ejemplos y cada ejecución) tienen su propio tope, más holgado que el de las pruebas: una
+#: ejecución puede hacer varias y no debe quedarse sin ellas porque alguien estuvo probando. Las de la Búsqueda, también: preguntar no debe detener un proceso.
+CONSULTAS_POR_MINUTO = 120
+limite = _Limite(lambda: LLAMADAS_POR_MINUTO, "Se hicieron muchas llamadas a APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
+limite_consultas = _Limite(
+    lambda: CONSULTAS_POR_MINUTO, "Los procesos consultaron demasiadas veces las APIs externas en el último minuto. Espera un momento e intenta de nuevo."
+)
+limite_busqueda = _Limite(lambda: config.BUSQUEDA_CONECTOR_POR_MINUTO, "La Búsqueda llegó a su tope de llamadas por minuto a los conectores.")
 
 
 def _url_permitida(url: str) -> tuple[str, str, int]:
@@ -939,7 +1064,7 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
 # ── El registro (SQL) ───────────────────────────────────────────────────────
 
 _COLUMNAS = (
-    "publicId, tenant, name, description, baseUrl, specTitle, operationsJson, authType, authName, authTokenUrl, authScopes, "
+    "publicId, tenant, name, description, baseUrl, specTitle, operationsJson, searchOperationsJson, authType, authName, authTokenUrl, authScopes, "
     "CASE WHEN authSecretEncrypted IS NULL THEN 0 ELSE 1 END AS conSecreto, createdAt, updatedAt, lastTestAt, lastTestOk, lastTestStatus"
 )
 
@@ -956,6 +1081,7 @@ def _publica(f: dict, spec: str | None = None) -> dict:
         "urlBase": f["baseUrl"],
         "titulo": f["specTitle"] or "",
         "operaciones": json.loads(f["operationsJson"] or "[]"),
+        "busqueda": [o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")],  # las que puede usar la Búsqueda (NEX-659)
         "auth": {
             "tipo": f["authType"],
             "nombre": f["authName"] or "",  # en OAuth2, siempre vacío: el client id va cifrado con el secret
@@ -976,7 +1102,7 @@ def _publica(f: dict, spec: str | None = None) -> dict:
 def _fila(cur: pyodbc.Cursor, tenant: str, identificador: str, completa: bool = False) -> dict | None:
     if not _RE_ID.match(identificador or ""):
         return None
-    extra = ", specText, authSecretEncrypted" if completa else ""
+    extra = ", specText, authSecretEncrypted, learnedFieldsJson" if completa else ""
     cur.execute(f"SELECT connectorId, {_COLUMNAS}{extra} FROM nexus.connectors WHERE tenant = ? AND publicId = ?", tenant, identificador)
     return tablas.una(cur)
 
@@ -1034,8 +1160,10 @@ def _url_base(texto: Any, sugerida: str) -> str:
     return url
 
 
-def _operaciones(spec: str, elegidas: Any) -> tuple[list[dict], dict]:
-    analisis = analizar_spec(spec)
+def _operaciones(spec: str, elegidas: Any) -> tuple[list[dict], dict, Callable[[str], list[dict]]]:
+    """Las operaciones elegidas, el análisis de la especificación y una función que dice qué datos declara cada una."""
+    doc = _cargar_spec(spec)
+    analisis, crudas = _analizar(doc)
     por_id = {o["id"]: o for o in analisis["operaciones"]}
     ids = list(dict.fromkeys(str(x).strip() for x in (elegidas if isinstance(elegidas, list) else []) if str(x).strip()))
     if not ids:
@@ -1043,7 +1171,7 @@ def _operaciones(spec: str, elegidas: Any) -> tuple[list[dict], dict]:
     desconocidas = [i for i in ids if i not in por_id]
     if desconocidas:
         raise Invalido(f"Estas operaciones no están en la especificación: {', '.join(desconocidas[:5])}.")
-    return [por_id[i] for i in ids], analisis
+    return [por_id[i] for i in ids], analisis, lambda i: _datos_declarados(doc, crudas[i])
 
 
 class _Auth(NamedTuple):
@@ -1170,7 +1298,7 @@ def crear(tenant: str, actor: str, datos: dict) -> dict:
     nombre = _nombre(datos.get("nombre"))
     descripcion = _descripcion(datos.get("descripcion"))
     spec = datos.get("spec") if isinstance(datos.get("spec"), str) else ""
-    ops, analisis = _operaciones(spec, datos.get("operaciones"))
+    ops, analisis, _ = _operaciones(spec, datos.get("operaciones"))
     url = _url_base(datos.get("urlBase"), analisis["urlBaseSugerida"])
     auth = _auth(datos["auth"] if isinstance(datos.get("auth"), dict) else {}, None)
     identificador = _nuevo_id()
@@ -1201,22 +1329,27 @@ def actualizar(tenant: str, actor: str, identificador: str, cambios: dict) -> tu
             descripcion = _descripcion(cambios["descripcion"]) if "descripcion" in cambios else actual["description"]
             spec = cambios["spec"] if isinstance(cambios.get("spec"), str) and cambios["spec"].strip() else actual["specText"]
             elegidas = cambios["operaciones"] if "operaciones" in cambios else [o["id"] for o in json.loads(actual["operationsJson"])]
-            ops, analisis = _operaciones(spec, elegidas)
+            ops, analisis, datos_de = _operaciones(spec, elegidas)
             url = _url_base(cambios["urlBase"], analisis["urlBaseSugerida"]) if "urlBase" in cambios else actual["baseUrl"]
             previa = _auth_guardada(actual)
             auth = _auth(cambios["auth"], previa) if isinstance(cambios.get("auth"), dict) else previa
+            # Lo que ya no se expone tampoco lo usa la Búsqueda, y qué trae cada operación se vuelve a leer de la especificación (NEX-659).
+            en_busqueda = [o["id"] for o in json.loads(actual["searchOperationsJson"] or "[]")]
+            siguen = [o["id"] for o in ops if o["id"] in en_busqueda]
+            aprendidos = {k: v for k, v in json.loads(actual["learnedFieldsJson"] or "{}").items() if k in {o["id"] for o in ops}}
             campos = [c for c, antes, despues in (
                 ("nombre", actual["name"], nombre), ("descripcion", actual["description"], descripcion), ("urlBase", actual["baseUrl"], url),
                 ("spec", actual["specText"], spec.strip()), ("operaciones", json.loads(actual["operationsJson"]), ops),
+                ("busqueda", set(en_busqueda), set(siguen)),
                 ("auth", previa._replace(cifrado=None), auth._replace(cifrado=None)),
                 ("credencial", previa.cifrado, auth.cifrado or previa.cifrado),  # cifrar dos veces lo mismo da distinto: cambió si se escribió
             ) if antes != despues]
             cur.execute(
                 "UPDATE nexus.connectors SET name = ?, description = ?, baseUrl = ?, specText = ?, specTitle = ?, operationsJson = ?, authType = ?, "
-                "authName = ?, authSecretEncrypted = ?, authTokenUrl = ?, authScopes = ?, updatedBy = ?, updatedAt = sysutcdatetime() "
-                "WHERE connectorId = ?",
-                nombre, descripcion, url, spec.strip(), analisis["titulo"] or None, json.dumps(ops, ensure_ascii=False), *auth, actor,
-                actual["connectorId"],
+                "authName = ?, authSecretEncrypted = ?, authTokenUrl = ?, authScopes = ?, searchOperationsJson = ?, learnedFieldsJson = ?, updatedBy = ?, "
+                "updatedAt = sysutcdatetime() WHERE connectorId = ?",
+                nombre, descripcion, url, spec.strip(), analisis["titulo"] or None, json.dumps(ops, ensure_ascii=False), *auth,
+                _en_busqueda([{"id": i, "datos": datos_de(i)} for i in siguen]), json.dumps(aprendidos, ensure_ascii=False) if aprendidos else None, actor, actual["connectorId"],
             )
     except pyodbc.IntegrityError as exc:
         if _es_nombre_repetido(exc):
@@ -1259,34 +1392,21 @@ def probar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) 
     if not operacion:
         raise Invalido("Esa operación no está expuesta en este conector.")
     limite.tomar(tenant)
-    resultado = _llamar(f, operacion, argumentos, "prueba")
+    resultado = _llamar(f, operacion, argumentos, "prueba", con_json=True)
+    datos = _datos_aprendidos(resultado.pop("json", None)) if resultado["ok"] else []
     if resultado["url"] is not None:
         with tablas.transaccion() as cur:
             cur.execute(
                 "UPDATE nexus.connectors SET lastTestAt = sysutcdatetime(), lastTestOk = ?, lastTestStatus = ? WHERE connectorId = ?",
                 bool(resultado["ok"]), resultado["estatus"], f["connectorId"],
             )
+            if datos:  # así la Búsqueda sabe qué trae aunque la especificación no lo declare
+                cur.execute("SELECT learnedFieldsJson FROM nexus.connectors WITH (UPDLOCK) WHERE connectorId = ?", f["connectorId"])
+                previos = cur.fetchone()
+                if previos:
+                    aprendidos = {**json.loads(previos[0] or "{}"), operacion["id"]: datos}
+                    cur.execute("UPDATE nexus.connectors SET learnedFieldsJson = ? WHERE connectorId = ?", json.dumps(aprendidos, ensure_ascii=False), f["connectorId"])
     return resultado, {"id": identificador, "nombre": f["name"], "operacion": operacion["id"]}
-
-
-#: Las consultas del motor de reglas (el lienzo con sus ejemplos y cada ejecución) tienen su propio tope, más holgado que el de las pruebas: una
-#: ejecución puede hacer varias y no debe quedarse sin ellas porque alguien estuvo probando.
-CONSULTAS_POR_MINUTO = 120
-
-
-class _LimiteDeConsultas(_Limite):
-    def tomar(self, tenant: str) -> None:
-        ahora = time.monotonic()
-        with self._candado:
-            cola = self._llamadas.setdefault(tenant, deque())
-            while cola and ahora - cola[0] > 60:
-                cola.popleft()
-            if len(cola) >= CONSULTAS_POR_MINUTO:
-                raise Limite("Los procesos consultaron demasiadas veces las APIs externas en el último minuto. Espera un momento e intenta de nuevo.")
-            cola.append(ahora)
-
-
-limite_consultas = _LimiteDeConsultas()
 
 
 def consultar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) -> dict:
@@ -1304,3 +1424,108 @@ def consultar(tenant: str, identificador: str, operacion_id: Any, argumentos: An
     if resultado.get("json") is not None:
         resultado.pop("cuerpo", None)  # ya va interpretada: no se manda dos veces
     return {**resultado, "conector": f["name"]}
+
+
+# ── Lo que puede usar la Búsqueda (NEX-659) ─────────────────────────────────
+
+#: Cuántas operaciones puede usar la Búsqueda en una organización: todas se le cuentan al modelo en cada pregunta.
+MAX_EN_BUSQUEDA = 20
+
+
+def _en_busqueda(operaciones: list[dict]) -> str | None:
+    """`searchOperationsJson`: de cada una, su id y los datos que se sabe que trae (sin lo que viene vacío: pueden ser cientos)."""
+    if not operaciones:
+        return None
+    return json.dumps([{"id": o["id"], "datos": [{k: v for k, v in d.items() if v} for d in o["datos"]]} for o in operaciones], ensure_ascii=False)
+
+
+def _conocidos(declarados: list[dict], aprendidos: list[dict]) -> list[dict]:
+    """Los datos de una operación: los que declara la especificación y, de los que trajo una prueba, los que no declara."""
+    ya = {d["campo"] for d in declarados}
+    return [*declarados, *(d for d in aprendidos if d["campo"] not in ya)][:MAX_DECLARADOS]
+
+
+def _panel(f: dict) -> dict:
+    """Las operaciones del conector, si la Búsqueda las puede usar y qué datos se sabe que trae cada una."""
+    ops = json.loads(f["operationsJson"])
+    datos_de = _operaciones(f["specText"], [o["id"] for o in ops])[2]
+    permitidas = {o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")}
+    aprendidos = json.loads(f["learnedFieldsJson"] or "{}")
+    return {
+        "operaciones": [
+            {"id": o["id"], "resumen": o["resumen"], "ruta": o["ruta"], "permitida": o["id"] in permitidas,
+             "datos": _conocidos(datos_de(o["id"]), aprendidos.get(o["id"], []))}
+            for o in ops
+        ],
+        "topes": {"porPregunta": config.BUSQUEDA_CONECTOR_POR_PREGUNTA, "porMinuto": config.BUSQUEDA_CONECTOR_POR_MINUTO},
+    }
+
+
+def _completo(tenant: str, identificador: str) -> dict:
+    with tablas.lectura() as cur:
+        f = _fila(cur, tenant, identificador, completa=True)
+    if not f:
+        raise NoEncontrado("Ese conector no existe.")
+    return f
+
+
+def panel_de_busqueda(tenant: str, identificador: str) -> dict:
+    """Para elegir qué operaciones del conector puede usar la Búsqueda: `{operaciones: [{id, resumen, ruta, permitida, datos}], topes}`. Una sin `datos`
+    todavía no se puede elegir: ni la especificación los declara ni se ha probado."""
+    return _panel(_completo(tenant, identificador))
+
+
+def permitir_en_busqueda(tenant: str, actor: str, identificador: str, elegidas: list[str]) -> tuple[dict, dict]:
+    """Deja que la Búsqueda use esas operaciones del conector, y solo esas. Devuelve `(panel, {nombre, cambio})`."""
+    f = _completo(tenant, identificador)
+    panel = _panel(f)
+    desconocidas = [i for i in elegidas if i not in {o["id"] for o in panel["operaciones"]}]
+    if desconocidas:
+        raise Invalido(f"Esta operación no está expuesta en el conector: {', '.join(desconocidas[:5])}.")
+    for o in panel["operaciones"]:
+        o["permitida"] = o["id"] in elegidas
+        if o["permitida"] and not o["datos"]:
+            raise Invalido(f"Todavía no se sabe qué datos trae «{o['resumen'] or o['id']}»: la especificación no lo dice. Pruébala una vez y vuelve a intentarlo.")
+    permitidas = [o for o in panel["operaciones"] if o["permitida"]]
+    with tablas.transaccion() as cur:
+        # Con candado en los de toda la organización: el tope es entre todos.
+        cur.execute("SELECT publicId, searchOperationsJson FROM nexus.connectors WITH (UPDLOCK, HOLDLOCK) WHERE tenant = ?", tenant)
+        en_otros = sum(len(json.loads(x["searchOperationsJson"] or "[]")) for x in tablas.filas(cur) if x["publicId"] != identificador)
+        if len(permitidas) + en_otros > MAX_EN_BUSQUEDA:
+            raise Invalido(f"La Búsqueda puede usar hasta {MAX_EN_BUSQUEDA} operaciones entre todos los conectores de la organización.")
+        cur.execute(
+            "UPDATE nexus.connectors SET searchOperationsJson = ?, updatedBy = ?, updatedAt = sysutcdatetime() WHERE connectorId = ?",
+            _en_busqueda(permitidas), actor, f["connectorId"],
+        )
+    return panel, {"nombre": f["name"], "cambio": {o["id"] for o in permitidas} != {o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")}}
+
+
+def operaciones_en_busqueda(tenant: str) -> list[dict]:
+    """Lo que la Búsqueda de la organización puede consultar: `[{conectorId, conector, id, titulo, descripcion, parametros, datos}]`."""
+    with tablas.lectura() as cur:
+        cur.execute(
+            "SELECT publicId, name, operationsJson, searchOperationsJson, learnedFieldsJson FROM nexus.connectors "
+            "WHERE tenant = ? AND searchOperationsJson IS NOT NULL ORDER BY connectorId", tenant,
+        )
+        conectores = tablas.filas(cur)
+    salida = []
+    for f in conectores:
+        expuestas = {o["id"]: o for o in json.loads(f["operationsJson"])}
+        aprendidos = json.loads(f["learnedFieldsJson"] or "{}")
+        salida += [
+            {"conectorId": f["publicId"], "conector": f["name"], "id": o["id"], "titulo": o["resumen"] or o["id"], "descripcion": o["descripcion"],
+             "parametros": o["parametros"], "datos": _conocidos(permitida["datos"], aprendidos.get(o["id"], []))}
+            for permitida in json.loads(f["searchOperationsJson"]) if (o := expuestas.get(permitida["id"]))
+        ]
+    return salida
+
+
+def para_la_busqueda(tenant: str, identificador: str, operacion_id: str) -> Callable[[dict], dict]:
+    """La operación, lista para que la Búsqueda la llame varias veces (y desde varios hilos): recibe los parámetros y devuelve lo de `ejecutar`, con
+    `json`. Cada llamada queda en la bitácora de uso; el tope por minuto (`limite_busqueda`) lo toma quien llama."""
+    with tablas.lectura() as cur:
+        f = _fila(cur, tenant, identificador, completa=True)
+    if not f or operacion_id not in {o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")}:
+        raise NoEncontrado("La Búsqueda ya no puede usar esa operación.")
+    operacion = next(o for o in json.loads(f["operationsJson"]) if o["id"] == operacion_id)
+    return lambda argumentos: _llamar(f, operacion, argumentos, "busqueda", con_json=True)
