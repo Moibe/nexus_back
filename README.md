@@ -1915,7 +1915,7 @@ vacía (una base nueva, o el SQL Server desechable de las pruebas). Tiene guarda
 base ya tiene el esquema. No incluye usuarios ni permisos (del DBA).
 
 **Cómo se agrega una migración:** (1) `python -m migraciones nueva "..."` y se escribe el SQL (lotes separados por una línea `GO`); (2) se prueba contra un SQL
-Server desechable con `verificar_migraciones_sql.py` (necesita Docker); (3) `aplicar` en dev, luego en staging, luego en producción, de a una y revisando el
+Server desechable (necesita Docker): `pruebas_sql.preparar` las aplica todas en orden, así que basta la prueba que use lo nuevo; (3) `aplicar` en dev, luego en staging, luego en producción, de a una y revisando el
 archivo antes; (4) un cambio de esquema en la base real que no esté en un archivo es un error: la prueba del círculo (`generar(leer_catalogo(base))` contra una
 base construida desde cero con los archivos) lo detecta.
 
@@ -2101,7 +2101,7 @@ creada del esquema `nexus`, y que un id repetido no se cuela ni escribiendo SQL 
 
 **Verificación:** `verificar_corredor.py`, `verificar_linea_base.py` y `verificar_health_esquema.py` (sin base, rápidas) y `verificar_migraciones_sql.py` (SQL Server de verdad en un contenedor:
 aplica la línea base a una base vacía y comprueba el círculo completo, la simulación que no deja nada, la transacción por migración, la cadena, `marcar`, el candado
-y que los procedimientos congelados funcionan con los permisos de `usrNexus`).
+y que los procedimientos congelados funcionan con los permisos de `usrNexus`; trabaja solo con la `0001`, las demás las corre cada prueba que usa la base).
 
 ### Usuarios en SQL: ya no queda ningún registro en JSONL (migración `0014`, 2026-11-11)
 

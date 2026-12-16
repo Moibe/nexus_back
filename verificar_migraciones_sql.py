@@ -153,6 +153,9 @@ def contar(base: str, sql: str):
 
 
 M1 = descubrir()[0]
+# Esta prueba es del corredor y de la línea base: trabaja como si la carpeta solo tuviera la 0001. De la 0002 en adelante las aplica `pruebas_sql.preparar` en cada
+# prueba que usa la base; aquí no correrían, porque piden lo que el DBA agregó después (el esquema `consulta`).
+corredor.descubrir = lambda carpeta=None: [M1]
 env = carpeta_env / "ddl.env"
 env.write_text(f"SQLSERVER_HOST=127.0.0.1\nSQLSERVER_PORT={PUERTO}\nSQLSERVER_USER=usrNexusDDL\nSQLSERVER_PASSWORD={DDL}\nSQLSERVER_DRIVER={DRIVER}\n", encoding="utf-8")
 os.environ["NEXUS_DDL_ENV"] = str(env)
