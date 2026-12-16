@@ -19,7 +19,9 @@ lo rechaza. Lo que se prueba:
   cabecera o en el cuerpo, según el servidor; qué dice la prueba cuando no se consigue; qué pasa al editar;
 - que la credencial no salga por un costado: en una respuesta que la repite, en una redirección ni en el log del servidor;
 - permisos y aislamiento: un Viewer recibe 403; otra organización no ve ni toca el conector (404 y CROSS_TENANT_ACCESS);
-- la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo).
+- la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo);
+- lo que ve Nexus Monitor (NEX-661): cada llamada deja un renglón sin sus parámetros, con de dónde vino y cómo terminó; las de 7 y 30 días, también las
+  de un conector ya borrado; y nunca la credencial, ni siquiera si va en la ruta de la URL base.
 """
 
 import base64
@@ -32,8 +34,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urlsplit
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -51,6 +55,7 @@ import pruebas_sql  # noqa: E402
 
 BASE = pruebas_sql.preparar("nexus-conectores", 14345)
 
+import pyodbc  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
 
 os.environ["WEBHOOKS_CLAVE_CIFRADO"] = Fernet.generate_key().decode()
@@ -59,7 +64,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import app  # noqa: E402
 import config  # noqa: E402
-from servicios import auditoria, auth, usuarios  # noqa: E402
+from servicios import auditoria, auth, conectores_uso, usuarios  # noqa: E402
 from servicios import conectores as servicio  # noqa: E402
 
 config.WEBHOOKS_CLAVE_CIFRADO = os.environ["WEBHOOKS_CLAVE_CIFRADO"]
@@ -763,6 +768,121 @@ acciones = {e["accion"] for e in eventos}
 rev("la bitácora tiene alta, edición, prueba y borrado", acciones == {"CONNECTOR_CREATED", "CONNECTOR_UPDATED", "CONNECTOR_DELETED", "CONNECTOR_TESTED"}, acciones)
 editado = [e for e in eventos if e["accion"] == "CONNECTOR_UPDATED" and "credencial" in (e.get("campos") or [])]
 rev("una edición con credencial nueva dice «credencial», sin su valor", editado and SECRETO not in json.dumps(eventos), editado[:1])
+
+titulo("8 · lo que ve Nexus Monitor: qué conectores tiene cada organización y cómo les va")
+sql = BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor()
+ORG_C, _ = crear_organizacion(bearer_super, "Gama", "gala@ejemplo.com", "Rumbo-Sereno-Gris-49!")
+SECRETO_B = "clave-" + secrets.token_hex(8)
+EN_LA_RUTA = "bot" + secrets.token_hex(10)  # hay APIs que llevan la credencial en la ruta
+RFC = "XAXX010101000"
+
+
+def alta_b(nombre: str, **cambio) -> str:
+    r = c.post("/conectores/", json={"tenant": ORG_B, "nombre": nombre, "spec": SPEC, "operaciones": ["clima_de_ciudad", "lista", "no_existe"], **cambio}, headers=cab(b_admin))
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def llamar_b(identificador: str, operacion: str, como: str = "consultar", **parametros):
+    return c.post(f"/conectores/{identificador}/{como}", json={"tenant": ORG_B, "operacion": operacion, "parametros": parametros}, headers=cab(b_admin))
+
+
+def anotadas(identificador: str) -> list[tuple]:
+    return [tuple(f) for f in sql.execute("SELECT origin, outcome, httpStatus, operation FROM nexus.connectorCalls WHERE connectorPublicId = ? ORDER BY callId", identificador)]
+
+
+def monitor() -> dict:
+    r = c.get("/monitor-conectores/", headers=cab())
+    assert r.status_code == 200, r.text
+    return {**r.json(), "texto": r.text}
+
+
+def de_b(p: dict) -> dict[str, dict]:
+    return {x["nombre"]: x for o in p["organizaciones"] if o["guid"] == ORG_B for x in o["conectores"]}
+
+
+SALDOS = alta_b("Saldos", auth={"tipo": "header", "nombre": "X-Llave-Rara", "secreto": SECRETO_B})
+AVISOS = alta_b("Avisos", urlBase=f"{API}/{EN_LA_RUTA}")
+INTERNO = alta_b("Interno", urlBase="https://172.10.30.15/api")
+BANCO = alta_b("Banco", spec=json.dumps(SPEC_OAUTH), operaciones=["saldo"], auth={**OAUTH, "secreto": "este-no-es-el-secret"})
+alta_b("Sin usar")
+llamar_b(SALDOS, "lista", "probar")
+llamar_b(SALDOS, "no_existe", "probar")
+llamar_b(SALDOS, "clima_de_ciudad", "probar")
+llamar_b(SALDOS, "borrar", "probar")
+rev("una prueba que contestó y una con 404 dejan su renglón; sin el parámetro obligatorio o con una operación no expuesta no se llamó a nadie y no hay",
+    anotadas(SALDOS) == [("prueba", "ok", 200, "lista"), ("prueba", "error", 404, "no_existe")], anotadas(SALDOS))
+[llamar_b(SALDOS, "clima_de_ciudad", ciudad=RFC) for _ in range(3)]
+rev("lo que consulta el motor de reglas queda como «proceso»", anotadas(SALDOS)[2:] == [("proceso", "ok", 200, "clima_de_ciudad")] * 3, anotadas(SALDOS))
+servicio.limite_consultas._llamadas[ORG_B] = deque([time.monotonic()] * servicio.CONSULTAS_POR_MINUTO)
+r = llamar_b(SALDOS, "lista")
+rev("la que frena el tope por minuto tampoco es una llamada", r.status_code == 429 and len(anotadas(SALDOS)) == 5, r.text)
+servicio.limite_consultas._llamadas.clear()
+llamar_b(AVISOS, "lista")
+llamar_b(INTERNO, "lista")
+llamar_b(BANCO, "saldo")
+rev("una dirección a la que no se le puede hablar es «sin respuesta» y un token que no se consigue, «sin token»: sin código",
+    anotadas(INTERNO) == [("proceso", "sin_respuesta", None, "lista")] and anotadas(BANCO) == [("proceso", "sin_token", None, "saldo")], (anotadas(INTERNO), anotadas(BANCO)))
+buena, config.WEBHOOKS_CLAVE_CIFRADO = config.WEBHOOKS_CLAVE_CIFRADO, Fernet.generate_key().decode()
+r = llamar_b(SALDOS, "lista")
+config.WEBHOOKS_CLAVE_CIFRADO = buena
+rev("si el servidor ya no puede descifrar la credencial, también queda (la llamada no salió, pero el conector no sirve)",
+    r.status_code == 503 and anotadas(SALDOS)[5:] == [("proceso", "sin_credencial", None, "lista")], (r.text, anotadas(SALDOS)))
+buenas, conectores_uso.tablas = conectores_uso.tablas, SimpleNamespace()
+r = llamar_b(SALDOS, "lista")
+conectores_uso.tablas = buenas
+rev("si no se puede anotar, la llamada sale igual", r.status_code == 200 and r.json()["ok"] and len(anotadas(SALDOS)) == 6, r.text)
+columnas = {f[0] for f in sql.execute("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('nexus.connectorCalls')")}
+rev("el renglón no tiene dónde guardar los parámetros, la dirección ni la respuesta",
+    columnas == {"callId", "tenant", "connectorPublicId", "connectorName", "operation", "origin", "outcome", "httpStatus", "durationMs", "createdAt"}, columnas)
+for que, valores in (("un «ok» sin código", ("prueba", "ok", None, None)), ("un origen inventado", ("otro", "ok", 200, 5)), ("«sin respuesta» con código", ("prueba", "sin_respuesta", 200, 5))):
+    try:
+        sql.execute("INSERT INTO nexus.connectorCalls (tenant, connectorPublicId, connectorName, operation, origin, outcome, httpStatus, durationMs) "
+                    "VALUES (?, ?, 'x', 'x', ?, ?, ?, ?)", ORG_B, SALDOS, *valores)
+        rev(f"la base rechaza {que}", False, "pasó")
+    except pyodbc.IntegrityError:
+        rev(f"la base rechaza {que}", True)
+
+p = monitor()
+b = de_b(p)
+rev("Monitor: cada organización con sus conectores, también el que nadie ha usado; la que no tiene ninguno no sale",
+    sorted(b) == ["Avisos", "Banco", "Interno", "Saldos", "Sin usar"] and [o["nombre"] for o in p["organizaciones"] if o["guid"] == ORG_B] == ["Beta"]
+    and ORG_C not in {o["guid"] for o in p["organizaciones"]}, p["texto"][:500])
+x = b["Saldos"]
+rev("…de «Saldos»: 6 llamadas y 2 fallidas, de dónde vinieron y por qué fallaron",
+    x["en7"] == x["en30"] == {"llamadas": 6, "fallidas": 2} and x["porOrigen"] == {"prueba": 2, "proceso": 4, "busqueda": 0}
+    and sorted(map(lambda f: (f["motivo"], f["estatus"], f["veces"]), x["fallas"]), key=str) == [("error", 404, 1), ("sin_credencial", None, 1)]
+    and isinstance(x["msPromedio"], int) and x["ultimaEn"] and x["borrado"] is False, x)
+rev("…a qué servidor le habla, con qué tipo de autenticación y cuántas operaciones expone",
+    (x["servidor"], x["autenticacion"], x["operaciones"]) == (API.removeprefix("http://"), "header", 3) and b["Banco"]["autenticacion"] == "oauth2" and b["Banco"]["operaciones"] == 1, x)
+rev("…«Sin usar» en ceros, sin fecha ni promedio", b["Sin usar"]["en30"] == {"llamadas": 0, "fallidas": 0} and b["Sin usar"]["ultimaEn"] is None and b["Sin usar"]["msPromedio"] is None, b["Sin usar"])
+suma = {k: sum(v["en30"][k] for v in b.values()) for k in ("llamadas", "fallidas")}
+org = next(o for o in p["organizaciones"] if o["guid"] == ORG_B)
+todas = sql.execute("SELECT COUNT(*), SUM(CASE WHEN outcome <> 'ok' THEN 1 ELSE 0 END) FROM nexus.connectorCalls").fetchone()
+rev("…las sumas de la organización y los totales cuadran con la bitácora", org["en30"] == suma == {"llamadas": 9, "fallidas": 5} and p["totales"]["en30"] == {"llamadas": todas[0], "fallidas": todas[1]}
+    and p["totales"]["conectores"] == sql.execute("SELECT COUNT(*) FROM nexus.connectors").fetchone()[0] and p["totales"]["organizaciones"] == len(p["organizaciones"]), (org["en30"], suma, p["totales"], tuple(todas)))
+rev("…nunca la credencial (ni la que va en la ruta de la URL base), ni el client id, ni el nombre de la cabecera, ni un parámetro",
+    not any(t in p["texto"] for t in (SECRETO_B, EN_LA_RUTA, Autorizacion.cliente, "X-Llave-Rara", "este-no-es-el-secret", RFC)), p["texto"][:300])
+rev("…y desde cuándo se cuenta: el día en que esta base recibió la 0037",
+    p["cuentaDesde"] == sql.execute("SELECT aplicadaEn FROM nexus.schemaMigrations WHERE version = 37").fetchone()[0].strftime("%Y-%m-%dT%H:%M:%SZ"), p["cuentaDesde"])
+sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -8, createdAt) WHERE connectorPublicId = ? AND origin = 'proceso' AND outcome = 'ok'", SALDOS)
+x = de_b(monitor())["Saldos"]
+rev("las de hace 8 días cuentan en los 30 pero no en los 7", x["en7"] == {"llamadas": 3, "fallidas": 2} and x["en30"] == {"llamadas": 6, "fallidas": 2}, x)
+sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -31, createdAt) WHERE connectorPublicId = ? AND outcome = 'error'", SALDOS)
+x = de_b(monitor())["Saldos"]
+rev("…y las de hace 31, en ninguno", x["en7"] == {"llamadas": 2, "fallidas": 1} and x["en30"] == {"llamadas": 5, "fallidas": 1} and [f["motivo"] for f in x["fallas"]] == ["sin_credencial"], x)
+c.put(f"/conectores/{AVISOS}", json={"tenant": ORG_B, "nombre": "Avisos nuevos"}, headers=cab(b_admin))
+llamar_b(AVISOS, "lista")
+rev("uno renombrado sale con su nombre de ahora y todas sus llamadas", de_b(monitor()).get("Avisos nuevos", {}).get("en30") == {"llamadas": 2, "fallidas": 2}, sorted(de_b(monitor())))
+c.delete(f"/conectores/{AVISOS}", params={"tenant": ORG_B}, headers=cab(b_admin))
+p = monitor()
+x = de_b(p).get("Avisos nuevos", {})
+rev("uno borrado sigue saliendo mientras tenga llamadas en los 30 días, marcado y con el último nombre que tuvo; ya no cuenta como conector",
+    x.get("borrado") is True and x["en30"] == {"llamadas": 2, "fallidas": 2} and x["servidor"] is None and x["operaciones"] is None
+    and p["totales"]["conectores"] == sql.execute("SELECT COUNT(*) FROM nexus.connectors").fetchone()[0], x)
+sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -31, createdAt) WHERE connectorPublicId = ?", AVISOS)
+rev("…y después ya no", "Avisos nuevos" not in de_b(monitor()))
+rev("sin la llave de servicio: 401", c.get("/monitor-conectores/").status_code == 401)
 
 servidor.shutdown()
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

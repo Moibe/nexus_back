@@ -53,6 +53,8 @@ hacia loopback y con `WEBHOOKS_PERMITIR_LOCAL`, que es de desarrollo. Las respue
 
 Además, `limite` deja 30 llamadas salientes por minuto por organización (descargas y pruebas juntas): el servidor no debe servir de relevo de
 ráfagas hacia terceros. Vive en memoria: con un solo proceso uvicorn alcanza. Conseguir el token de OAuth2 es parte de la llamada y no cuenta aparte.
+
+Cada llamada deja un renglón, sin sus parámetros, para ver en Nexus Monitor cómo le va a cada conector: ver `servicios/conectores_uso.py`.
 """
 
 from __future__ import annotations
@@ -78,7 +80,7 @@ from cryptography.fernet import Fernet, InvalidToken
 import config
 from db import tablas
 from logging_config import llamada_reservada
-from servicios import entrega_webhooks
+from servicios import conectores_uso, entrega_webhooks
 
 logger = logging.getLogger(__name__)
 
@@ -1235,6 +1237,18 @@ def borrar(tenant: str, identificador: str) -> dict:
     return {"id": identificador, "nombre": f["name"]}
 
 
+def _llamar(fila: dict, operacion: dict, argumentos: Any, origen: str, con_json: bool = False) -> dict:
+    """`ejecutar`, y su renglón en la bitácora de uso. Si faltaba un parámetro no se llamó a nadie (`url` viene vacía) y no hay nada que anotar."""
+    try:
+        resultado = ejecutar(fila, operacion, argumentos if isinstance(argumentos, dict) else {}, con_json)
+    except SinCifrado:
+        conectores_uso.anotar(fila, operacion["id"], origen, None)
+        raise
+    if resultado["url"] is not None:
+        conectores_uso.anotar(fila, operacion["id"], origen, resultado)
+    return resultado
+
+
 def probar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) -> tuple[dict, dict]:
     """Llama a una operación expuesta del conector y anota cómo salió. Devuelve `(resultado, conector)` (el conector, para la bitácora)."""
     with tablas.lectura() as cur:
@@ -1245,8 +1259,8 @@ def probar(tenant: str, identificador: str, operacion_id: Any, argumentos: Any) 
     if not operacion:
         raise Invalido("Esa operación no está expuesta en este conector.")
     limite.tomar(tenant)
-    resultado = ejecutar(f, operacion, argumentos if isinstance(argumentos, dict) else {})
-    if resultado["estatus"] is not None or resultado["url"] is not None:
+    resultado = _llamar(f, operacion, argumentos, "prueba")
+    if resultado["url"] is not None:
         with tablas.transaccion() as cur:
             cur.execute(
                 "UPDATE nexus.connectors SET lastTestAt = sysutcdatetime(), lastTestOk = ?, lastTestStatus = ? WHERE connectorId = ?",
@@ -1286,7 +1300,7 @@ def consultar(tenant: str, identificador: str, operacion_id: Any, argumentos: An
     if not operacion:
         raise Invalido(f"La operación ya no está expuesta en el conector «{f['name']}».")
     limite_consultas.tomar(tenant)
-    resultado = ejecutar(f, operacion, argumentos if isinstance(argumentos, dict) else {}, con_json=True)
+    resultado = _llamar(f, operacion, argumentos, "proceso", con_json=True)
     if resultado.get("json") is not None:
         resultado.pop("cuerpo", None)  # ya va interpretada: no se manda dos veces
     return {**resultado, "conector": f["name"]}

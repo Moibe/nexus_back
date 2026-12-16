@@ -569,6 +569,16 @@ app.include_router(
     dependencies=[Depends(exigir_llave)],
 )
 
+# Los conectores de cada organización y cómo les va (NEX-661), para la sección «Conectores» de Nexus Monitor. Solo llave de servicio; nunca la credencial.
+from routers.conectores_monitor import router as conectores_monitor_router  # noqa: E402
+
+app.include_router(
+    conectores_monitor_router,
+    prefix="/monitor-conectores",
+    tags=["Nexus Monitor"],
+    dependencies=[Depends(exigir_llave)],
+)
+
 # Archivos SÍ se registra siempre, a diferencia de Documentos: no depende de la
 # base, solo del almacén. Si `ALMACEN_RUTA` está vacía el endpoint responde un
 # 503 que NOMBRA la variable que falta — más útil que esconder la ruta y dejar
