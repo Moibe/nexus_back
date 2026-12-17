@@ -13,7 +13,7 @@ lo rechaza. Lo que se prueba:
   aprenden de una respuesta, de los que solo se guardan nombres y tipos (lo demás de la Búsqueda está en `verificar_busqueda_conectores.py`);
 - la guarda: http hacia fuera, una IP privada, la red 172.10.x.x de CSI, loopback sin el permiso de desarrollo, usuario en la URL, un certificado que no firmó
   ninguna autoridad conocida;
-- la ruta: alta (con y sin credencial), listado, detalle, edición (conserva la credencial si no se manda, la pide si cambia el tipo), nombre
+- la ruta: alta (con y sin credencial), listado, detalle, edición (conserva la credencial si no se manda, la pide si cambia el tipo o si la URL base pasa a otro servidor), nombre
   repetido 409, borrado; la credencial NUNCA sale en una respuesta ni en la bitácora y en la base va cifrada;
 - probar: parámetros de ruta, consulta (también arreglos repetidos o con comas) y cabecera; la credencial llega a la API por cabecera, por consulta
   (tapada en la URL que se enseña) o basic; obligatorios que faltan; un 404 de la API; una redirección no se sigue; la última prueba queda anotada;
@@ -23,6 +23,8 @@ lo rechaza. Lo que se prueba:
 - que la credencial no salga por un costado: en una respuesta que la repite, en una redirección ni en el log del servidor;
 - permisos y aislamiento: un Viewer recibe 403; otra organización no ve ni toca el conector (404 y CROSS_TENANT_ACCESS);
 - la descarga de una especificación por URL (y que una URL que devuelve HTML se rechaza con su motivo);
+- los límites de las llamadas (NEX-657): hasta 3 redirecciones al descargar, respuestas de hasta 1 MB, 15 segundos de espera, y 30 pruebas y descargas
+  (juntas) y 120 consultas de procesos por minuto, por organización;
 - lo que ve Nexus Monitor (NEX-661): cada llamada deja un renglón sin sus parámetros, con de dónde vino y cómo terminó; las de 7 y 30 días, también las
   de un conector ya borrado; y nunca la credencial, ni siquiera si va en la ruta de la URL base.
 """
@@ -216,6 +218,19 @@ class Api(BaseHTTPRequestHandler):
             self.end_headers()
         elif partes.path == "/openapi.json":
             self._texto(200, json.dumps(SPEC_31), "application/json")
+        elif partes.path.startswith("/salto/"):  # /salto/3 redirige tres veces antes de entregar la especificación
+            faltan = int(partes.path.rsplit("/", 1)[1])
+            self.send_response(302)
+            self.send_header("Location", f"{API}/salto/{faltan - 1}" if faltan > 1 else API + "/openapi.json")
+            self.end_headers()
+        elif partes.path == "/salto-interno":
+            self.send_response(302)
+            self.send_header("Location", "https://172.10.30.15/openapi.json")
+            self.end_headers()
+        elif partes.path.startswith("/v1/clima-pesado/"):
+            self._texto(200, "x" * int(partes.path.rsplit("/", 1)[1]), "text/plain")
+        elif partes.path == "/v1/callada":  # acepta la conexión y no contesta
+            time.sleep(1.5)
         elif partes.path == "/docs":
             self._texto(200, "<!doctype html><html><body>docs</body></html>", "text/html")
         else:
@@ -499,6 +514,44 @@ rev("cambiar el tipo de credencial sin mandar la nueva: 400 (la de antes no sirv
 r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "nombre": "Interna"}, headers=cab(a_admin))
 rev("renombrarlo como otro que ya existe: 409", r.status_code == 409, r.text)
 
+# La credencial es de UN servidor (NEX-654): con otra URL base no se conserva, o bastaría con apuntarla a un servidor propio y «Probar» para leerla.
+
+
+def conector_en_base(identificador: str) -> tuple:
+    return tuple(BASE["conectar"]("sa", BASE["sa"], BASE["base"]).cursor().execute(
+        "SELECT baseUrl, authType, authName, authSecretEncrypted FROM nexus.connectors WHERE publicId = ?", identificador).fetchone())
+
+
+OTRO = "https://otro.ejemplo.com/v1"
+antes = conector_en_base(ID)
+for que, cambio in (
+    ("otro dominio, sin mandar la autenticación", {"urlBase": OTRO}),
+    ("otro dominio, con la autenticación y la credencial vacía", {"urlBase": OTRO, "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": ""}}),
+    ("otro dominio, con otro nombre de cabecera", {"urlBase": OTRO, "auth": {"tipo": "header", "nombre": "X-Otra"}}),
+    ("otro puerto del mismo equipo", {"urlBase": "http://127.0.0.1:9/v1"}),
+    ("un dominio que solo empieza igual", {"urlBase": API.replace("127.0.0.1", "127.0.0.1.ejemplo.com").replace("http://", "https://") + "/v1"}),
+):
+    r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, **cambio}, headers=cab(a_admin))
+    rev(f"URL base a {que}: 400, pide otra vez la credencial y no cambia nada", r.status_code == 400 and "otro servidor" in r.json()["detail"]
+        and "credencial" in r.json()["detail"] and SECRETO not in r.text and conector_en_base(ID) == antes, (r.text, conector_en_base(ID)[0]))
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": API + "/v1/otra"}, headers=cab(a_admin))
+rev("…otra ruta del mismo servidor sí la conserva", r.status_code == 200 and conector_en_base(ID) == (API + "/v1/otra", *antes[1:]), r.text[:200])
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": OTRO, "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": "la-de-otro"}}, headers=cab(a_admin))
+rev("…y escribiéndola, sí se puede cambiar de servidor: queda la nueva", r.status_code == 200 and r.json()["urlBase"] == OTRO
+    and Fernet(config.WEBHOOKS_CLAVE_CIFRADO.encode()).decrypt(conector_en_base(ID)[3].encode()).decode() == "la-de-otro", r.text[:200])
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": API + "/v1", "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": SECRETO}}, headers=cab(a_admin))
+rev("…de vuelta a la API de la prueba", r.status_code == 200 and r.json()["urlBase"] == API + "/v1", r.text[:200])
+for tipo, nombre in (("query", "api_key"), ("basic", "ana")):
+    c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": tipo, "nombre": nombre, "secreto": SECRETO}}, headers=cab(a_admin))
+    antes = conector_en_base(ID)
+    r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": OTRO, "auth": {"tipo": tipo, "nombre": nombre}}, headers=cab(a_admin))
+    rev(f"…igual con «{tipo}»", r.status_code == 400 and "otro servidor" in r.json()["detail"] and conector_en_base(ID) == antes, r.text)
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": OTRO, "auth": {"tipo": "none"}}, headers=cab(a_admin))
+rev("…al quitar la autenticación no pide nada: la credencial se borra", r.status_code == 200 and conector_en_base(ID) == (OTRO, "none", None, None), r.text[:200])
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": "https://tercero.ejemplo.com"}, headers=cab(a_admin))
+rev("…ni cuando no hay credencial", r.status_code == 200, r.text[:200])
+r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "urlBase": API + "/v1", "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": SECRETO}}, headers=cab(a_admin))
+
 titulo("4 · probar una operación")
 recibidas.clear()
 r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "San José", "unidades": "f", "X-Idioma": "es"}}, headers=cab(a_admin))
@@ -531,7 +584,7 @@ r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "query", 
 c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_admin))
 r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {"id": "9"}}, headers=cab(a_admin))
 rev("credencial en la consulta: llega a la API y en la URL que se enseña va tapada",
-    recibidas[-1]["consulta"].get("api_key") == [SECRETO] and SECRETO not in r.text and "api_key=%E2%80%A2" in r.json()["url"], (recibidas[-1], r.json().get("url")))
+    recibidas[-1]["consulta"].get("api_key") == [SECRETO] and SECRETO not in r.text and r.json()["url"].endswith("?id=9&api_key=••••"), (recibidas[-1], r.json().get("url")))
 r = c.put(f"/conectores/{ID}", json={"tenant": ORG_A, "auth": {"tipo": "basic", "nombre": "ana", "secreto": SECRETO}}, headers=cab(a_admin))
 c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_admin))
 esperado = "Basic " + base64.b64encode(f"ana:{SECRETO}".encode()).decode()
@@ -769,6 +822,10 @@ rev("llevar la dirección del token a OTRO servidor pide escribir otra vez el cl
     r.status_code == 400 and "otro servidor" in r.json()["detail"] and en_la_base(ID_O)[3] == API + "/oauth/v2/token" and len(Autorizacion.pedidos) == antes_de, r.text)
 r = editar(urlToken=f"http://127.0.0.1:{PUERTO_CERRADO}/token", secreto="otro-secret")
 rev("…y con el secret solo, también el client id", r.status_code == 400 and "client id" in r.json()["detail"], r.text)
+base_o = conector_en_base(ID_O)
+r = c.put(f"/conectores/{ID_O}", json={"tenant": ORG_A, "urlBase": "https://otro.ejemplo.com/v1"}, headers=cab(a_admin))
+rev("llevar la URL base a otro servidor también los pide: allá viajaría el token", r.status_code == 400 and "otro servidor" in r.json()["detail"]
+    and "client id y el secret" in r.json()["detail"] and conector_en_base(ID_O) == base_o, r.text)
 r = editar(nombre="otro-cliente")
 rev("cambiar el client id sin su secret: 400", r.status_code == 400 and "secret" in r.json()["detail"], r.text)
 viejo, Autorizacion.secreto = Autorizacion.secreto, "Nuevo-" + secrets.token_hex(10)
@@ -833,6 +890,51 @@ r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/docs"},
 rev("una URL que devuelve HTML: 422 con el consejo de /openapi.json", r.status_code == 422 and "openapi.json" in r.json()["detail"], r.text)
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": "https://10.1.2.3/openapi.json"}, headers=cab(a_admin))
 rev("una URL interna: 422 por la guarda", r.status_code == 422 and "interna" in r.json()["detail"], r.text)
+
+titulo("5b · los límites de las llamadas (NEX-657)")
+
+
+def analizar_url(ruta: str, tenant: str = ORG_A, bearer: str | None = None):
+    return c.post("/conectores/analizar", json={"tenant": tenant, "url": API + ruta}, headers=cab(bearer or a_admin))
+
+
+servicio.limite._llamadas.clear()
+r = analizar_url("/salto/3")
+rev("al descargar sigue hasta 3 redirecciones", r.status_code == 200 and r.json()["titulo"] == "Clima de prueba", r.text[:200])
+r = analizar_url("/salto/4")
+rev("…con 4 se detiene y lo dice", r.status_code >= 400 and "redirige demasiadas veces" in r.json()["detail"], r.text)
+r = analizar_url("/salto-interno")
+rev("…y cada una pasa por la guarda: una que lleva a la red de CSI no se sigue", r.status_code >= 400 and "interna" in r.json()["detail"], r.text)
+grande = servicio._pedir(f"{API}/v1/clima-pesado/{servicio.MAX_BYTES_RESPUESTA + 5000}")
+justa = servicio._pedir(f"{API}/v1/clima-pesado/{servicio.MAX_BYTES_RESPUESTA}")
+rev("una respuesta se lee hasta 1 MB y se marca recortada; la que mide justo 1 MB va completa", servicio.MAX_BYTES_RESPUESTA == 1024 * 1024
+    and len(grande["cuerpo"]) == servicio.MAX_BYTES_RESPUESTA and grande["recortado"] and len(justa["cuerpo"]) == servicio.MAX_BYTES_RESPUESTA and not justa["recortado"],
+    (len(grande["cuerpo"]), grande["recortado"], justa["recortado"]))
+espera, servicio.TIMEOUT_S = servicio.TIMEOUT_S, 0.5
+try:
+    servicio._pedir(API + "/v1/callada")
+    dicho = "contestó"
+except servicio.Rechazo as exc:
+    dicho = str(exc)
+servicio.TIMEOUT_S = espera
+rev("a una API que no contesta se le esperan 15 segundos (aquí, medio) y se dice", espera == 15 and "no respondió en 0.5 segundos" in dicho, (espera, dicho))
+
+servicio.limite._llamadas.clear()
+servicio.limite_consultas._llamadas.clear()
+LISTA = {"tenant": ORG_A, "operacion": "lista", "parametros": {}}
+recibidas.clear()
+codigos = [analizar_url("/openapi.json").status_code for _ in range(10)] + [
+    c.post(f"/conectores/{ID}/probar", json=LISTA, headers=cab(a_admin)).status_code for _ in range(20)]
+rev("30 llamadas en un minuto, entre descargas y pruebas, salen", codigos == [200] * 30 and len(recibidas) == 30, (codigos, len(recibidas)))
+r, r2 = c.post(f"/conectores/{ID}/probar", json=LISTA, headers=cab(a_admin)), analizar_url("/openapi.json")
+rev("…la siguiente, de cualquiera de las dos, ya no sale: 429 y lo dice", r.status_code == r2.status_code == 429 and "último minuto" in r.json()["detail"] and len(recibidas) == 30, (r.text, r2.text))
+rev("…otra organización no se queda sin las suyas", analizar_url("/openapi.json", ORG_B, b_admin).status_code == 200)
+rev("…ni los procesos, que tienen su propio tope de 120", servicio.CONSULTAS_POR_MINUTO == 120 and c.post(f"/conectores/{ID}/consultar", json=LISTA, headers=cab(a_admin)).status_code == 200)
+servicio.limite_consultas._llamadas[ORG_A] = deque([time.monotonic()] * 119)
+codigos = [c.post(f"/conectores/{ID}/consultar", json=LISTA, headers=cab(a_admin)).status_code for _ in range(2)]
+rev("…la consulta 120 sale y la 121 no", codigos == [200, 429], codigos)
+servicio.limite._llamadas.clear()
+servicio.limite_consultas._llamadas.clear()
 
 titulo("6 · permisos y aislamiento")
 r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_viewer))
