@@ -1811,8 +1811,9 @@ def motivo_columna_vacia(pedidas: dict[str, list[str]], rutas: list[list]) -> st
     if not trozos:
         return None
     return (
-        "corrió, pero " + "; ".join(trozos) + ". Pide esas columnas así, que el WHERE no deje fuera esos renglones, y enseña `valor` si el número o la fecha no "
-        "se pudieron leer. Si son subcampos de un grupo que se repite, agrupa también por fila."
+        "corrió, pero " + "; ".join(trozos) + ". No filtres campo en el WHERE (deja fuera esos renglones): pide CADA dato, también el que ya salía, en su propia "
+        "columna, MAX(CASE WHEN campo … THEN valor END), y agrupa por documento y archivo, y además por fila si son subcampos de un grupo que se repite. Usa "
+        "valorNumero o valorFecha solo si el campo es número, moneda o fecha."
     )
 
 
