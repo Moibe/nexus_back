@@ -33,7 +33,9 @@ lista de casos marcados (`si`, `no`, `sin`, `alerta`). Una ejecución que termin
 Guardado, un proceso es su `nombre`, su `descripcion` y el dibujo: `nodos` y `aristas`. Es lo mismo que maneja el lienzo del
 front, así que el back lo trata como una caja y NO interpreta las reglas: no sabe qué es «igual» ni qué campo es de qué tipo
 (eso vive en el front, en `reglas.ts`, hasta que haya un motor que corra los procesos de verdad). Lo que SÍ comprueba es que el
-dibujo esté entero: ids de nodos únicos, cables que unen nodos que existen, números donde van números, y un tope de tamaño.
+dibujo esté entero: ids de nodos únicos, cables que unen nodos que existen, números donde van números, y un tope de tamaño. Con una
+excepción desde el 2026-12-17 (NEX-663): «Alguna fila coincide» se guarda solo si está bien conectada y sus columnas son del grupo que
+recibe, como exige el lienzo (ver el bloque «“Alguna fila coincide” bien conectada»).
 
 Lo demás que mande el cliente dentro de `datos` (la vista del lienzo, y desde el 2026-10-29 `activo`, que la lista de procesos del front usa
 para marcar un proceso activo o inactivo; ausente = activo) se conserva tal cual: el back no lo interpreta. El front DEPENDE de eso, y
@@ -75,7 +77,8 @@ import logging
 import math
 import re
 
-from servicios import procesos_sql
+from servicios import procesos_sql, tipos_documentales
+from servicios.tipos_documentales_comun import campos_como_los_lee_la_pantalla
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +122,19 @@ OPERADORES_CON_IGNORAR_ESCRITURA = frozenset({"igual", "fila_coincide"})
 #: «Alguna fila coincide» (NEX-651 «BS-26», 2026-12-10): el nombre de la columna del grupo con que se compara cada valor (`columnaB` para «Valor»,
 #: `columnaC` para «Y también»). Es el nombre del subcampo como está en la biblioteca; se guarda solo si se eligió.
 MAX_COLUMNA = 200
+#: Sus entradas (el `targetHandle` de un cable) y cómo se llaman en el lienzo (NEX-663).
+ENTRADAS_DE_FILA_COINCIDE = {"a": "Filas", "b": "Valor", "c": "Y también"}
+#: Los operadores que entregan un pasa / no pasa, que no le sirve a una entrada que pide un valor; los demás (Cantidad, Suma, las cuentas…) entregan un
+#: número. El catálogo es del front (`OPERADORES` en reglas.ts): uno que falte aquí se deja pasar.
+OPERADORES_DE_VEREDICTO = frozenset(
+    "igual distinto contiene parecido mayor mayor_igual menor menor_igual entre numeros_tolerancia antiguedad fechas_tolerancia "
+    "alguno fila_coincide todos unicos existe tiene_valor clabe y o no implica".split()
+)
+#: Los puntos por los que sale algo de un nodo (el `sourceHandle` de un cable): el valor de un valor fijo o de una consulta, lo que da una regla y el
+#: documento entero de un tipo. De un tipo documental sale además cada campo, por su nombre.
+SALIDA_VALOR = "valor"
+SALIDA_RESULTADO = "resultado"
+SALIDA_DOCUMENTO = "@documento"
 #: «Antigüedad contra hoy» (2026-11-10): pasa si la fecha tiene como máximo `maximo` días, meses o años (`unidad`) contados hasta hoy. Sin ellos, 3
 #: meses, como el lienzo (`MAXIMO_ANTIGUEDAD` y `UNIDAD_ANTIGUEDAD` en reglas.ts). La fecha de «hoy» con que se prueba en el lienzo NO se guarda: una
 #: ejecución usa la del día en que corre.
@@ -380,6 +396,140 @@ def _arista(a: object) -> dict:
     return limpia
 
 
+# ── «Alguna fila coincide» bien conectada (NEX-663, 2026-12-17) ──────────────────────────────────────────────────────────────────────────────
+#
+# El back guarda el dibujo sin interpretar las reglas: quien no deja conectar lo que no va es el lienzo (`motivoDeRechazo` en reglas.ts). Esta regla es la
+# excepción. Por API se podía guardar con un grupo en «Valor», un campo suelto en «Filas» o una columna que el grupo no tiene (QA, 2026-12-15), y con el
+# grupo en «Valor» la ejecución corría y respondía «No pasa» aunque el valor estuviera en las filas. Aquí se exige lo mismo que el lienzo, con dos cuidados:
+#
+#   · Lo que FALTA no es un error: sin cable o sin columna elegida se guarda, como siempre (Moibe, 2026-11-20: guardar aunque esté incompleto).
+#   · Lo que ya estaba guardado así no impide guardar. Si un campo cambió en la biblioteca DESPUÉS de armar el proceso, el lienzo lo señala y se arregla
+#     cuando se quiera; mientras, mover un nodo o desactivar el proceso desde la lista (que guarda el dibujo entero) tiene que seguir funcionando.
+
+
+def _es_fila_coincide(nodo: dict) -> bool:
+    return nodo["type"] == "operador" and nodo["data"].get("operador") == "fila_coincide"
+
+
+def _nombre_de_regla(nodo: dict) -> str:
+    """Como la llama el lienzo: su nombre propio o, sin él, «Alguna fila coincide #2»."""
+    if nodo["data"].get("nombre"):
+        return nodo["data"]["nombre"]
+    numero = re.match(r"^operador-(\d+)$", nodo["id"])
+    return f"Alguna fila coincide #{numero[1]}" if numero else "Alguna fila coincide"
+
+
+def _lo_que_da_un_campo(campos: list[dict], punto: str) -> tuple[str, str, list[str]]:
+    """Lo que sale por el punto `punto` de un tipo documental: su forma, cómo se dice y, si son las filas de un grupo, sus columnas. Espejo de `salidaDeCampo`
+    (reglas.ts): el nombre se compara completo, sin partirlo por el punto, porque un campo puede llamarse «no. de folio»."""
+    if punto == SALIDA_DOCUMENTO:
+        return "documento", "un documento entero", []
+    for campo in campos:
+        se_repite = campo["cardinalidad"] == "multiple"
+        dato = campo
+        if campo["tipoDato"] == "grupo":
+            if campo["nombre"] == punto:
+                if not se_repite:
+                    return "grupo", f"«{punto}», un grupo que no se repite", []
+                return "filas", f"el grupo «{punto}»", [s["nombre"] for s in campo["subcampos"] if s["tipoDato"]]
+            dato = next((s for s in campo["subcampos"] if f"{campo['nombre']}.{s['nombre']}" == punto), None)
+        elif campo["nombre"] != punto:
+            dato = None
+        if dato is None:
+            continue
+        if not dato["tipoDato"]:
+            return "otro", f"«{punto}», un tipo de dato que todavía no se puede usar en una regla", []
+        return ("lista", f"«{punto}», que trae varios valores", []) if se_repite else ("valor", f"«{punto}», que trae un solo valor", [])
+    return "otro", f"«{punto}», un campo que su tipo documental no tiene", []
+
+
+def _lo_que_llega(cable: dict, nodos: dict[str, dict], biblioteca: dict[str, list[dict]]) -> tuple[str | None, str, list[str]]:
+    """Lo que trae un cable, como `_lo_que_da_un_campo`. Espejo de `fuenteDeConexion` (reglas.ts). Con un tipo documental que ya no está en la biblioteca no
+    se puede saber (forma `None`): eso ya deja al proceso inactivo (`motivos_de_inactividad`) y no impide guardarlo."""
+    origen, punto = nodos[cable["source"]], cable["sourceHandle"] or ""
+    if origen["type"] == "tipo-documental":
+        campos = biblioteca.get(origen["data"]["tipoId"])
+        return (None, "", []) if campos is None else _lo_que_da_un_campo(campos, punto)
+    if origen["type"] == "operador":
+        suyo = SALIDA_RESULTADO
+        forma, dice = ("veredicto", "el pasa / no pasa de una regla") if origen["data"].get("operador") in OPERADORES_DE_VEREDICTO else ("valor", "el número de otra regla")
+    elif origen["type"] in ("constante", "consulta"):
+        suyo, forma = SALIDA_VALOR, "valor"
+        dice = "un valor fijo" if origen["type"] == "constante" else "el dato de una consulta"
+    else:
+        return "otro", "un nodo que no entrega nada", []
+    return (forma, dice, []) if punto == suyo else ("otro", f"un punto que no existe («{punto}»; el de ese nodo es «{suyo}»)", [])
+
+
+def _defectos_de_fila_coincide(proceso: dict, biblioteca: dict[str, list[dict]]) -> dict[tuple, str]:
+    """Lo mal conectado en los «Alguna fila coincide» de un proceso, como `{qué: mensaje}`. El «qué» no lleva el id del cable (el lienzo los renumera en
+    cada guardado): por él se reconoce lo que ya estaba guardado así."""
+    nodos = {n["id"]: n for n in proceso["nodos"]}
+    defectos: dict[tuple, str] = {}
+    for nodo in proceso["nodos"]:
+        if not _es_fila_coincide(nodo):
+            continue
+        regla = _nombre_de_regla(nodo)
+        origenes: dict[str, tuple] = {}
+        columnas: list[str] | None = None
+        for cable in proceso["aristas"]:
+            if cable["target"] != nodo["id"]:
+                continue
+            entrada, origen = cable["targetHandle"], (cable["source"], cable["sourceHandle"])
+            que = (nodo["id"], entrada, *origen)
+            rotulo = ENTRADAS_DE_FILA_COINCIDE.get(entrada)
+            if rotulo is None:
+                defectos[que] = f"«{regla}» no tiene una entrada «{entrada or ''}»: las suyas son «a» (Filas), «b» (Valor) y «c» (Y también)."
+                continue
+            if entrada in origenes:
+                defectos[que] = f"«{rotulo}» de «{regla}» tiene más de un cable y recibe uno solo."
+                continue
+            origenes[entrada] = origen
+            forma, dice, suyas = _lo_que_llega(cable, nodos, biblioteca)
+            if entrada == "a":
+                if forma == "filas":
+                    columnas = suyas
+                elif forma is not None:
+                    defectos[que] = f"«{rotulo}» de «{regla}» recibe un grupo que se repite, entero, y tiene conectado {dice}."
+            elif forma not in ("valor", None):
+                donde = "El grupo va en «Filas»; aquí conecta" if forma == "filas" else "Conecta"
+                defectos[que] = (
+                    f"«{rotulo}» de «{regla}» recibe un solo valor y tiene conectado {dice}. {donde} un campo que no se repita, un valor fijo o el dato de una consulta."
+                )
+        if "b" in origenes and origenes["b"] == origenes.get("c"):
+            defectos.setdefault((nodo["id"], "c", *origenes["c"]), f"«Valor» e «Y también» de «{regla}» tienen conectado lo mismo: no habría nada más que comparar.")
+        if columnas is None:
+            continue  # sin un grupo en «Filas» no hay con qué comparar las columnas elegidas
+        for llave, rotulo in (("columnaB", "Valor"), ("columnaC", "Y también")):
+            columna = nodo["data"].get(llave)
+            if columna and columna not in columnas:
+                defectos[(nodo["id"], llave, columna, *origenes["a"])] = (
+                    f"«{columna}» no es una columna del grupo «{origenes['a'][1]}». Para «{rotulo}» de «{regla}» elige una de las suyas: "
+                    + ", ".join(f"«{c}»" for c in columnas[:20])
+                    + ("…" if len(columnas) > 20 else ".")
+                )
+    return defectos
+
+
+def _exigir_fila_coincide_bien_conectada(tenant: str, proceso_id: str, limpio: dict) -> None:
+    """`ProcesoInvalido` si este guardado trae un «Alguna fila coincide» mal conectado, o con una columna que su grupo no tiene, que no estuviera ya guardado."""
+    reglas = {n["id"] for n in limpio["nodos"] if _es_fila_coincide(n)}
+    origenes = {a["source"] for a in limpio["aristas"] if a["target"] in reglas}
+    if not origenes:
+        return
+    usados = {n["data"]["tipoId"] for n in limpio["nodos"] if n["type"] == "tipo-documental" and n["id"] in origenes}
+    tipos = [t for t in (tipos_documentales.obtener(tenant, tipo_id) for tipo_id in usados) if t]
+    biblioteca = {t["id"]: campos_como_los_lee_la_pantalla(t["datos"].get("campos")) for t in tipos}
+    defectos = _defectos_de_fila_coincide(limpio, biblioteca)
+    if not defectos:
+        return
+    previo = procesos_sql.obtener(tenant, proceso_id)
+    de_antes = _defectos_de_fila_coincide(previo["datos"], biblioteca) if previo else {}
+    for que, mensaje in defectos.items():
+        if que not in de_antes:
+            raise ProcesoInvalido(mensaje)
+
+
 def _validar(proceso_id: str, datos: object) -> dict:
     if not isinstance(proceso_id, str) or not _RE_ID.match(proceso_id):
         raise ProcesoInvalido("El identificador del proceso no es válido.")
@@ -489,6 +639,7 @@ def guardar(tenant: str, proceso_id: str, datos: object, revision: int, por: str
     limpio = _validar(proceso_id, datos)
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
         raise ProcesoInvalido("La revisión no es válida.")
+    _exigir_fila_coincide_bien_conectada(tenant, proceso_id, limpio)
     nuevo, actual = procesos_sql.guardar(tenant, proceso_id, limpio, revision, por)
     return _sin_id(nuevo), _sin_id(actual) if actual else None
 

@@ -15,7 +15,10 @@ Lo que se prueba:
 - crear y borrar dejan rastro con quién; guardar a secas, no;
 - (2026-11-05) un proceso ya NO se liga a ningún tipo (se quitaron los expedientes virtuales): si un cliente viejo todavía manda
   `datos.tipoExpedienteVirtualId` —válido, inexistente o basura— se ignora (se guarda igual, sin él), no viaja al JSON guardado ni se devuelve, ni de lo que
-  el almacén traía guardado de antes; `resultado_conectado` sigue pidiendo el nodo, una regla y su punto «a».
+  el almacén traía guardado de antes; `resultado_conectado` sigue pidiendo el nodo, una regla y su punto «a»;
+- (2026-12-17, NEX-663) «Alguna fila coincide» se guarda solo bien conectada: con un grupo en «Valor», un campo suelto en «Filas» o una columna que el grupo
+  no tiene responde 400 y no guarda nada; lo que falta, y lo que ya estaba guardado cuando cambió la biblioteca, sí se guarda;
+- (NEX-641) la documentación de la API dice que los valores fijos van como texto, y su ejemplo se puede guardar tal cual.
 
 Con `--sql` corre LO MISMO contra SQL Server (migración `0005`, contenedor desechable de `pruebas_sql.py`); lo que lee el JSONL a mano se
 salta ahí.
@@ -648,6 +651,145 @@ try:
         mala = proceso(f"Consulta mala {que}")
         mala["nodos"].append(nodo_consulta({**completa, **cambio}))
         rev(f"se rechaza una consulta con {que}", guardar(a_admin, org_a, nuevo_id(), mala, 0).status_code == 400)
+
+    titulo("8g · «Alguna fila coincide» se guarda solo bien conectada (NEX-663, 2026-12-17)")
+
+    def campo_def(nombre: str, tipo_dato: str = "texto", varios: bool = False, columnas: tuple = ()) -> dict:
+        return {"nombre": nombre, "tipoDato": tipo_dato, "cardinalidad": "multiple" if varios else "unico", "subcampos": [{"nombre": n, "tipoDato": t} for n, t in columnas]}
+
+    def guardar_tipo(tipo_id: str, nombre: str, campos: list[dict], revision: int = 0, bearer: str = a_admin, tenant: str = org_a):
+        datos = {"nombre": nombre, "descripcion": "", "estado": "borrador", "campos": campos}
+        r = c.put(f"/tipos-documentales/{tipo_id}", json={"tenant": tenant, "revision": revision, "datos": datos}, headers=cab(bearer))
+        assert r.status_code == 200, r.text
+        return tipo_id
+
+    CAMPOS_AVISO = [
+        campo_def("Nombre del reclamante"),
+        campo_def("Parentesco del reclamante"),
+        campo_def("Teléfonos", varios=True),
+        campo_def("no. de folio"),
+        campo_def("Domicilio", "grupo", columnas=(("Calle", "texto"),)),
+    ]
+    COLUMNAS = (("Nombre completo", "texto"), ("Parentesco", "texto"), ("Porcentaje", "numero"))
+    aviso = guardar_tipo("tipo-" + uuid.uuid4().hex, "Formato de aviso", CAMPOS_AVISO)
+    anexo = guardar_tipo(
+        "tipo-" + uuid.uuid4().hex, "Anexo de beneficiarios", [campo_def("Beneficiario", "grupo", True, COLUMNAS), campo_def("Testigo", "grupo", True, (("Nombre", "texto"),))]
+    )
+
+    FILAS, VALOR, TAMBIEN = cable("t-anexo", "Beneficiario", "operador-1", "a"), cable("t-aviso", "Nombre del reclamante", "operador-1", "b"), cable("t-aviso", "Parentesco del reclamante", "operador-1", "c")
+
+    def de_filas(nombre: str, /, *cables: dict, nodos: tuple = (), **datos) -> dict:
+        """El proceso de NEX-651: ¿el reclamante está en los beneficiarios, con su parentesco? Con otros cables o columnas, si se piden."""
+        regla = nodo_op("operador-1", "fila_coincide")
+        regla["data"].update({"c": "", "columnaB": "Nombre completo", "columnaC": "Parentesco", **datos})
+        return {"nombre": nombre, "descripcion": "", "nodos": [nodo_tipo("t-aviso", aviso), nodo_tipo("t-anexo", anexo), regla, *nodos], "aristas": list(cables or (FILAS, VALOR, TAMBIEN))}
+
+    def en_el_servidor(proceso_id: str) -> dict | None:
+        return next((p for p in listar(a_admin, org_a).json()["procesos"] if p["id"] == proceso_id), None)
+
+    pf = nuevo_id()
+    r = guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios"), 0)
+    rev("bien conectada (grupo en «Filas», campos en «Valor» e «Y también», sus columnas) se crea", r.status_code == 200, r.text[:300])
+    r = guardar(a_admin, org_a, pf, {**de_filas("Reclamante en los beneficiarios"), "activo": False}, 1)
+    rev("…y se vuelve a guardar (CA2)", r.status_code == 200 and r.json()["revision"] == 2, r.text[:300])
+
+    grupo_en_valor = (FILAS, cable("t-anexo", "Beneficiario", "operador-1", "b"), TAMBIEN)
+    campo_en_filas = (cable("t-aviso", "Nombre del reclamante", "operador-1", "a"), VALOR, TAMBIEN)
+    fijo = {"id": "constante-1", "type": "constante", "position": {"x": 0, "y": 0}, "data": {"familia": "texto", "valor": "LUIS"}}
+    contar, otra = nodo_op("operador-2", "cantidad"), nodo_op("operador-3", "igual")
+    # (qué se guarda, sus cables —ninguno = los buenos—, los nodos de más, los datos de la regla, lo que tiene que decir el mensaje)
+    MALOS = (
+        ("el grupo en «Valor» (PUT 2 de QA)", grupo_en_valor, (), {}, ("«Valor» de «Alguna fila coincide #1» recibe un solo valor", "el grupo «Beneficiario»", "va en «Filas»")),
+        ("un campo suelto en «Filas» (PUT 3 de QA)", campo_en_filas, (), {}, ("«Filas» de «Alguna fila coincide #1» recibe un grupo que se repite", "«Nombre del reclamante»")),
+        ("una columna que no existe (PUT 4 de QA)", (), (), {"columnaB": "Columna que no existe"}, ("«Columna que no existe» no es una columna del grupo «Beneficiario»", "«Valor»", "«Nombre completo», «Parentesco», «Porcentaje».")),
+        ("una columna que no existe en «Y también»", (), (), {"columnaC": "Edad"}, ("«Edad» no es una columna", "«Y también»")),
+        ("una columna que no existe en «Y también», aunque no tenga cable", (FILAS, VALOR), (), {"columnaC": "Edad"}, ("«Edad» no es una columna",)),
+        ("una columna escrita distinto", (), (), {"columnaB": "nombre completo"}, ("«nombre completo» no es una columna",)),
+        ("el grupo en «Y también»", (FILAS, VALOR, cable("t-anexo", "Testigo", "operador-1", "c")), (), {}, ("«Y también»", "el grupo «Testigo»")),
+        ("una lista en «Valor»", (FILAS, cable("t-aviso", "Teléfonos", "operador-1", "b")), (), {}, ("«Valor»", "«Teléfonos», que trae varios valores")),
+        ("una columna del grupo en «Filas»", (cable("t-anexo", "Beneficiario.Parentesco", "operador-1", "a"), VALOR), (), {}, ("«Filas»", "«Beneficiario.Parentesco», que trae varios valores")),
+        ("un grupo que no se repite en «Filas»", (cable("t-aviso", "Domicilio", "operador-1", "a"), VALOR), (), {}, ("«Filas»", "un grupo que no se repite")),
+        ("un documento entero en «Valor»", (FILAS, cable("t-aviso", "@documento", "operador-1", "b")), (), {}, ("«Valor»", "un documento entero")),
+        ("un documento entero en «Filas»", (cable("t-anexo", "@documento", "operador-1", "a"), VALOR), (), {}, ("«Filas»", "un documento entero")),
+        ("un valor fijo en «Filas»", (cable("constante-1", "valor", "operador-1", "a"), VALOR), (fijo,), {}, ("«Filas»", "un valor fijo")),
+        ("el pasa / no pasa de otra regla en «Valor»", (FILAS, cable("operador-3", "resultado", "operador-1", "b")), (otra,), {}, ("«Valor»", "el pasa / no pasa de una regla")),
+        ("un campo que el tipo no tiene", (FILAS, cable("t-aviso", "CURP", "operador-1", "b")), (), {}, ("«CURP», un campo que su tipo documental no tiene",)),
+        ("un punto que un valor fijo no tiene", (FILAS, cable("constante-1", "resultado", "operador-1", "b")), (fijo,), {}, ("un punto que no existe («resultado»; el de ese nodo es «valor»)",)),
+        ("un cable a una entrada que no existe", (FILAS, VALOR, cable("t-aviso", "no. de folio", "operador-1", "d")), (), {}, ("no tiene una entrada «d»",)),
+        ("dos cables en «Valor»", (FILAS, VALOR, cable("t-aviso", "no. de folio", "operador-1", "b")), (), {}, ("«Valor»", "más de un cable")),
+        ("el mismo campo en «Valor» y en «Y también»", (FILAS, VALOR, cable("t-aviso", "Nombre del reclamante", "operador-1", "c")), (), {}, ("«Valor» e «Y también»", "lo mismo")),
+        ("una regla con nombre propio, mal conectada", grupo_en_valor, (), {"nombre": "V-03 Beneficiario"}, ("«Valor» de «V-03 Beneficiario»",)),
+    )
+    antes = en_el_servidor(pf)
+    for que, cables, nodos, datos, dice in MALOS:
+        r = guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios", *cables, nodos=nodos, **datos), 2)
+        detalle = r.json().get("detail") if r.status_code == 400 else r.text
+        rev(f"{que}: 400, y dice cuál es el problema", r.status_code == 400 and isinstance(detalle, str) and all(d in detalle for d in dice), f"{r.status_code} {str(detalle)[:300]}")
+    rev("…y ninguno de esos guardados tocó el proceso (misma revisión, mismo dibujo)", en_el_servidor(pf) == antes and antes["revision"] == 2, str(en_el_servidor(pf))[:200])
+    for que, cables, nodos, datos, _ in MALOS[:3]:
+        nuevo = nuevo_id()
+        r = guardar(a_admin, org_a, nuevo, de_filas(f"Nuevo con {que[:40]}", *cables, nodos=nodos, **datos), 0)
+        rev(f"crear un proceso con {que}: 400 y no se crea", r.status_code == 400 and en_el_servidor(nuevo) is None, r.text[:200])
+    rev("con una revisión vieja y mal conectada manda el 400 (lo que llegó no es guardable)", guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios", *grupo_en_valor), 1).status_code == 400)
+    rev("con una revisión vieja y bien conectada, el 409 de siempre", guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios"), 1).status_code == 409)
+
+    consulta = {"id": "consulta-1", "type": "consulta", "position": {"x": 0, "y": 0}, "data": {"conectorId": "", "operacionId": "", "parametros": [], "campo": "", "familia": "texto"}}
+    BUENOS = (
+        ("un valor fijo en «Valor»", (FILAS, cable("constante-1", "valor", "operador-1", "b")), (fijo,), {}),
+        ("el dato de una consulta en «Valor»", (FILAS, cable("consulta-1", "valor", "operador-1", "b")), (consulta,), {}),
+        ("el número de otra regla en «Valor»", (FILAS, cable("operador-2", "resultado", "operador-1", "b")), (contar,), {"columnaB": "Porcentaje"}),
+        ("el subcampo de un grupo que no se repite en «Valor»", (FILAS, cable("t-aviso", "Domicilio.Calle", "operador-1", "b")), (), {}),
+        ("un campo con un punto en su nombre («no. de folio»)", (FILAS, cable("t-aviso", "no. de folio", "operador-1", "b")), (), {}),
+        ("otro grupo, con su columna", (cable("t-anexo", "Testigo", "operador-1", "a"), VALOR), (), {"columnaB": "Nombre", "columnaC": ""}),
+        ("sin nada conectado", (cable("t-aviso", "no. de folio", "operador-3", "a"),), (otra,), {}),
+        ("solo el grupo conectado", (FILAS,), (), {}),
+        ("sin elegir columnas", (), (), {"columnaB": "", "columnaC": ""}),
+        ("con columnas elegidas y sin grupo todavía", (VALOR,), (), {"columnaB": "Lo que sea"}),
+    )
+    for que, cables, nodos, datos in BUENOS:
+        r = guardar(a_admin, org_a, nuevo_id(), de_filas(f"Bueno: {que}", *cables, nodos=nodos, **datos), 0)
+        rev(f"{que}: se guarda", r.status_code == 200, r.text[:300])
+    otro_operador = proceso("Otra regla con un grupo")
+    otro_operador["aristas"].append(cable("tipo-acta", "Lo que sea", "operador-1", "z"))
+    rev("las demás reglas se siguen guardando sin revisar sus cables", guardar(a_admin, org_a, nuevo_id(), otro_operador, 0).status_code == 200)
+
+    # La biblioteca cambia DESPUÉS de armar el proceso: «Nombre completo» pasa a llamarse «Nombre» y el reclamante, a traer varios valores.
+    guardar_tipo(anexo, "Anexo de beneficiarios", [campo_def("Beneficiario", "grupo", True, (("Nombre", "texto"), *COLUMNAS[1:]))], revision=1)
+    guardar_tipo(aviso, "Formato de aviso", [campo_def("Nombre del reclamante", varios=True), *CAMPOS_AVISO[1:]], revision=1)
+    r = guardar(a_admin, org_a, pf, {**en_el_servidor(pf)["datos"], "activo": True}, 2)
+    rev("si un campo cambió en la biblioteca, activar el proceso desde la lista (guarda el dibujo entero) sigue funcionando", r.status_code == 200 and r.json()["revision"] == 3, r.text[:300])
+    movido = {**en_el_servidor(pf)["datos"]}
+    movido["nodos"] = [{**n, "position": {"x": 5, "y": 5}} for n in movido["nodos"]]
+    movido["aristas"] = [{**a, "id": f"cable-{i}"} for i, a in enumerate(movido["aristas"])]
+    r = guardar(a_admin, org_a, pf, movido, 3)
+    rev("…y mover un nodo (con los cables renumerados), también", r.status_code == 200 and r.json()["revision"] == 4, r.text[:300])
+    r = guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios", columnaC="Edad"), 4)
+    rev("…pero agregarle otra columna que no existe, no", r.status_code == 400 and "«Edad»" in r.text, r.text[:300])
+    r = guardar(a_admin, org_a, nuevo_id(), de_filas("Nuevo con lo de antes"), 0)
+    rev("…y un proceso NUEVO con lo que ya no existe, tampoco", r.status_code == 400, r.text[:300])
+    r = guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios", FILAS, TAMBIEN, columnaB="Nombre"), 4)
+    rev("corregirlo se guarda", r.status_code == 200 and r.json()["revision"] == 5, r.text[:300])
+    r = guardar(a_admin, org_a, pf, de_filas("Reclamante en los beneficiarios"), 5)
+    rev("y ya corregido, volver a lo de antes es 400", r.status_code == 400, r.text[:300])
+
+    # Un tipo documental que ya no está en la biblioteca (o que es de otra organización) no se puede juzgar: deja al proceso inactivo, pero se guarda.
+    ajeno = guardar_tipo("tipo-" + uuid.uuid4().hex, "De otra organización", [campo_def("Beneficiario", "grupo", True, COLUMNAS)], bearer=b_admin, tenant=org_b)
+    for que, tipo_id in (("que no existe", "tipo-" + "0" * 32), ("de otra organización", ajeno)):
+        sin_tipo = de_filas(f"Con un tipo {que}", FILAS, TAMBIEN, columnaB="Lo que sea")
+        sin_tipo["nodos"][1]["data"]["tipoId"] = tipo_id
+        r = guardar(a_admin, org_a, nuevo_id(), sin_tipo, 0)
+        rev(f"con un tipo documental {que}: se guarda, y no dice nada de él", r.status_code == 200, r.text[:300])
+
+    titulo("8h · La documentación de la API: los valores fijos van como texto (NEX-641)")
+    api = c.get("/openapi-interno.json").json()
+    ruta_put = api["paths"]["/procesos/{proceso_id}"]["put"]
+    rev("«Crear o guardar un proceso» dice que los valores fijos van como texto, con un ejemplo de cada clase",
+        all(x in ruta_put["description"] for x in ("### Los valores fijos van como texto", '`"150000"`', '`"2026-01-31"`', '`"true"` o `"false"`')), ruta_put["description"][:300])
+    rev("…y cómo se conecta «Alguna fila coincide»", all(x in ruta_put["description"] for x in ("`fila_coincide`", "`columnaB`", "responde 400")))
+    ejemplo = api["components"]["schemas"][ruta_put["requestBody"]["content"]["application/json"]["schema"]["$ref"].split("/")[-1]]["examples"][0]
+    r = guardar(a_admin, org_a, nuevo_id(), ejemplo["datos"], ejemplo["revision"])
+    fijo_guardado = next((n["data"] for n in r.json()["datos"]["nodos"] if n["type"] == "constante"), None) if r.status_code == 200 else None
+    rev("el ejemplo de la documentación se guarda tal cual, con su valor fijo como texto", fijo_guardado == {"familia": "booleano", "valor": "true"}, r.text[:300])
 
     titulo("9 · Un proceso vacío y uno con cables a un punto sin nombre")
     p4 = nuevo_id()
