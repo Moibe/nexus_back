@@ -1161,11 +1161,30 @@ def _partes_de_la_consulta(mascara: str) -> tuple[list[tuple[int, int]], int] | 
     return list(zip(*bordes)), fin
 
 
+def _ramas_unidas(mascara: str) -> list[tuple[int, int]]:
+    """Dónde empieza y acaba cada consulta de una unión (`… UNION ALL …`) del nivel de fuera; si no hay unión, la consulta entera."""
+    hondo, desde, ramas = 0, 0, []
+    for m in re.finditer(r"[()]|\bUNION\b(?:\s+ALL\b)?", mascara, re.I):
+        if m.group(0) == "(":
+            hondo += 1
+        elif m.group(0) == ")":
+            hondo -= 1
+        elif hondo == 0:
+            ramas.append((desde, m.start()))
+            desde = m.end()
+    return [*ramas, (desde, len(mascara))]
+
+
 def columnas_de_dinero(sql: str, columnas: list[str], catalogo: list[dict]) -> list[int]:
     """Cuáles columnas de la respuesta son montos, para que la pantalla los escriba como dinero («$9,048.00», no «9,048»): las que salen de `valorNumero` de
     campos que la organización definió como Moneda (NEX-666 «INC-H03», 2026-12-16). El número viaja igual (se ordena, se grafica y se exporta como número);
-    esto solo dice cómo se lee. Ante la duda, ninguna: un número sin «$» se entiende; unas sesiones con «$», no."""
+    esto solo dice cómo se lee. Ante la duda, ninguna: un número sin «$» se entiende; unas sesiones con «$», no.
+
+    En una unión («el total de las facturas y el de los recibos, por tipo documental»), una columna es de montos si lo es en TODAS sus consultas."""
     mascara = _enmascarar(sql)
+    ramas = _ramas_unidas(mascara)
+    if len(ramas) > 1:
+        return sorted(set.intersection(*(set(columnas_de_dinero(sql[a:b], columnas, catalogo)) for a, b in ramas)))
     partes = _partes_de_la_consulta(mascara)
     if partes is None or len(partes[0]) > len(columnas):
         return []

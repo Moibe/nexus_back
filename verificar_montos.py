@@ -286,6 +286,11 @@ for que, sql, cuantas, esperado in (
     ("un número sin decir de qué campo", f"SELECT valorNumero FROM {V}", 1, []),
     ("SELECT *", f"SELECT * FROM {V} WHERE campo = 'importe_pagado'", 18, []),
     ("dos SELECT unidos", f"SELECT SUM(valorNumero) FROM {V} WHERE campo = 'importe_pagado' UNION ALL SELECT 1 FROM {V}", 1, []),
+    ("dos totales de moneda unidos, uno por tipo documental", f"SELECT 'Recibo' AS [Tipo documental], SUM(valorNumero) AS [Total] FROM {V} WHERE tipoDocumental = 'Recibo de pago de prima' AND campo = 'importe_pagado' UNION ALL SELECT 'Luz' AS [Tipo documental], SUM(valorNumero) AS [Total] FROM {V} WHERE tipoDocumental = 'Comprobante de domicilio' AND campo = 'total_a_pagar' ORDER BY [Total] DESC", 2, [1]),
+    ("…con UNION a secas y tres partes", " UNION ".join(f"SELECT '{n}' AS [Q], SUM(valorNumero) AS [T] FROM {V} WHERE campo = 'importe_pagado'" for n in "abc"), 2, [1]),
+    ("…la misma llave, moneda en un tipo y número en el otro: no", f"SELECT SUM(valorNumero) AS [T] FROM {V} WHERE tipoDocumental = 'Recibo de pago de prima' AND campo = 'total' UNION ALL SELECT SUM(valorNumero) FROM {V} WHERE tipoDocumental = 'Póliza' AND campo = 'total'", 1, []),
+    ("…un monto y unas sesiones en la misma columna: no", f"SELECT SUM(valorNumero) AS [T] FROM {V} WHERE campo = 'importe_pagado' UNION ALL SELECT SUM(valorNumero) FROM {V} WHERE campo = 'sesiones_asistidas'", 1, []),
+    ("…un UNION escrito dentro de un texto no parte nada", f"SELECT SUM(valorNumero) AS [T] FROM {V} WHERE campo = 'importe_pagado' AND archivo <> 'a UNION ALL b'", 1, [0]),
     ("sin documentos (solo el conector)", busqueda.busqueda_conectores.SIN_DOCUMENTOS, 2, []),
 ):
     sale = busqueda.columnas_de_dinero(sql, ["x"] * cuantas, CAT)
