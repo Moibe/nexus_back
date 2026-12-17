@@ -210,7 +210,13 @@ try:
     ejecutar(dev2, [M1, M2], accion="aplicar", confirmar=True)
     cambiada = migracion(2, "agrega_c", "CREATE TABLE c (id int, otra int);\nGO\n")
     rev("la misma versión con OTRA suma que la probada en dev: se niega", niega(lambda: ejecutar(staging2, [M1, cambiada], accion="aplicar", confirmar=True, anterior=dev2), "OTRA suma"))
-    rev("la cadena de las tres bases es dev → staging → prod, y dev es la primera", corredor.CADENA == {"IA_Nexus_Dev": None, "IA_Nexus_Staging": "IA_Nexus_Dev", "IA_Nexus": "IA_Nexus_Staging"})
+    rev("la cadena es dev → staging → prod, con Test también detrás de dev, y dev es la primera", corredor.CADENA == {"IA_Nexus_Dev": None, "IA_Nexus_Test": "IA_Nexus_Dev", "IA_Nexus_Staging": "IA_Nexus_Dev", "IA_Nexus": "IA_Nexus_Staging"})
+    prueba = BaseEnMemoria("IA_Nexus_Test")
+    dev3 = BaseEnMemoria("IA_Nexus_Dev")
+    rev("en Test, sin que esté en dev: se niega", niega(lambda: ejecutar(prueba, [M1], accion="aplicar", confirmar=True, anterior=dev3), "va primero ahí") and prueba.tabla == {})
+    ejecutar(dev3, [M1], accion="aplicar", confirmar=True)
+    ejecutar(prueba, [M1], accion="aplicar", confirmar=True, anterior=dev3)
+    rev("estando en dev, Test la EJECUTA (nació vacía: no se marca)", sorted(prueba.tabla) == [1] and len(prueba.ejecutados) == 2, str(prueba.ejecutados))
 
     titulo("11 · El candado de la base")
     class Ocupada(BaseEnMemoria):

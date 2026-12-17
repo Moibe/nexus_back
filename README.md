@@ -1886,8 +1886,8 @@ producción) y un registro JSONL de solo agregar en el almacén donde no (la lap
 ## Migraciones de la base (2026-10-28)
 
 Nexus **no usa stored procedures** (decisión del 2026-10-21): el esquema de SQL Server se versiona aquí, en `migraciones/NNNN_nombre.sql`, y lo aplica el
-corredor con el usuario de migraciones `usrNexusDDL` (NEX-491). Tres bases, una por ambiente: `IA_Nexus_Dev` (dev), `IA_Nexus_Staging` (staging) e
-`IA_Nexus` (producción); en el servidor cada back apunta a la suya con `SQLSERVER_DB` (ver `GET /health/db`, que dice a qué base habla).
+corredor con el usuario de migraciones `usrNexusDDL` (NEX-491). Una base por ambiente: `IA_Nexus_Dev` (dev), `IA_Nexus_Test` (test), `IA_Nexus_Staging`
+(staging) e `IA_Nexus` (producción); en el servidor cada back apunta a la suya con `SQLSERVER_DB` (ver `GET /health/db`, que dice a qué base habla).
 
 ```
 python -m migraciones estado  --base IA_Nexus_Dev
@@ -1897,10 +1897,10 @@ python -m migraciones marcar  --base IA_Nexus_Staging --version 1 --confirmar   
 python -m migraciones nueva   "agrega la tabla de tipos documentales"            # crea el siguiente archivo
 ```
 
-**Lo que protege** (el detalle y el porqué, en el encabezado de `migraciones/corredor.py`): `--base` es obligatorio y solo acepta esas tres; sin `--confirmar`
+**Lo que protege** (el detalle y el porqué, en el encabezado de `migraciones/corredor.py`): `--base` es obligatorio y solo acepta esas cuatro; sin `--confirmar`
 es una simulación que no deja ni la tabla de control; **cada migración corre en su propia transacción** (si la 3 falla, la 1 y la 2 quedan y la 3 no deja
 nada a medias, ni su DDL); **la cadena dev → staging → prod**: una migración solo entra a staging si ya está en dev con la MISMA suma de comprobación, y a
-producción si ya está en staging (no hay forma de saltársela); producción pide además `--produccion`; una migración aplicada **no se edita** (el corredor se
+producción si ya está en staging (no hay forma de saltársela); a Test también llega solo lo que ya está en dev, y staging todavía no espera a Test; producción pide además `--produccion`; una migración aplicada **no se edita** (el corredor se
 niega si su suma cambió: se corrige con otra); un candado de aplicación (`sp_getapplock`) impide dos corredores a la vez.
 
 **Las credenciales** salen de `~/.nexus-sql-ddl.env` (o de la ruta de `NEXUS_DDL_ENV`), con `SQLSERVER_HOST`, `SQLSERVER_PORT`, `SQLSERVER_USER=usrNexusDDL`,
@@ -1926,6 +1926,7 @@ tenga que acordarse. Si la migración falla, el `POST_BUILD` sale con error, el 
 
 ```
 dev      venv/bin/python -m migraciones aplicar --base IA_Nexus_Dev     --confirmar --esperar-env .env
+test     venv/bin/python -m migraciones aplicar --base IA_Nexus_Test    --confirmar --esperar-env .env
 staging  venv/bin/python -m migraciones aplicar --base IA_Nexus_Staging --confirmar --esperar-env .env
 prod     venv/bin/python -m migraciones aplicar --base IA_Nexus         --confirmar --produccion --esperar-env .env
 ```

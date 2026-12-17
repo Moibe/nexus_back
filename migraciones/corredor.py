@@ -19,14 +19,15 @@ anotada, y si el archivo cambia el corredor se niega. Se corrige con una migraci
 
 `nexus.schemaMigrations` (la crea el propio corredor, dentro de la transacción de la primera migración: una simulación no deja ni la tabla): versión, nombre, suma, cuándo, quién, `modo` (`ejecutada` o `marcada`) y cuánto tardó.
 `marcada` es para una base que ya tenía el esquema de antes de que existiera el corredor (la línea base 0001 se MARCA en IA_Nexus, IA_Nexus_Dev
-e IA_Nexus_Staging; solo se EJECUTA en una base vacía).
+e IA_Nexus_Staging; solo se EJECUTA en una base vacía, como nació IA_Nexus_Test).
 
 ## Las reglas que protegen
 
-- `--base` es obligatorio y solo acepta las tres bases de Nexus; el corredor comprueba que de verdad quedó conectado a esa (`DB_NAME()`).
+- `--base` es obligatorio y solo acepta las cuatro bases de Nexus; el corredor comprueba que de verdad quedó conectado a esa (`DB_NAME()`).
 - Sin `--confirmar` es una SIMULACIÓN: se ejecuta todo en una sola transacción y se deshace al final (el DDL de SQL Server es transaccional).
 - **La cadena dev → staging → prod:** una migración solo se aplica (o se marca) en `IA_Nexus_Staging` si ya está en `IA_Nexus_Dev` CON LA MISMA
   SUMA, y en `IA_Nexus` (producción) si ya está en staging. No hay forma de saltársela.
+  `IA_Nexus_Test` también recibe solo lo que ya está en dev, pero staging todavía NO espera a Test: ver `CADENA`.
 - Producción (`IA_Nexus`) pide además `--produccion` junto a `--confirmar`.
 - Cada migración corre en su PROPIA transacción: si la 3 falla, la 1 y la 2 quedan aplicadas y la 3 no deja nada a medias.
 - Un candado de aplicación (`sp_getapplock`) impide que dos corredores trabajen a la vez sobre la misma base.
@@ -48,8 +49,10 @@ from pathlib import Path
 from typing import Protocol
 
 CARPETA = Path(__file__).parent
-# Las tres bases de Nexus y, para cada una, la que tiene que ir ANTES en la cadena (`None` = la primera).
-CADENA: dict[str, str | None] = {"IA_Nexus_Dev": None, "IA_Nexus_Staging": "IA_Nexus_Dev", "IA_Nexus": "IA_Nexus_Staging"}
+# Las bases de Nexus y, para cada una, la que tiene que ir ANTES en la cadena (`None` = la primera). Test (2026-12-16) va en paralelo a staging:
+# las dos salen de dev. El día que staging se promueva desde la rama `test`, su anterior pasa a ser "IA_Nexus_Test"; hacerlo antes de que Test esté
+# funcionando detendría los deploys de staging.
+CADENA: dict[str, str | None] = {"IA_Nexus_Dev": None, "IA_Nexus_Test": "IA_Nexus_Dev", "IA_Nexus_Staging": "IA_Nexus_Dev", "IA_Nexus": "IA_Nexus_Staging"}
 PRODUCCION = "IA_Nexus"
 TABLA_CONTROL = "nexus.schemaMigrations"
 
@@ -171,7 +174,7 @@ def _exigir_cadena(destino: str, anterior: Base | None, objetivos: list[Migracio
     for m in objetivos:
         previa = en_anterior.get(m.version)
         if previa is None:
-            raise ErrorMigracion(f"La migración {m.archivo} no está aplicada en {anterior.nombre}: va primero ahí (dev → staging → prod) y se prueba antes de pasar a {destino}.")
+            raise ErrorMigracion(f"La migración {m.archivo} no está aplicada en {anterior.nombre}: va primero ahí (dev → test o staging → prod) y se prueba antes de pasar a {destino}.")
         if previa["suma"] != m.suma:
             raise ErrorMigracion(f"La migración {m.archivo} en {anterior.nombre} tiene OTRA suma que este archivo: no es la que se probó allá. Se corrige con una migración nueva, no editando la aplicada.")
 
