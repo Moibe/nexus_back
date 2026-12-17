@@ -1886,8 +1886,8 @@ producción) y un registro JSONL de solo agregar en el almacén donde no (la lap
 ## Migraciones de la base (2026-10-28)
 
 Nexus **no usa stored procedures** (decisión del 2026-10-21): el esquema de SQL Server se versiona aquí, en `migraciones/NNNN_nombre.sql`, y lo aplica el
-corredor con el usuario de migraciones `usrNexusDDL` (NEX-491). Tres bases, una por ambiente: `IA_Nexus_Dev` (dev), `IA_Nexus_Staging` (staging) e
-`IA_Nexus` (producción); en el servidor cada back apunta a la suya con `SQLSERVER_DB` (ver `GET /health/db`, que dice a qué base habla).
+corredor con el usuario de migraciones `usrNexusDDL` (NEX-491). Una base por ambiente: `IA_Nexus_Dev` (dev), `IA_Nexus_Test` (test), `IA_Nexus_Staging`
+(staging) e `IA_Nexus` (producción); en el servidor cada back apunta a la suya con `SQLSERVER_DB` (ver `GET /health/db`, que dice a qué base habla).
 
 ```
 python -m migraciones estado  --base IA_Nexus_Dev
@@ -1897,10 +1897,10 @@ python -m migraciones marcar  --base IA_Nexus_Staging --version 1 --confirmar   
 python -m migraciones nueva   "agrega la tabla de tipos documentales"            # crea el siguiente archivo
 ```
 
-**Lo que protege** (el detalle y el porqué, en el encabezado de `migraciones/corredor.py`): `--base` es obligatorio y solo acepta esas tres; sin `--confirmar`
+**Lo que protege** (el detalle y el porqué, en el encabezado de `migraciones/corredor.py`): `--base` es obligatorio y solo acepta esas cuatro; sin `--confirmar`
 es una simulación que no deja ni la tabla de control; **cada migración corre en su propia transacción** (si la 3 falla, la 1 y la 2 quedan y la 3 no deja
 nada a medias, ni su DDL); **la cadena dev → staging → prod**: una migración solo entra a staging si ya está en dev con la MISMA suma de comprobación, y a
-producción si ya está en staging (no hay forma de saltársela); producción pide además `--produccion`; una migración aplicada **no se edita** (el corredor se
+producción si ya está en staging (no hay forma de saltársela); a Test también llega solo lo que ya está en dev, y staging todavía no espera a Test; producción pide además `--produccion`; una migración aplicada **no se edita** (el corredor se
 niega si su suma cambió: se corrige con otra); un candado de aplicación (`sp_getapplock`) impide dos corredores a la vez.
 
 **Las credenciales** salen de `~/.nexus-sql-ddl.env` (o de la ruta de `NEXUS_DDL_ENV`), con `SQLSERVER_HOST`, `SQLSERVER_PORT`, `SQLSERVER_USER=usrNexusDDL`,
@@ -1926,6 +1926,7 @@ tenga que acordarse. Si la migración falla, el `POST_BUILD` sale con error, el 
 
 ```
 dev      venv/bin/python -m migraciones aplicar --base IA_Nexus_Dev     --confirmar --esperar-env .env
+test     venv/bin/python -m migraciones aplicar --base IA_Nexus_Test    --confirmar --esperar-env .env
 staging  venv/bin/python -m migraciones aplicar --base IA_Nexus_Staging --confirmar --esperar-env .env
 prod     venv/bin/python -m migraciones aplicar --base IA_Nexus         --confirmar --produccion --esperar-env .env
 ```
@@ -2323,7 +2324,7 @@ entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o e
 más y que entra, con su nombre, a la lista de valores finales de la corrida, y el **resultado** es la palabra con la que termina el proceso
 («Aprobado», «Certificado»…, la que la organización escriba) según la regla que se le conecte pase, no pase o no se pueda saber por falta de datos.
 Aquí solo se **guarda ese dibujo**: `servicios/procesos.py` y `routers/procesos.py`. El back **no interpreta las reglas**, solo comprueba que el
-dibujo esté entero; correrlas sobre un expediente con datos reales y guardar lo que salió es de [Ejecuciones](#ejecuciones-correr-un-proceso-sobre-un-expediente-y-su-historial-2026-11-03),
+dibujo esté entero (con una excepción, «Alguna fila coincide», más abajo); correrlas sobre un expediente con datos reales y guardar lo que salió es de [Ejecuciones](#ejecuciones-correr-un-proceso-sobre-un-expediente-y-su-historial-2026-11-03),
 más abajo. Desde el 2026-11-05 un proceso **ya no se liga a ningún tipo** (se quitaron los expedientes virtuales): corre sobre cualquier expediente de la organización y los
 tipos documentales que dibuja son la declaración de sus entradas. Si un cliente viejo todavía manda `datos.tipoExpedienteVirtualId`, el servidor lo **ignora** (se guarda el
 proceso, no el campo, y no falla) y nunca lo devuelve.
@@ -2342,16 +2343,26 @@ es 409; **dos personas editando lo mismo**: guardar exige la `revision` que se e
 **Qué es un proceso guardado:** `nombre` (hasta 200), `descripcion`, `nodos` y `aristas`. Cada nodo es `{id, type, position, data}`
 con `type` `tipo-documental` (`data.tipoId`), `operador` (`data.operador` y los valores de ejemplo `a` y `b`, de hasta 5000
 caracteres porque el ejemplo de una lista son varios renglones) o `constante` (`data.familia` —`texto`, `numero`, `fecha` o
-`booleano`— y `data.valor`, de hasta 500), `valor-final` (`data.nombre`, de hasta 80 y puede ir vacío, y el valor de ejemplo `data.a`) o
+`booleano`— y `data.valor`, **siempre como texto**: `"true"`, `"150000"`, `"2026-01-31"`; de hasta 500), `valor-final` (`data.nombre`, de hasta 80 y puede ir vacío, y el valor de ejemplo `data.a`) o
 `resultado-final` (`data.si`, `data.no` y `data.sin`: las tres palabras, de 1 a 60 caracteres cada una, para cuando la regla conectada pasa, no pasa
 o no se puede evaluar; **un proceso tiene a lo más un resultado**, y desde el 2026-11-03 el lienzo no deja guardar uno sin él; **el back no lo exige**,
 porque activar o desactivar un proceso desde la lista guarda el dibujo entero y no debe fallar en los de antes —un proceso sin Resultado (o con el
 Resultado sin ninguna regla conectada) se guarda, pero no se puede ejecutar: ver `resultado_conectado`—); cada cable, `{id,
 source, sourceHandle, target, targetHandle}`. Se rechazan con 400: un id que no sea `proceso-…`, un nodo de un tipo inventado o sin
 posición, posiciones que no son números o pasan de un millón, ids de nodo o de cable repetidos, un cable que une un nodo que no
-existe, más de un resultado, más de 300 nodos o 600 cables, y más de 1 MB. **Lo que se guarda sale limpio**: del nodo y del cable solo lo que el lienzo
+existe, más de un resultado, un valor fijo que no es texto, número ni sí/no (un número o un sí/no de JSON se guarda como su texto, NEX-641), más de 300
+nodos o 600 cables, y más de 1 MB. **Lo que se guarda sale limpio**: del nodo y del cable solo lo que el lienzo
 usa (la librería manda también medidas y banderas de selección); lo demás que mande la pantalla (por ejemplo la vista) se conserva
 en `datos`. `revision`, `creadoPor`, `creadoEn`, `modificadoPor`, `modificadoEn` y `tenant` los pone el servidor y no se pueden forzar.
+
+**«Alguna fila coincide» se guarda solo bien conectada (NEX-663, 2026-12-17).** Es la única regla cuyos cables revisa el back, con lo mismo que exige el
+lienzo: a «Filas» (`a`), un grupo que se repite, entero; a «Valor» (`b`) e «Y también» (`c`), un solo valor (un campo que no se repite, un valor fijo, el
+dato de una consulta o el número de otra regla); y `columnaB` y `columnaC`, columnas de ese grupo. Lo demás es 400 con el motivo. Antes se guardaba, y con
+el grupo en «Valor» la ejecución corría y respondía «No pasa» aunque el valor estuviera en las filas. Dos cosas NO son un error: lo que falta (un cable, una
+columna sin elegir), porque un proceso incompleto se puede guardar, y lo que ya estaba guardado así, porque un campo puede cambiar en la biblioteca después
+de armar el proceso y moverlo o desactivarlo tiene que seguir funcionando.
+
+Qué lleva un proceso, con un ejemplo que se puede mandar tal cual, está en la documentación de la API: `/docs-interno` › Procesos › `PUT /procesos/{id}`.
 
 **Auditoría.** Crear y borrar dejan `PROCESS_CREATED` y `PROCESS_DELETED` (quién, qué organización, `procesoId`, `nombre`); guardar a
 secas, no: mover un nodo o escribir un valor de ejemplo son muchos guardados y no cambian lo que el proceso ES. El rastro no lleva el
@@ -2367,7 +2378,8 @@ avisa a los procesos que lo usan (el lienzo muestra «Tipo documental no disponi
 ```
 
 Offline: crear, ver desde otra persona, 409 por revisión, aislamiento entre organizaciones, validación del dibujo, que lo guardado
-salga limpio, listas de ejemplo largas y valores fijos, auditoría y corte a media escritura. Se probó rompiendo 22 reglas del
+salga limpio, listas de ejemplo largas y valores fijos, «Alguna fila coincide» bien conectada, que el ejemplo de la documentación se pueda guardar,
+auditoría y corte a media escritura. Se probó rompiendo 22 reglas del
 servicio y del router a propósito: las 22 se detectan.
 
 ## Ejecuciones: correr un proceso sobre un expediente, y su historial (2026-11-03)

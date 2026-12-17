@@ -21,7 +21,8 @@ tipos, nunca lo que contestó la API.
 
 Se guarda CIFRADA con Fernet y la misma llave del servidor que cifra los secrets de los webhooks (`WEBHOOKS_CLAVE_CIFRADO`): una sola llave que
 cuidar y que ya está en los `.env` de los tres ambientes. Nunca sale del servidor —el front solo sabe si hay una— ni va a la bitácora. Al editar,
-no mandarla conserva la que había. Sin la llave del servidor no se puede dar de alta un conector CON credencial (`SinCifrado`, 503); uno sin
+no mandarla conserva la que había, pero solo para el MISMO servidor: si la URL base cambia a otro hay que volver a escribirla (NEX-654, 2026-12-17). Si
+no, bastaría con apuntar el conector a un servidor propio y «Probar» para leerla. Con OAuth2 igual, porque el token viaja a la URL base. Sin la llave del servidor no se puede dar de alta un conector CON credencial (`SinCifrado`, 503); uno sin
 autenticación, sí.
 
 Tampoco sale por un costado: si la API la repite en su respuesta, se tapa antes de enseñarla, y la dirección de la llamada no se escribe en el log del
@@ -1016,7 +1017,7 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
             secretos = (secreto, base64.b64encode(f"{fila['authName']}:{secreto}".encode()).decode())
 
     url = fila["baseUrl"].rstrip("/") + "/" + ruta.lstrip("/")
-    mostrada = url + ("?" + urlencode(params_mostrados) if params_mostrados else "")
+    mostrada = url + ("?" + urlencode(params_mostrados).replace(quote("••••"), "••••") if params_mostrados else "")  # que se lea «••••», no «%E2%80%A2…»
     del_token: dict = {}
     try:
         if tipo == "oauth2":
@@ -1343,6 +1344,10 @@ def actualizar(tenant: str, actor: str, identificador: str, cambios: dict) -> tu
             url = _url_base(cambios["urlBase"], analisis["urlBaseSugerida"]) if "urlBase" in cambios else actual["baseUrl"]
             previa = _auth_guardada(actual)
             auth = _auth(cambios["auth"], previa) if isinstance(cambios.get("auth"), dict) else previa
+            # La credencial es del servidor para el que se escribió: si la URL base apunta a otro, conservarla sería entregársela a quien sea.
+            if auth.cifrado is not None and auth.cifrado == previa.cifrado and not _mismo_servidor(actual["baseUrl"], _url_permitida(url)):
+                que = "el client id y el secret" if auth.tipo == "oauth2" else "la credencial de la API"
+                raise Invalido(f"La URL base cambió a otro servidor: escribe otra vez {que}.")
             # Lo que ya no se expone tampoco lo usa la Búsqueda, y qué trae cada operación se vuelve a leer de la especificación (NEX-659).
             en_busqueda = [o["id"] for o in json.loads(actual["searchOperationsJson"] or "[]")]
             siguen = [o["id"] for o in ops if o["id"] in en_busqueda]

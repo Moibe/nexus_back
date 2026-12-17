@@ -1634,6 +1634,189 @@ def llaves_por_nombre(sql: str | None, catalogo: list[dict]) -> str | None:
     return "".join(partes) + sql[desde:]
 
 
+#: Un subcampo con su grupo y su índice, en un `=` (`socios[2].nombre`) o en un LIKE (`socios[[]%].nombre`, `socios[%].nombre`).
+_RUTA_DE_GRUPO = re.compile(r"^([A-Za-z0-9_-]+)(\[(?:\[\])?[^\]]*\]\.)([A-Za-z0-9_-]+)$")
+#: `campo = '…'` o `campo LIKE '…'` en el SQL enmascarado; el primer grupo es el operador.
+_CAMPO_CON_TEXTO = re.compile(r"(?<![A-Za-z0-9_\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?campo\s*(=|\bLIKE\b)\s*N?'", re.I)
+
+
+def subcampos_por_su_llave(sql: str | None, catalogo: list[dict]) -> str | None:
+    """Un subcampo de un grupo que el modelo escribió casi bien (NEX-644 «BS-19», 2026-12-17, visto en dev con el modelo real). La consulta corre, pero su
+    columna sale vacía en todos los renglones aunque el dato esté. Dos formas:
+
+    - con la llave mal copiada: `campo LIKE 'cobertura[[]%].nombre_cobertura'`, y el subcampo es `nombre_de_cobertura`;
+    - sin su grupo: `campo = 'nombre_de_cobertura'`. `campo` es la ruta completa, así que eso no coincide nunca: pasa a
+      `campo LIKE 'cobertura[[]%].nombre_de_cobertura'`.
+
+    Solo toca lo que según el catálogo no puede encontrar nada: en la primera, el grupo existe y no tiene ese subcampo, pero sí UNO que se llama igual; en
+    la segunda, ningún tipo de los que busca la consulta tiene un campo suelto con esa llave y sí la tiene UN solo grupo. Ante la duda, se queda igual."""
+    if not isinstance(sql, str):
+        return sql
+    buscados = {t.casefold() for t in tipos_que_busca(sql, catalogo)}
+    tipos = [t for t in catalogo if str(t.get("nombre") or "").casefold() in buscados] or catalogo
+    sueltos: set[str] = set()
+    grupos: dict[str, dict[str, str]] = {}  # la llave del grupo → {llave del subcampo: su nombre}
+    repetidos: set[str] = set()
+    for c in (c for t in tipos for c in t["campos"]):
+        if c.get("subcampos"):
+            grupos.setdefault(c["llave"], {}).update({s["llave"]: s["nombre"] for s in c["subcampos"]})
+            if c.get("repetido"):
+                repetidos.add(c["llave"])
+        else:
+            sueltos.add(c["llave"])
+
+    def corregida(es_like: bool, texto: str) -> tuple[str, str] | None:
+        """El operador y el texto que sí encuentran el subcampo, o None si no hay nada que corregir."""
+        ruta = _RUTA_DE_GRUPO.match(texto)
+        if ruta:
+            subs = grupos.get(ruta[1])
+            if not subs or ruta[3] in subs:
+                return None
+            como = _como_se_llama(ruta[3].replace("_", " "))
+            iguales = [ll for ll, nombre in subs.items() if como in (_como_se_llama(nombre), _como_se_llama(ll.replace("_", " ")))]
+            return ("LIKE" if es_like else "=", f"{ruta[1]}{ruta[2]}{iguales[0]}") if len(iguales) == 1 else None
+        if es_like or not re.fullmatch(r"[A-Za-z0-9_-]+", texto) or texto in sueltos or texto in grupos:
+            return None
+        de = [g for g, subs in grupos.items() if texto in subs]
+        if len(de) != 1:
+            return None
+        return ("LIKE", f"{de[0]}[[]%].{texto}") if de[0] in repetidos else ("=", f"{de[0]}.{texto}")
+
+    mascara = _enmascarar(sql)
+    partes, desde = [], 0
+    for m in _CAMPO_CON_TEXTO.finditer(mascara):
+        cierra = mascara.find("'", m.end())
+        if cierra < 0:
+            break
+        nueva = corregida(m[1] != "=", sql[m.end() : cierra])
+        if nueva:
+            partes += [sql[desde : m.start(1)].rstrip(), f" {nueva[0]} '{nueva[1]}'"]
+            desde = cierra + 1
+    return "".join(partes) + sql[desde:]
+
+
+#: Las columnas con texto de los documentos o con nombres que puso una persona, comparadas con un texto: `valor = '…'`, `e.nombre = '…'`. El primer
+#: grupo es la columna (con su alias).
+_TEXTO_IGUAL = re.compile(
+    r"(?<![A-Za-z0-9_.\]])((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:valor|archivo|nombre|nombreExpediente|nombreProceso))\s*(?:=|\bLIKE\b)\s*N?'", re.I
+)
+#: Lo mismo con lo que sale de un pivote: `MAX(CASE WHEN campo = 'horario' THEN valor END) = '…'`, desde el final de la columna.
+_PIVOTE_IGUAL = re.compile(r"\bTHEN\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?valor\s+END\s*(\))\s*(?:=|\bLIKE\b)\s*N?'", re.I)
+#: Lo que se agrega a la explicación cuando la respuesta es de los que contienen el texto, no de los que son ese texto.
+NOTA_LO_CONTIENE = "Ninguno dice exactamente eso; estos lo contienen."
+
+
+def que_lo_contenga(sql: str) -> str | None:
+    """La misma consulta buscando los textos DENTRO del dato y no como el dato entero, o None si no compara ninguno (NEX-626 «BS-01», 2026-12-17). Es la red de
+    cuando sale vacía, como `en_cualquier_campo`: «convocatoria con horario de 08:00 a 13:00 horas el sábado» se escribió `… = '08:00 a 13:00'` y el
+    documento dice «08:00 a 13:00 horas»; «el expediente DEMO-1», `nombre = 'DEMO-1'`, y se llama «DEMO-1 Siniestro». Contestaba que no hay.
+
+    El texto tiene que venir completo, sin letras, dígitos ni guiones pegados: buscar el folio A-12 no trae el A-123 ni el A-12-3. No se amplía un número
+    ni algo muy corto («75», «Sí»): estarían dentro de casi cualquier cosa. Tampoco un LIKE que ya trae comodines, ni un `NOT`."""
+    mascara = _enmascarar(sql)
+    cambios: list[tuple[int, int, str]] = []
+    for m in [*_TEXTO_IGUAL.finditer(mascara), *_PIVOTE_IGUAL.finditer(mascara)]:
+        desde = m.start(1)
+        if m[1] == ")":  # la columna empieza en la función que cierra ese paréntesis
+            hondo, i = 0, desde
+            while i >= 0:
+                hondo += {")": 1, "(": -1}.get(mascara[i], 0)
+                if not hondo:
+                    break
+                i -= 1
+            funcion = re.search(r"\b(?:MAX|MIN)\s*$", mascara[: max(i, 0)], re.I)
+            if not funcion:
+                continue
+            desde = funcion.start()
+        fin_columna = m.end(1)
+        cierra = m.end()
+        while True:  # una comilla doblada es parte del texto
+            cierra = sql.find("'", cierra)
+            if cierra < 0 or sql[cierra : cierra + 2] != "''":
+                break
+            cierra += 2
+        if cierra < 0 or re.search(r"\bNOT\s*\(*\s*$", mascara[:desde], re.I):
+            continue
+        texto = sql[m.end() : cierra].strip()
+        if len(texto) < 3 or not re.search(r"[^\W\d_]|:", texto) or re.search(r"[%_\[]", texto) and "=" not in mascara[fin_columna : m.end()]:
+            continue
+        buscado = re.sub(r"([\[%_])", r"[\1]", texto)
+        cambios.append((desde, cierra + 1, f"' ' + {sql[desde:fin_columna]} + ' ' LIKE '%[^A-Za-z0-9-]{buscado}[^A-Za-z0-9-]%'"))
+    if not cambios:
+        return None
+    partes, ultimo = [], 0
+    for desde, hasta, nuevo in sorted(cambios):
+        if desde < ultimo:
+            continue
+        partes += [sql[ultimo:desde], nuevo]
+        ultimo = hasta
+    return "".join(partes) + sql[ultimo:]
+
+
+def _columnas_vacias(filas: list[list]) -> list[int]:
+    """Las columnas que no traen nada en NINGÚN renglón (sin renglones no hay ninguna: de eso se encarga otra red)."""
+    return [i for i in range(len(filas[0])) if all(f[i] is None or f[i] == "" for f in filas)] if filas else []
+
+
+def datos_de_columnas_vacias(sql: str, columnas: list[str], filas: list[list]) -> dict[str, list[str]]:
+    """De cada columna que salió vacía en todos los renglones, qué campos pedía (el último tramo de su ruta): `{'Suma asegurada': ['suma_asegurada']}`. Sirve para
+    ir a ver si el dato sí está (NEX-644 «BS-19»). Vacío si no hay ninguna o si de la consulta no se sabe de qué campo sale (una unión, un CTE)."""
+    vacias = _columnas_vacias(filas)
+    if not vacias:
+        return {}
+    mascara = _enmascarar(sql)
+    partes = _partes_de_la_consulta(mascara) if len(_ramas_unidas(mascara)) == 1 else None
+    if partes is None or len(partes[0]) != len(columnas):
+        return {}
+    salida = {}
+    for i in vacias:
+        a, b = partes[0][i]
+        llaves: list[str] = []
+        for m in _CAMPO_NOMBRADO.finditer(mascara, a, b):
+            en_lista = m.group(0).endswith("(")
+            cierra = mascara.find(")" if en_lista else "'", m.end())
+            texto = sql[m.end() : cierra if 0 <= cierra <= b else b]
+            for s in re.findall(r"'((?:[^']|'')*)'", texto) if en_lista else [texto]:
+                llave = _INDICE_EN_LA_RUTA.sub("", s).split(".")[-1].strip("%")
+                if re.fullmatch(r"[A-Za-z0-9_-]+", llave) and llave not in llaves:
+                    llaves.append(llave)
+        if llaves:
+            salida[columnas[i]] = llaves
+    return salida
+
+
+def consulta_del_dato(llaves: list[str], documentos: list[str]) -> str:
+    """En qué rutas viene de verdad cada uno de esos campos, en esos documentos (sin ellos, en todo lo que se puede ver: el expediente)."""
+    lista = lambda textos: ", ".join(f"'{x}'" for x in textos)  # noqa: E731
+    donde = f" AND documento IN ({lista(documentos)})" if documentos else ""
+    return (
+        f"SELECT DISTINCT TOP (30) nombreCampo, campo FROM consulta.vDatoExtraido WHERE nombreCampo IN ({lista(llaves)}) "
+        f"AND valor IS NOT NULL AND valor <> ''{donde}"
+    )
+
+
+def motivo_columna_vacia(pedidas: dict[str, list[str]], rutas: list[list]) -> str | None:
+    """El motivo, en español, para que el modelo corrija una columna vacía cuyo dato sí está; None si el dato no está (entonces la columna vacía es la verdad)."""
+    viene: dict[str, list[str]] = {}
+    for nombre, ruta in rutas:
+        patron = re.sub(r"\[\d+\]", "[[]%]", str(ruta))
+        como = f"campo LIKE '{patron}'" if patron != str(ruta) else f"campo = '{ruta}'"
+        if como not in viene.setdefault(str(nombre).casefold(), []):
+            viene[str(nombre).casefold()].append(como)
+    trozos = []
+    for columna, llaves in pedidas.items():
+        esta = [c for ll in llaves for c in viene.get(ll.casefold(), [])]
+        if esta:
+            trozos.append(f"la columna [{columna}] salió vacía en todos los renglones y su dato sí está en esos documentos: viene en {' o en '.join(esta[:4])}")
+    if not trozos:
+        return None
+    return (
+        "corrió, pero " + "; ".join(trozos) + ". No filtres campo en el WHERE (deja fuera esos renglones): pide CADA dato, también el que ya salía, en su propia "
+        "columna, MAX(CASE WHEN campo … THEN valor END), y agrupa por documento y archivo, y además por fila si son subcampos de un grupo que se repite. Usa "
+        "valorNumero o valorFecha solo si el campo es número, moneda o fecha."
+    )
+
+
 def revisar(sql: object) -> str:
     """Devuelve la consulta lista para correr, o levanta `ConsultaInvalida` con el motivo (en español, para el log y para pedirle al modelo que corrija)."""
     if not isinstance(sql, str) or not sql.strip():
@@ -2168,14 +2351,14 @@ async def _responder(
     fijado = expediente["id"] if expediente else None
 
     def por_llaves(sql: str | None) -> str | None:
-        """La consulta con los campos por su llave (`llaves_por_nombre`); tal cual, si eso fallara: es una ayuda, no una barrera."""
+        """La consulta con los campos por su llave (`llaves_por_nombre`, `subcampos_por_su_llave`); tal cual, si eso fallara: es una ayuda, no una barrera."""
         try:
-            arreglada = llaves_por_nombre(sql, catalogo)
+            arreglada = subcampos_por_su_llave(llaves_por_nombre(sql, catalogo), catalogo)
         except Exception:  # noqa: BLE001
-            logger.exception("Búsqueda: llaves_por_nombre falló; la consulta sigue sin ese ajuste.")
+            logger.exception("Búsqueda: poner los campos por su llave falló; la consulta sigue sin ese ajuste.")
             return sql
         if arreglada != sql:
-            logger.info("Búsqueda: la consulta buscaba un campo por su nombre; se cambió por su llave, sin el modelo.")
+            logger.info("Búsqueda: la consulta no buscaba un campo por su llave; se corrigió sin el modelo.")
         return arreglada
 
     async def otro_lado(sql: str) -> str | None:
@@ -2187,6 +2370,23 @@ async def _responder(
             return tipo_que_no_esta(sql, catalogo, sorted(str(f[0]) for f in hay.filas))
         except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta que había)
             logger.info("Búsqueda: no se pudo ver qué tipos tiene el expediente (%s); queda la respuesta.", str(exc)[:200])
+            return None
+
+    async def dato_que_no_llego(sql: str, r: consulta.Resultado) -> str | None:
+        """NEX-644: si una columna salió vacía en TODOS los renglones y su dato sí está en esos documentos, qué decirle al modelo. None si de verdad no hay."""
+        try:
+            pedidas = datos_de_columnas_vacias(sql, list(r.columnas), r.filas)
+            if not pedidas:
+                return None
+            i = next((i for i, c in enumerate(r.columnas) if c.casefold() == "documento"), None)
+            documentos = [] if i is None else list(dict.fromkeys(str(f[i]) for f in r.filas if re.fullmatch(r"documento-[0-9a-f]{32}", str(f[i]))))[:60]
+            if not documentos and fijado is None:
+                return None  # sin saber de qué documentos, el dato de otros no dice nada de estos
+            llaves = list(dict.fromkeys(ll for lista in pedidas.values() for ll in lista))
+            hay = await asyncio.to_thread(lambda: consulta.consultar(tenant, consulta_del_dato(llaves, documentos), expediente=fijado))
+            return motivo_columna_vacia(pedidas, hay.filas)
+        except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta que había)
+            logger.info("Búsqueda: no se pudo ver si el dato de una columna vacía está (%s); queda la respuesta.", str(exc)[:200])
             return None
 
     def de_dinero(sql: str, columnas: list[str]) -> list[int]:
@@ -2230,6 +2430,9 @@ async def _responder(
     # La misma pregunta: la misma consulta, sin preguntarle al modelo. Si ya no corre (el esquema cambió), se le pregunta. NEX-611: solo sin preguntas
     # anteriores en la conversación: con ellas, la misma frase puede querer decir otra cosa («¿cuántas tienen campos corregidos?» de las INE de antes).
     # NEX-612: solo del mismo ámbito (desde un expediente, lo que se preguntó desde un expediente; desde el Módulo de uso, lo del Módulo de uso).
+    # NEX-626: la de una respuesta de antes que hoy sale vacía, o con una columna vacía cuyo dato sí está, tampoco se repite (repetirla dejaba fijo el error):
+    # se le pregunta al modelo, y si él no puede, queda esa. La de un ejemplo sí se repite (alguien la aprobó), y la que alguien marcó «sí me sirvió».
+    respaldo: tuple[Respuesta, dict] | None = None  # una respuesta que se quiso mejorar: si la siguiente vuelta falla, es la que queda
     fuente = None if historial else await asyncio.to_thread(bitacora.reusable, tenant, clave, registro["huella"], fijado is not None)
     tiempos["preparar"] = _ms(t_preparar)
     if fuente is not None:
@@ -2237,18 +2440,28 @@ async def _responder(
             plan = busqueda_conectores.recordar(fuente["conector"], operaciones, pregunta)
             sql = revisar(por_llaves(fuente["consulta"]))
             r, del_conector = await con_conector(plan, await correr(sql))
+            por_mejorar = None
+            if fuente["origen"] == "anterior" and not fuente.get("util") and plan is None:
+                if not r.filas:
+                    por_mejorar = None if aviso_sin_renglones(sql, expediente) else "hoy no trae nada"
+                elif await dato_que_no_llego(sql, r):
+                    por_mejorar = "deja vacía una columna cuyo dato sí está"
         except (ConsultaInvalida, consulta.ConsultaRechazada, busqueda_conectores.PlanInvalido) as exc:
             logger.info("Búsqueda: la consulta de %s ya no corre (%s); se le pregunta al modelo.", fuente["id"], str(getattr(exc, "mensaje", exc))[:200])
         else:
             sugerencias = limpiar_sugerencias(fuente.get("sugerencias"), pregunta)
             fuente["explicacion"] = legible(fuente.get("explicacion"), catalogo) or "Usé la misma consulta que ya había respondido esta pregunta."
-            registro.update(origen=fuente["origen"], reusoDe=fuente["id"], consulta=sql, explicacion=fuente["explicacion"], renglones=len(r.filas),
-                            hayMas=r.hay_mas, msBase=r.milisegundos, sugerencias=sugerencias)
+            anotado = dict(origen=fuente["origen"], reusoDe=fuente["id"], consulta=sql, explicacion=fuente["explicacion"], renglones=len(r.filas),
+                           hayMas=r.hay_mas, msBase=r.milisegundos, sugerencias=sugerencias)
             respuesta = _respuesta_de(r, sql, fuente["explicacion"], 0, fuente["origen"], fuente["id"], sugerencias)
             respuesta.aviso = aviso_sin_renglones(sql, expediente) if not r.filas else None
             respuesta.conector = del_conector
             respuesta.columnas_dinero = de_dinero(sql, respuesta.columnas)
-            return respuesta
+            if por_mejorar is None:
+                registro.update(anotado)
+                return respuesta
+            logger.info("Búsqueda: la consulta de %s %s; se le pregunta al modelo.", fuente["id"], por_mejorar)
+            respaldo = respuesta, anotado
 
     # Los ejemplos se eligen por el significado de la pregunta; si sigue una conversación, junto con la anterior («¿y de esas?» sola no dice nada).
     para_elegir = f"{historial[-1]['pregunta']} {pregunta}" if historial else pregunta
@@ -2301,7 +2514,7 @@ async def _responder(
     primero: dict | None = None
     plan: busqueda_conectores.Plan | None = None
     sin_plan = False  # el que escribió no servía: si ya no da otro, su explicación no puede decir que se le preguntó al conector
-    respaldo: tuple[Respuesta, dict] | None = None  # una respuesta que se quiso mejorar: si la segunda vuelta falla, es la que queda
+    vacias_de_antes = 0  # la segunda vuelta es por columnas vacías cuyo dato sí está: si no salen menos, queda la primera
     en_otro_tipo = False  # la segunda vuelta busca en los tipos que el expediente sí tiene: si tampoco trae nada, queda la primera
     for intento in range(1, INTENTOS + 1):
         registro["intentos"] = intento
@@ -2407,6 +2620,19 @@ async def _responder(
                         sql, r = amplia, r2
             except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta vacía de antes)
                 logger.info("Búsqueda: la consulta en cualquier campo no corrió (%s); queda la original.", str(exc)[:200])
+        # Vacía (o una cuenta en cero) y comparaba con un texto entero: los que lo contienen. Si así sí hay, esa es la respuesta, y se dice (NEX-626).
+        if plan is None and all(not v for f in r.filas for v in f):
+            try:
+                contiene = que_lo_contenga(sql)
+                if contiene:
+                    contiene = revisar(contiene)
+                    r2 = await correr(contiene)
+                    if any(v for f in r2.filas for v in f):
+                        logger.info("Búsqueda: nada es exactamente ese texto; que lo contenga trae %s.", len(r2.filas))
+                        sql, r = contiene, r2
+                        escrito["explicacion"] = f"{escrito['explicacion'][: 299 - len(NOTA_LO_CONTIENE)].rstrip()} {NOTA_LO_CONTIENE}"
+            except Exception as exc:  # noqa: BLE001  (es una ayuda: si falla, queda la respuesta vacía de antes)
+                logger.info("Búsqueda: la consulta de lo que contiene el texto no corrió (%s); queda la original.", str(exc)[:200])
         try:
             r, del_conector = await con_conector(plan, r)
         except busqueda_conectores.PlanInvalido as exc:
@@ -2426,6 +2652,8 @@ async def _responder(
         respuesta.columnas_dinero = de_dinero(sql, respuesta.columnas)
         if en_otro_tipo and _sin_nada(respuesta.filas):
             break
+        if vacias_de_antes and (not r.filas or len(_columnas_vacias(r.filas)) >= vacias_de_antes):
+            break
         falta = busqueda_conectores.falta_con_que(plan, del_conector) if plan and intento < INTENTOS else None
         if falta is not None:
             logger.info("Búsqueda: la consulta del intento %s no trajo con qué preguntarle al conector; se pide otra.", intento)
@@ -2435,6 +2663,11 @@ async def _responder(
                 logger.info("Búsqueda: el intento %s buscó en un tipo documental que el expediente no tiene; se pide otra.", intento)
                 en_otro_tipo = True
                 primero["explicacion"] = ""  # decía dónde se buscó, y ahí no era
+        if falta is None and plan is None and intento < INTENTOS:
+            falta = await dato_que_no_llego(sql, r)
+            if falta is not None:
+                logger.info("Búsqueda: el intento %s dejó vacía una columna cuyo dato sí está; se pide otra.", intento)
+                vacias_de_antes = len(_columnas_vacias(r.filas))
         if falta is None:
             return respuesta
         respaldo = respuesta, dict(registro)

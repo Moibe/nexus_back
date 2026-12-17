@@ -133,7 +133,7 @@ def _texto(valor: object) -> str:
     return " ".join(valor.split()) if isinstance(valor, str) else ""
 
 
-def _campos_como_los_lee_la_pantalla(campos: object) -> list[dict]:
+def campos_como_los_lee_la_pantalla(campos: object) -> list[dict]:
     if not isinstance(campos, list):
         return []
     salida = []
@@ -173,7 +173,7 @@ def _version(datos: dict) -> int:
 def _definicion(datos: dict) -> dict[str, object]:
     """Las partes de la definición de un tipo, cada una lista para compararse (ver el bloque de arriba)."""
     nombre, descripcion = _texto(datos.get("nombre")), _texto(datos.get("descripcion"))
-    campos = _campos_como_los_lee_la_pantalla(datos.get("campos"))
+    campos = campos_como_los_lee_la_pantalla(datos.get("campos"))
     try:
         # Sin el nombre ni la descripción del tipo (el esquema los lleva como `displayName` y `description`): esos se comparan aparte, y así
         # renombrarlo no se reporta también como «los campos».
