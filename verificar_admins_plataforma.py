@@ -8,7 +8,8 @@ Lo que se prueba:
 
 - crear: devuelve la contraseña temporal, que sirve para entrar y obliga a cambiarla; el correo sale, no sale (sin canal), falla o se
   omite, y la contraseña se devuelve en todos los casos; un correo repetido o inválido no crea nada;
-- listar: los que existen con su estado (pendiente, activo, inactivo), sin el hash, en orden de alta; los retirados ya no salen;
+- listar: los que existen con su estado (pendiente, activo, inactivo), sin el hash, en orden de alta; los retirados ya no salen ahí,
+  pero si crearon cuentas salen en `retirados` con ellas (y esas cuentas no se tocan);
 - regenerar la contraseña: solo a quien no ha hecho su primer acceso; la anterior deja de servir;
 - retirar: pide motivo, cierra sesiones, deja libre el correo, y NO retira al último administrador de plataforma activo;
 - solo se toca a administradores de PLATAFORMA: una cuenta de una organización responde como si no existiera;
@@ -131,7 +132,7 @@ def primer_acceso(email: str, temporal: str, definitiva: str) -> None:
 try:
     titulo("1 · Sin nadie todavía")
     r = c.get("/admins-plataforma/", headers=srv())
-    rev("la lista está vacía y dice cuántos son", r.status_code == 200 and r.json() == {"total": 0, "administradores": []}, r.text[:200])
+    rev("la lista está vacía y dice cuántos son", r.status_code == 200 and r.json() == {"total": 0, "administradores": [], "retirados": []}, r.text[:200])
 
     titulo("2 · Crear (sin canal de correo: la contraseña es el respaldo)")
     sin_canal()
@@ -446,6 +447,40 @@ try:
     rev("nada de lo rechazado creó cuentas", all(usuarios.para_login(f"o{i}@ejemplo.com") is None for i in range(1, 7)))
     rev("sin la llave de servicio: 401", c.post("/admins-plataforma/cuentas", json={}).status_code == 401 and c.get("/admins-plataforma/organizaciones").status_code == 401)
     rev("ninguna contraseña quedó en la bitácora", not any(t in json.dumps(eventos("USER_CREATED"), ensure_ascii=False) for t in temporales_devueltas))
+
+    titulo("17 · Un superadmin retirado: las cuentas que creó no se tocan y se siguen viendo en «retirados»")
+
+    def completa() -> dict:
+        return c.get("/admins-plataforma/", headers=srv()).json()
+
+    rev("de entrada la lista trae «retirados», sin los que se retiraron sin crear a nadie", completa().get("retirados") == [], str(completa().get("retirados")))
+    zoe = crear("zoe@ejemplo.com", "Zoe", "Ruiz Mora").json()["administrador"]["guid"]
+    d = anotar_temporal(c.post("/admins-plataforma/cuentas", json={"email": "ocho@ejemplo.com", "nombre": "Ocho", "apellidos": "Ochoa", "organizacion": t_dos, "aNombreDe": zoe, "enviarCorreo": False}, headers=srv())).json()
+    ocho, temporal_ocho = d["cuenta"]["guid"], d["contrasenaTemporal"]
+    antes_ocho = usuarios.por_guid(ocho)
+    r = c.delete(f"/admins-plataforma/{zoe}", params={"motivo": "Ya no trabaja en la empresa"}, headers=srv())
+    rev("se retira a Zoe: 200", r.status_code == 200, r.text[:200])
+    todo = completa()
+    rev("ya no sale entre los administradores", zoe not in {a["guid"] for a in todo["administradores"]})
+    ret = {x["guid"]: x for x in todo["retirados"]}
+    z = ret.get(zoe, {})
+    rev(
+        "sale en «retirados» con su nombre, su correo, cuándo y el motivo",
+        z.get("email") == "zoe@ejemplo.com" and z.get("nombre") == "Zoe" and z.get("apellidos") == "Ruiz Mora" and z.get("motivo") == "Ya no trabaja en la empresa" and bool(z.get("retiradoEn")),
+        str(z),
+    )
+    rev(
+        "con la cuenta que creó, su organización y su estado",
+        [x["email"] for x in z.get("creados", [])] == ["ocho@ejemplo.com"] and z["creados"][0]["organizacion"] == {"guid": t_dos, "nombre": "Organización Dos"}
+        and z["creados"][0]["estado"] == "pendiente" and z["creados"][0]["desdeMonitor"] is True,
+        str(z.get("creados")),
+    )
+    rev("sin hash ni nada de sesión", not ({"hash", "sesionActiva", "membresias"} & set(z)), str(sorted(z)))
+    rev("los retirados que no crearon a nadie (Beto y los demás) no salen", set(ret) == {zoe}, str([x["email"] for x in ret.values()]))
+    despues_ocho = usuarios.por_guid(ocho)
+    rev("la cuenta que creó sigue igual: misma organización, mismo rol, activa", despues_ocho["membresias"] == antes_ocho["membresias"] and despues_ocho["activo"] is True)
+    rev("y su contraseña sigue sirviendo para entrar", entrar("ocho@ejemplo.com", temporal_ocho).status_code == 200)
+    rev("una cuenta retirada de una organización no sale como superadmin retirado", uno not in ret)
 finally:
     sin_canal()
     shutil.rmtree(RAIZ, ignore_errors=True)
