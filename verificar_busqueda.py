@@ -28,6 +28,9 @@ llama a Google. Lo que se prueba:
 - NEX-644 «BS-19» y NEX-626 «BS-01» (2026-12-17): un subcampo con la llave mal copiada o sin su grupo (`subcampos_por_su_llave`); un texto que ningún dato
   dice entero pero alguno contiene (`que_lo_contenga`); una columna vacía cuyo dato sí está, que se le devuelve al modelo (`motivo_columna_vacia`); y una
   respuesta de antes que hoy no trae nada, que ya no se repite.
+- NEX-634 «BS-09» (2026-12-17): la consulta que se queda con un campo en el WHERE y pide otros ya no se le devuelve al modelo si tiene la forma de
+  siempre: la condición pasa al HAVING en el servidor (`campo_al_having`) y la respuesta sale con una sola llamada. La que no se sabe reescribir (cuenta
+  renglones, dos campos a la vez, grupos que se repiten…) se le sigue pidiendo a él.
 """
 
 import asyncio
@@ -454,15 +457,86 @@ CON_SALIDA = (
 )
 rev("un campo en el WHERE y otro en el HAVING: a mano corre y sale vacía; con las dos condiciones en el HAVING trae la INE de Ana",
     a_mano(SIN_SALIDA, ORG_A) == [] and [f[1:] for f in a_mano(CON_SALIDA, ORG_A)] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]], str(a_mano(CON_SALIDA, ORG_A)))
-r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana siguen vigentes?", {"consulta": SIN_SALIDA, "explicacion": "", "noSePuede": None},
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana siguen vigentes?", {"consulta": SIN_SALIDA, "explicacion": "Busqué las INE vigentes de Ana", "noSePuede": None})
+rev("…esa consulta no se contesta como «no hay»: el servidor pasa la condición de 'vigencia' al HAVING y trae la INE de Ana, sin otra llamada al modelo (NEX-634: intentos = 1)",
+    r.status_code == 200 and [f[1:] for f in r.json()["filas"]] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]] and r.json()["intentos"] == 1 and len(llamadas) == antes + 1
+    and "MAX(CASE WHEN campo = 'vigencia' AND valorFecha >= CAST(GETDATE() AS date) THEN 1 ELSE 0 END) = 1" in r.json()["consulta"]
+    and r.json()["explicacion"] == "Busqué las INE vigentes de Ana", r.text[:400])
+# La que no se sabe reescribir sigue yendo al modelo: aquí cuenta renglones, y con todos los campos del documento a la vista contaría otra cosa.
+SIN_SALIDA_CUENTA = SIN_SALIDA.replace("AS [Archivo], ", "AS [Archivo], COUNT(*) AS [Datos], ")
+rev("…la que cuenta renglones no se reescribe (y sigue frenada)", busqueda.campo_al_having(SIN_SALIDA_CUENTA) is None)
+r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana siguen vigentes?", {"consulta": SIN_SALIDA_CUENTA, "explicacion": "", "noSePuede": None},
               {"consulta": CON_SALIDA, "explicacion": "Busqué las INE vigentes de Ana", "noSePuede": None})
-rev("…esa consulta no se contesta como «no hay»: se pide corregirla y la segunda trae la INE de Ana (intentos = 2)",
+rev("…esa se le pide corregir al modelo y la segunda trae la INE de Ana (intentos = 2)",
     r.status_code == 200 and [f[1:] for f in r.json()["filas"]] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]] and r.json()["intentos"] == 2, r.text[:300])
 motivo = llamadas[-1]["texto"].split("Y falló así:")[-1]
 rev("…al modelo se le dijo por qué (se queda con 'vigencia' y pide 'nombre') y cómo se arregla (las condiciones al HAVING)",
     "se queda solo con el campo 'vigencia'" in motivo and "'nombre'" in motivo and "HAVING" in motivo, motivo[:400])
-r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana ya vencieron?", {"consulta": SIN_SALIDA, "explicacion": "", "noSePuede": None}, {"consulta": SIN_SALIDA, "explicacion": "", "noSePuede": None})
+r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana ya vencieron?", {"consulta": SIN_SALIDA_CUENTA, "explicacion": "", "noSePuede": None}, {"consulta": SIN_SALIDA_CUENTA, "explicacion": "", "noSePuede": None})
 rev("…y si la repite igual: 422 consulta_invalida, nunca una tabla vacía", r.status_code == 422 and r.json()["detail"]["codigo"] == "consulta_invalida" and r.json()["detail"]["mensaje"] == busqueda.MENSAJE_INVALIDA, r.text[:300])
+# NEX-634 «BS-09» (2026-12-17): `campo_al_having`, la reescritura sin el modelo. Las formas en que el modelo lo escribe (medidas con el modelo real, en el
+# reporte de QA y en local con el catálogo de dev) y lo que no se toca.
+SESIONES = (
+    "SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'nombre_empleado' THEN valor END) AS [Nombre empleado], MAX(CASE WHEN campo = "
+    "'sesiones_asistidas' THEN valorNumero END) AS [Sesiones asistidas], pagina FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Reporte de asistencia "
+    "por empleado' AND campo = 'sesiones_asistidas' AND valorNumero < 24 GROUP BY documento, archivo, pagina ORDER BY [Sesiones asistidas] ASC"
+)
+for sql, esperada in (
+    (SESIONES,
+     "SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'nombre_empleado' THEN valor END) AS [Nombre empleado], MAX(CASE WHEN campo = "
+     "'sesiones_asistidas' THEN valorNumero END) AS [Sesiones asistidas], MAX(CASE WHEN campo = 'sesiones_asistidas' AND valorNumero < 24 THEN pagina END) "
+     "AS pagina FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Reporte de asistencia por empleado' GROUP BY documento, archivo HAVING MAX(CASE WHEN "
+     "campo = 'sesiones_asistidas' AND valorNumero < 24 THEN 1 ELSE 0 END) = 1 ORDER BY [Sesiones asistidas] ASC"),
+    ("SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'curso' THEN valor END) AS [Curso] FROM consulta.vDatoExtraido WHERE tipoDocumental = "
+     "'Convocatoria a capacitación' AND campo = 'horario_sesion' AND valor LIKE '%5 horas%' GROUP BY documento, archivo;",
+     "SELECT documento, archivo AS [Archivo], MAX(CASE WHEN campo = 'curso' THEN valor END) AS [Curso] FROM consulta.vDatoExtraido WHERE tipoDocumental = "
+     "'Convocatoria a capacitación' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'horario_sesion' AND valor LIKE '%5 horas%' THEN 1 ELSE 0 END) = 1"),
+    ("SELECT documento, MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo IN "
+     "(N'curp', N'vigencia') AND valorFecha BETWEEN '2026-01-01' AND '2026-12-31' GROUP BY documento HAVING MAX(CASE WHEN campo = 'nombre' THEN valor END) "
+     "LIKE '%a%' OR MAX(CASE WHEN campo = 'nombre' THEN valor END) IS NULL",
+     "SELECT documento, MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY "
+     "documento HAVING (MAX(CASE WHEN campo = 'nombre' THEN valor END) LIKE '%a%' OR MAX(CASE WHEN campo = 'nombre' THEN valor END) IS NULL) AND MAX(CASE "
+     "WHEN campo IN (N'curp', N'vigencia') AND valorFecha BETWEEN '2026-01-01' AND '2026-12-31' THEN 1 ELSE 0 END) = 1"),
+    ("SELECT d.documento, d.archivo AS [Archivo], MAX(CASE WHEN de.campo = 'importe_pagado' THEN de.valor END) AS [Importe] FROM "
+     "consulta.vDocumentoDeExpediente d JOIN consulta.vDatoExtraido de ON de.documento = d.documento WHERE d.tipoDocumental = 'Recibo' AND de.campo = "
+     "'contratante' AND de.valor LIKE '%Juan%' GROUP BY d.documento, d.archivo",
+     "SELECT d.documento, d.archivo AS [Archivo], MAX(CASE WHEN de.campo = 'importe_pagado' THEN de.valor END) AS [Importe] FROM "
+     "consulta.vDocumentoDeExpediente d JOIN consulta.vDatoExtraido de ON de.documento = d.documento WHERE d.tipoDocumental = 'Recibo' GROUP BY "
+     "d.documento, d.archivo HAVING MAX(CASE WHEN de.campo = 'contratante' AND de.valor LIKE '%Juan%' THEN 1 ELSE 0 END) = 1"),
+):
+    rev(f"campo_al_having reescribe: {sql[:90]}…", busqueda.campo_al_having(sql) == esperada, str(busqueda.campo_al_having(sql)))
+    rev("…y lo reescrito pasa la revisión tal cual", busqueda.revisar(esperada) == esperada)
+NOMBRE = "SELECT documento, MAX(CASE WHEN campo = 'nombre' THEN valor END) AS [Nombre] FROM consulta.vDatoExtraido WHERE "
+for sql, por_que in (
+    (NOMBRE + "campo = 'vigencia' AND valorFecha < GETDATE() AND campo = 'curp' GROUP BY documento", "con dos campos a la vez (no se sabe qué quería)"),
+    (NOMBRE + "campo IN ('a', 'b') AND campo IN ('c') GROUP BY documento", "con listas que no comparten ninguno"),
+    (NOMBRE.replace(" FROM", ", fila FROM") + "campo = 'vigencia' GROUP BY documento, fila", "si agrupa por fila (un grupo que se repite)"),
+    (NOMBRE + "campo = 'vigencia' GROUP BY archivo", "si no agrupa por documento"),
+    (NOMBRE + "campo = 'vigencia'", "sin GROUP BY"),
+    (NOMBRE + "campo = 'vigencia' AND valorFecha < GETDATE() GROUP BY documento ORDER BY valorFecha", "con una columna de un campo fuera de un CASE"),
+    (NOMBRE.replace("AS [Nombre]", "AS [Nombre], SUM(valorNumero) AS [Total]") + "campo = 'monto' GROUP BY documento", "con un SUM (sumaría todos los campos)"),
+    (NOMBRE + "campo = 'socios[1].nombre' GROUP BY documento", "con la llave de un grupo que se repite"),
+    (NOMBRE.replace("FROM consulta.vDatoExtraido WHERE", "FROM consulta.vDocumentoExtraido d LEFT JOIN consulta.vDatoExtraido x ON x.documento = d.documento WHERE")
+     + "x.campo = 'vigencia' GROUP BY d.documento", "con un LEFT JOIN"),
+):
+    rev(f"campo_al_having no reescribe {por_que}", busqueda.campo_al_having(sql) is None, str(busqueda.campo_al_having(sql)))
+for sql in (CON_SALIDA, "SELECT COUNT(*) FROM consulta.vDatoExtraido WHERE campo = 'vigencia'"):
+    rev(f"campo_al_having no toca la que ya está bien: {sql[:60]}…", busqueda.campo_al_having(sql) is None)
+rev("reescrita a mano, la de Ana trae lo mismo que la bien escrita", a_mano(busqueda.campo_al_having(SIN_SALIDA), ORG_A) == a_mano(CON_SALIDA, ORG_A),
+    str(a_mano(busqueda.campo_al_having(SIN_SALIDA), ORG_A)))
+CON_PAGINA = SIN_SALIDA.replace("AS [Nombre] FROM", "AS [Nombre], pagina FROM").replace("GROUP BY documento, archivo", "GROUP BY documento, archivo, pagina")
+rev("…también si agrupaba por página: la página deja de agrupar y sale la del campo que cumple",
+    [f[1:3] for f in a_mano(busqueda.campo_al_having(CON_PAGINA), ORG_A)] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]]
+    and "THEN pagina END) AS pagina" in busqueda.campo_al_having(CON_PAGINA), str(busqueda.campo_al_having(CON_PAGINA)))
+UNIDA = ("SELECT d.documento, d.archivo AS [Archivo], MAX(CASE WHEN de.campo = 'nombre' THEN de.valor END) AS [Nombre] FROM consulta.vDocumentoExtraido d "
+         "JOIN consulta.vDatoExtraido de ON de.documento = d.documento WHERE d.tipoDocumental = 'INE' AND de.campo = 'vigencia' AND de.valorFecha >= "
+         "CAST(GETDATE() AS date) GROUP BY d.documento, d.archivo HAVING MAX(CASE WHEN de.campo = 'nombre' THEN de.valor END) LIKE '%Ana%'")
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "¿Qué INE de Ana siguen vigentes?", {"consulta": UNIDA, "explicacion": "Busqué las INE vigentes de Ana", "noSePuede": None})
+rev("…y unida a vDocumentoExtraido (con alias): trae la INE de Ana con una sola llamada al modelo",
+    r.status_code == 200 and [f[1:] for f in r.json()["filas"]] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ"]] and r.json()["intentos"] == 1
+    and len(llamadas) == antes + 1, r.text[:400])
 r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?", {"consulta": "SELECT x FROM consulta.vDocumentoExtraido", "explicacion": "", "noSePuede": None}, {"consulta": "SELECT y FROM consulta.vDocumentoExtraido", "explicacion": "", "noSePuede": None})
 rev("dos veces rechazada por la base: 422 consulta_invalida con mensaje para la persona", r.status_code == 422 and r.json()["detail"]["mensaje"] == busqueda.MENSAJE_INVALIDA, r.text[:300])
 r = preguntar(a_admin, ORG_A, "¿Cuántas INE hay?", "```json\n" + json.dumps({"consulta": "SELECT COUNT(*) AS n FROM consulta.vDocumentoExtraido", "explicacion": "Conté", "noSePuede": None}) + "\n```")
@@ -590,6 +664,39 @@ rev("ni cuando la columna rechazada no es una llave del catálogo",
     busqueda.llaves_como_columnas("SELECT recibidoEn FROM consulta.vDatoExtraido WHERE campo = 'nombre'", "Invalid column name 'recibidoEn'.", cat_a) is None)
 rev("la fecha sale de valorFecha", "THEN valorFecha END) AS [vigencia]" in (busqueda.llaves_como_columnas(
     "SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND vigencia < GETDATE()", "Invalid column name 'vigencia'.", cat_a) or ""))
+# 2026-12-17: también cuando elige los documentos con `documento IN (SELECT …)`. Así escribía «¿Cuántas sesiones asistió Carlos Medina?» (prueba de
+# QA del 15/12): `SELECT SUM(sesiones_asistidas) … WHERE documento IN (SELECT documento … HAVING …)`, y costaba la segunda llamada (o un 422).
+ELIGE = ("SELECT documento, archivo AS [Archivo], curp AS [CURP] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND documento IN "
+         "(SELECT documento FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' GROUP BY documento HAVING MAX(CASE WHEN campo = 'nombre' AND valor LIKE '%Ana%' THEN 1 ELSE 0 END) = 1)")
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "la curp de Ana, eligiendo el documento con una subconsulta", {"consulta": ELIGE, "explicacion": "", "noSePuede": None})
+rev("con `documento IN (SELECT …)`: la subconsulta se deja igual y sale la CURP de Ana con UNA llamada al modelo",
+    r.status_code == 200 and [f[-2:] for f in r.json()["filas"]] == [["ine-ana.pdf", "PRLA900101MDFXXX01"]] and len(llamadas) == antes + 1
+    and "FROM llaves_como_columnas WHERE tipoDocumental = 'INE' AND documento IN (SELECT documento FROM consulta.vDatoExtraido WHERE" in (r.json().get("consulta") or ""),
+    r.text[:400])
+con_alias = busqueda.llaves_como_columnas(
+    "SELECT COUNT(d.curp) AS [Con CURP] FROM consulta.vDatoExtraido d WHERE d.documento IN (SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND valor LIKE '%Ana%')",
+    "Invalid column name 'curp'.", cat_a) or ""
+rev("con alias afuera: lee del pivote con el mismo alias y la subconsulta no se toca",
+    "FROM llaves_como_columnas d WHERE d.documento IN (SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND valor LIKE '%Ana%')" in con_alias, con_alias)
+con_renglon = busqueda.llaves_como_columnas(
+    "SELECT valor AS [Nombre], curp FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND documento IN (SELECT documento FROM consulta.vDatoExtraido WHERE campo = 'vigencia' AND valorFecha > GETDATE())",
+    "Invalid column name 'curp'.", cat_a) or ""
+rev("con columnas de renglón afuera: se une al campo que filtra la de afuera; el campo de la subconsulta no cuenta",
+    "FROM consulta.vDatoExtraido JOIN llaves_como_columnas ON llaves_como_columnas._doc = consulta.vDatoExtraido.documento WHERE campo = 'nombre' AND documento IN (SELECT" in con_renglon,
+    con_renglon)
+for nombre_, reescrita in (("la del alias", con_alias), ("la de columnas de renglón", con_renglon)):
+    try:
+        busqueda.revisar(reescrita)
+        rev(f"{nombre_} pasa la revisión", True)
+    except busqueda.ConsultaInvalida as e:
+        rev(f"{nombre_} pasa la revisión", False, str(e))
+for sql, por_que in (
+    ("SELECT curp FROM consulta.vDatoExtraido WHERE documento IN (SELECT documento FROM consulta.vDatoExtraido WHERE curp LIKE '%X%')", "si la subconsulta también usa la llave como columna"),
+    ("SELECT curp FROM consulta.vDatoExtraido WHERE documento = (SELECT MAX(documento) FROM consulta.vDatoExtraido)", "con otra clase de subconsulta"),
+    ("SELECT curp FROM consulta.vDatoExtraido WHERE documento IN (SELECT documento FROM consulta.vDatoExtraido", "con un paréntesis sin cerrar"),
+):
+    rev(f"no se reescribe {por_que}", busqueda.llaves_como_columnas(sql, "Invalid column name 'curp'.", cat_a) is None)
 
 # ── [10] El corchete de un grupo en LIKE ────────────────────────────────────────────────────────────────────────────────────────────────
 titulo("10 · el índice de un grupo en un LIKE se escapa (NEX-638 «BS-13»)")

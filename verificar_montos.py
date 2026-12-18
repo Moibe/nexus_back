@@ -12,7 +12,8 @@ del reporte: un expediente con el recibo de pago de una prima, importe «$9,048.
 3. las sumas, las comparaciones y el orden por monto ya dan lo que deben;
 4. `campo_que_no_llega` también ve la consulta con JOIN que fija un campo y pide otro (la primera del reporte), y se calla con los JOIN que sí pueden;
 5. `columnas_de_dinero`: cuáles columnas se enseñan con «$», y cuáles no (cuentas, porcentajes, sesiones, la misma llave con otro tipo de dato);
-6. de punta a punta, las dos preguntas del reporte: la primera se corrige sola y contesta «$9,048.00»; la segunda suma 9048 y dice que es dinero;
+6. de punta a punta, las dos preguntas del reporte: la primera se corrige sola y contesta «$9,048.00» (desde NEX-634, en el servidor, sin otra llamada
+   al modelo); la segunda suma 9048 y dice que es dinero;
 7. desde un expediente, si la consulta busca en un tipo documental que ese expediente no tiene y no trae nada, se pide otra diciendo cuáles tiene (la segunda
    pregunta, hecha sola, se iba al «Comprobante de domicilio»); si tampoco trae nada, o falla, queda la primera respuesta; y un 0 sí es una respuesta.
 """
@@ -330,8 +331,11 @@ BUENA = (
     "WHERE tipoDocumental = 'Recibo de pago de prima' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'contratante' THEN valor END) LIKE '%Laura%Prueba%'"
 )
 r = preguntar("cuál es el monto de la prima que pagó laura prueba", {"consulta": DEL_REPORTE, "explicacion": "Busqué los recibos."}, {"consulta": BUENA}, exp=E1)
-rev("la primera, desde su expediente: se corrige sola y contesta «$9,048.00»", r["filas"] == [[D_LAURA, "recibo-laura.pdf", "$9,048.00"]] and r["intentos"] == 2, r["filas"])
-rev("…porque al modelo se le dijo qué no llegaba", "'importe_pagado'" in pedidos[-1] and "no llegan" in pedidos[-1], pedidos[-1][-600:])
+rev("la primera, desde su expediente: se corrige sola y contesta «$9,048.00»", r["filas"] == [[D_LAURA, "recibo-laura.pdf", "$9,048.00"]] and r["intentos"] == 1, r["filas"])
+# NEX-634 «BS-09» (2026-12-17): ya no se le devuelve al modelo (antes, segunda vuelta con «no llegan»): la condición del contratante pasa al HAVING en el
+# servidor (`campo_al_having`), que es lo que él escribía.
+rev("…en el servidor, sin otra llamada al modelo: la condición del contratante pasó al HAVING",
+    len(pedidos) == 1 and "HAVING MAX(CASE WHEN de.campo = 'contratante' AND de.valor LIKE '%Laura%Prueba%' THEN 1 ELSE 0 END) = 1" in r["consulta"], r["consulta"])
 rev("…y su columna es texto: no se le pone otro «$»", r["columnasDinero"] == [], r["columnasDinero"])
 SUMA = (
     "SELECT SUM(valorNumero) AS [Total pagado] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'Recibo de pago de prima' AND campo = 'importe_pagado' AND documento IN "
