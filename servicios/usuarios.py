@@ -223,6 +223,14 @@ def administradores_de_plataforma() -> list[dict]:
     return [_publico(u) for u in usuarios_sql.administradores()]
 
 
+def administradores_retirados() -> list[dict]:
+    """Los administradores de plataforma que se RETIRARON, del más reciente al más viejo: `guid`, `email`, `nombre`, `apellidos`,
+    `retiradoEn` y `motivo`. Es para que Nexus Monitor siga enseñando las cuentas que dieron de alta (Moibe, 2026-12-18: al retirar a un
+    superadmin que se fue de la empresa, sus administradores no se tocan y se tienen que seguir viendo). No sirven para nada más: no
+    entran ni existen para el resto del sistema."""
+    return usuarios_sql.administradores_retirados()
+
+
 def crear_usuario(
     email: str,
     nombre: str,

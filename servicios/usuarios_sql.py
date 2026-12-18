@@ -169,6 +169,31 @@ def administradores() -> list[dict]:
 
 
 @_como_almacen
+def administradores_retirados() -> list[dict]:
+    """Los administradores de plataforma RETIRADOS (borrado lógico), del retiro más reciente al más viejo, con el motivo de su retiro (el
+    último `DELETED` de `userAdminEvents`). Solo datos para mostrarlos: sin hash, sin sesiones, sin membresías."""
+    importacion_json.asegurar("usuarios")
+    with tablas.lectura() as cur:
+        cur.execute(
+            "SELECT u.guid, u.email, u.firstName, u.lastName, u.secondLastName, u.deletedAt, "
+            "(SELECT TOP (1) e.reason FROM nexus.userAdminEvents e WHERE e.userGuid = u.guid AND e.kind = 'DELETED' "
+            "ORDER BY e.occurredAt DESC, e.eventId DESC) AS motivo "
+            "FROM nexus.users u WHERE u.isPlatformAdmin = 1 AND u.deletedAt IS NOT NULL ORDER BY u.deletedAt DESC, u.userId DESC"
+        )
+        return [
+            {
+                "guid": f["guid"],
+                "email": f["email"],
+                "nombre": f["firstName"],
+                "apellidos": " ".join(x for x in (f["lastName"], f["secondLastName"]) if x),
+                "retiradoEn": _iso(f["deletedAt"]),
+                "motivo": f["motivo"],
+            }
+            for f in tablas.filas(cur)
+        ]
+
+
+@_como_almacen
 def tiene_sesion(guid: str, ahora: datetime) -> bool:
     importacion_json.asegurar("usuarios")
     with tablas.lectura() as cur:

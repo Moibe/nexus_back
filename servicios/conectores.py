@@ -688,6 +688,10 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
             with cliente.stream(metodo, destino, headers=cabeceras, auth=auth, data=formulario, extensions=extensiones) as r:
                 trozos, total, recortado = [], 0, False
                 for trozo in r.iter_bytes():
+                    # El `timeout` de httpx cuenta el tiempo SIN recibir nada: una API que suelta la respuesta a gotas lo libraría para siempre.
+                    # Esto pone el tope al total (se revisa con cada trozo, así que como mucho se pasa por otra espera sin recibir nada).
+                    if time.monotonic() - inicio > TIMEOUT_S:
+                        raise Rechazo(f"{quien_inicial} tardó más de {TIMEOUT_S} segundos en terminar de responder.")
                     total += len(trozo)
                     if total > maximo:
                         trozos.append(trozo[: maximo - (total - len(trozo))])

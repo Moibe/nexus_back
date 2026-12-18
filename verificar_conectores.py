@@ -231,6 +231,15 @@ class Api(BaseHTTPRequestHandler):
             self._texto(200, "x" * int(partes.path.rsplit("/", 1)[1]), "text/plain")
         elif partes.path == "/v1/callada":  # acepta la conexión y no contesta
             time.sleep(1.5)
+        elif partes.path == "/v1/a-gotas":  # contesta, pero suelta la respuesta de a un byte cada 0.2 s durante 2 s
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "10")
+            self.end_headers()
+            for _ in range(10):
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(0.2)
         elif partes.path == "/docs":
             self._texto(200, "<!doctype html><html><body>docs</body></html>", "text/html")
         else:
@@ -918,6 +927,17 @@ except servicio.Rechazo as exc:
     dicho = str(exc)
 servicio.TIMEOUT_S = espera
 rev("a una API que no contesta se le esperan 15 segundos (aquí, medio) y se dice", espera == 15 and "no respondió en 0.5 segundos" in dicho, (espera, dicho))
+servicio.TIMEOUT_S = 0.5
+t0 = time.monotonic()
+try:
+    servicio._pedir(API + "/v1/a-gotas")
+    dicho = "contestó"
+except servicio.Rechazo as exc:
+    dicho = str(exc)
+tardo = time.monotonic() - t0
+servicio.TIMEOUT_S = espera
+rev("una que suelta la respuesta a gotas tampoco pasa del tope: cuenta el total, no solo el tiempo sin recibir nada", "tardó más de 0.5 segundos" in dicho and tardo < 1.2, (dicho, round(tardo, 2)))
+time.sleep(1.6)  # que la API falsa termine de soltar esa respuesta antes de seguir
 
 servicio.limite._llamadas.clear()
 servicio.limite_consultas._llamadas.clear()

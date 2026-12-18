@@ -68,7 +68,9 @@ Desde el 2026-11-30 también frena una consulta que no es peligrosa pero no pued
 campo en el WHERE (`campo = 'vigencia'`) y además pide otro (`CASE WHEN campo = 'domicilio'`). Corre, sale vacía y la persona lee «no hay» de algo
 que sí hay; así contestaba el modelo «credencial para votar vencida de Mexicali». Como va en `revisar`, vale igual para la consulta que escribe el
 modelo (se le pide corregirla) y para la que se iba a reusar de una pregunta anterior (se descarta y se le pregunta de nuevo). Desde el 2026-12-07
-entiende también listas (`campo IN (…)`) y `nombreCampo = '…'`.
+entiende también listas (`campo IN (…)`) y `nombreCampo = '…'`. Desde el 2026-12-17 (NEX-634 «BS-09»), la que escribe el modelo ya casi nunca se le
+devuelve: si tiene la forma de siempre, la condición del campo pasa del WHERE al HAVING aquí (`campo_al_having`), que es lo que él escribía en la
+segunda vuelta, y esa llamada (1.3 a 1.5 s) se ahorra.
 
 ## Cuando sale mal
 
@@ -211,7 +213,8 @@ class Respuesta:
     #: NEX-666 «INC-H03»: qué columnas son montos (sus números se enseñan como «$9,048.00»). Ver `columnas_de_dinero`.
     columnas_dinero: list[int] = field(default_factory=list)
     #: NEX-634 «BS-09»: en qué se fueron los milisegundos de ESTA respuesta, para que quien mide (QA, con las herramientas del navegador) vea dónde: `preparar`
-    #: (el tope, el catálogo y buscar si ya se contestó), `ejemplos` (elegirlos por significado: un vector de la pregunta), `modelo` (la suma de sus
+    #: (el tope, el catálogo y buscar si ya se contestó), `ejemplos` (elegirlos por significado: desde el 2026-12-17, lo que faltó esperar del vector de
+    #: la pregunta, que se pide mientras se prepara), `modelo` (la suma de sus
     #: llamadas: dos si hubo que corregir), `base` (correr la consulta), `conector` (las llamadas a su API) y `total` (todo, hasta guardar en la bitácora).
     tiempos: dict[str, int] = field(default_factory=dict)
 
@@ -1066,6 +1069,187 @@ def campo_que_no_llega(sql: str) -> str | None:
     )
 
 
+#: NEX-634 «BS-09»: las columnas de consulta.vDatoExtraido que son de UN renglón (un campo) y no del documento, con su alias si lo trae. Una condición
+#: sobre ellas en el WHERE se queda con ciertos campos. `extraidoEn` y `copias` no están: son del documento (todos sus campos traen lo mismo).
+_DE_UN_CAMPO = re.compile(
+    r"(?<![A-Za-z0-9_.\]])(?:([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?\b(campo|nombreCampo|valor|valorNumero|valorFecha|fila|pagina|confianza|corregido|motivoSinValor)\b",
+    re.I,
+)
+#: Las vistas que pueden ir unidas a consulta.vDatoExtraido en `campo_al_having`: no tienen columnas con esos nombres.
+_VISTAS_DE_DOCUMENTO = frozenset({"vdocumentoextraido", "vdocumentodeexpediente", "vexpediente"})
+#: consulta.vDatoExtraido en el FROM o en un JOIN, con su alias si lo trae.
+_VISTA_DE_DATOS = re.compile(
+    r"\bconsulta\s*\.\s*vDatoExtraido\b(?:\s+(?:AS\s+)?(?!(?:WHERE|GROUP|ORDER|HAVING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|OUTER|UNION|ON)\b)([A-Za-z_][A-Za-z0-9_]*))?",
+    re.I,
+)
+#: Lo que parte el WHERE en condiciones: los paréntesis, el BETWEEN (su AND no separa) y los AND.
+_TROZOS_DEL_WHERE = re.compile(r"[()]|\bBETWEEN\b|\bAND\b", re.I)
+
+
+def _condiciones(mascara: str, desde: int, hasta: int) -> list[tuple[int, int]]:
+    """Dónde está cada condición del WHERE (entre `desde` y `hasta` de la consulta enmascarada): lo que separan los AND de afuera de todo paréntesis,
+    sin contar el AND de un BETWEEN."""
+    trozos, inicio, hondo, entre = [], desde, 0, 0
+    for m in _TROZOS_DEL_WHERE.finditer(mascara, desde, hasta):
+        t = m.group(0).upper()
+        if t == "(":
+            hondo += 1
+        elif t == ")":
+            hondo -= 1
+        elif hondo == 0 and t == "BETWEEN":
+            entre += 1
+        elif hondo == 0 and entre:
+            entre -= 1
+        elif hondo == 0:
+            trozos.append((inicio, m.start()))
+            inicio = m.end()
+    trozos.append((inicio, hasta))
+    return trozos
+
+
+#: `pagina` como columna suelta del SELECT (con su alias o sin él), justo antes de otra columna o del FROM.
+_PAGINA_SUELTA = re.compile(r",\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?pagina)\s*(AS\s+(?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*)\s*)?(?=,|\bFROM\b)", re.I)
+
+
+def _casos(mascara: str) -> list[tuple[int, int]]:
+    """Dónde empieza y acaba cada CASE … END de la consulta enmascarada (también los que van dentro de otro)."""
+    tramos, abiertos = [], []
+    for m in re.finditer(r"\b(CASE|END)\b", mascara, re.I):
+        if m.group(1).upper() == "CASE":
+            abiertos.append(m.start())
+        elif abiertos:
+            tramos.append((abiertos.pop(), m.end()))
+    return tramos
+
+
+def campo_al_having(sql: str) -> str | None:
+    """NEX-634 «BS-09» (2026-12-17): la consulta que `campo_que_no_llega` frena porque se queda con UN campo en el WHERE y pide otros, reescrita aquí, sin
+    otra llamada al modelo. Era la causa de las segundas vueltas que midió QA (de 4.1 a 4.6 s: «¿Qué empleados tienen sesiones asistidas menores a 24?»,
+    «empleados con más de 10 sesiones asistidas»…), y lo que el modelo escribía en la segunda era justo esto, porque es lo que le aconseja
+    `CONSEJO_DOS_CAMPOS`: las condiciones de ese campo salen del WHERE y pasan al HAVING, como «el documento tiene un renglón que las cumple».
+
+        WHERE tipoDocumental = 'Reporte…' AND campo = 'sesiones_asistidas' AND valorNumero < 24 GROUP BY documento, archivo
+        → WHERE tipoDocumental = 'Reporte…' GROUP BY documento, archivo HAVING MAX(CASE WHEN campo = 'sesiones_asistidas' AND valorNumero < 24 THEN 1 ELSE 0 END) = 1
+
+    Lo que no es de un campo (el tipo documental, el archivo…) se queda en el WHERE; si ya había HAVING, se le suma con AND. Si agrupaba también por
+    `pagina`, la página deja de agrupar (con todos los campos a la vista, cada página sería un renglón aparte) y sale la del campo que cumple:
+    `MAX(CASE WHEN <lo mismo> THEN pagina END)`.
+
+    Es prudente a propósito. Solo el motivo de «se queda solo con … y además pide de otros campos» (no dos campos a la vez ni listas sin nada en común:
+    ahí no se sabe qué quería). Solo un pivote que ya agrupa por documento, de consulta.vDatoExtraido sola o unida (JOIN) a las vistas de documentos y
+    expedientes, que no tienen columnas de un campo. Sin otros agregados que MAX y MIN (un SUM o un COUNT contarían todos los campos), sin columnas de un
+    campo fuera de un CASE que diga de qué campo, y sin grupos que se repiten (`campo LIKE`, una llave con corchetes, agrupar por `fila`): ahí juntar
+    los campos del documento cambia lo que trae cada renglón. Cualquier otra forma devuelve None y se le pide la corrección al modelo, como antes."""
+    limpia = sql.strip()
+    while limpia.endswith(";"):
+        limpia = limpia[:-1].rstrip()
+    motivo = campo_que_no_llega(limpia)
+    if not motivo or not motivo.startswith("la consulta se queda solo con"):
+        return None
+    mascara = _enmascarar(limpia)
+    if re.search(
+        r"\b(?:WITH|UNION|EXCEPT|INTERSECT|OPTION|FOR|OVER|ROLLUP|CUBE|GROUPING|LEFT|RIGHT|FULL|CROSS|OUTER|APPLY|EXISTS|SUM|AVG|COUNT_BIG|"
+        r"STRING_AGG|STDEV|STDEVP|VAR|VARP)\b|\bCOUNT\s*\((?!\s*DISTINCT\b)|\bcampo\s+(?:NOT\s+)?LIKE\b",
+        mascara, re.I,
+    ):
+        return None
+    # Un nombre entre corchetes con punto (`[de].valor`) o de tres partes (`consulta.vDatoExtraido.valor`): no se sabe de qué vista es.
+    if re.search(r"\]\s*\.|\.\s*\[|\bconsulta\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\.", mascara, re.I):
+        return None
+    if any("[" in limpia[m.start() + 1 : m.end() - 1] for m in re.finditer(r"'[^']*'", mascara)):
+        return None  # una llave de un grupo que se repite ('socios[1].nombre')
+    desde = _al_nivel(mascara, re.compile(r"\bFROM\b", re.I), 0)
+    donde = _al_nivel(mascara, re.compile(r"\bWHERE\b", re.I), 0)
+    agrupa = _al_nivel(mascara, re.compile(r"\bGROUP\s+BY\b", re.I), 0)
+    if not desde or not donde or not agrupa or not desde.end() <= donde.start() < agrupa.start():
+        return None
+    fin_del_where = _al_nivel(mascara, _FIN_DEL_WHERE, donde.end())
+    if not fin_del_where or fin_del_where.start() != agrupa.start():
+        return None
+    tras = _al_nivel(mascara, re.compile(r"\bHAVING\b|\bORDER\s+BY\b", re.I), agrupa.end())
+    tener = tras if tras and tras.group(0).upper() == "HAVING" else None
+    orden = _al_nivel(mascara, re.compile(r"\bORDER\s+BY\b", re.I), tener.end()) if tener else tras
+    # Las fuentes: una sola consulta.vDatoExtraido y, si hay JOIN, solo vistas de documentos o expedientes; el ON no habla de campos.
+    fuentes = mascara[desde.end() : donde.start()]
+    vistas = [v.lower() for v in re.findall(r"\bconsulta\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", fuentes, re.I)]
+    if vistas.count("vdatoextraido") != 1 or any(v != "vdatoextraido" and v not in _VISTAS_DE_DOCUMENTO for v in vistas):
+        return None
+    if _DE_UN_CAMPO.search(fuentes):
+        return None
+    datos = _VISTA_DE_DATOS.search(mascara, desde.end(), donde.start())
+    alias = (datos.group(1) if datos else None) or "vDatoExtraido"
+
+    def de_otra_vista(m: re.Match) -> bool:
+        return m.group(1) is not None and m.group(1).casefold() != alias.casefold()
+
+    # El WHERE, condición por condición (sin OR, CASE ni NOT: `campo_que_no_llega` no opina de otro): las de un campo, y las del documento.
+    del_documento, de_un_campo = [], []
+    for a, b in _condiciones(mascara, donde.end(), agrupa.start()):
+        texto = limpia[a:b].strip()
+        if not texto:
+            return None
+        usos = list(_DE_UN_CAMPO.finditer(mascara, a, b))
+        if any(de_otra_vista(u) for u in usos):
+            return None
+        (de_un_campo if usos else del_documento).append(texto)
+    if not de_un_campo:
+        return None
+    # El GROUP BY: columnas sueltas, con el documento entre ellas y ninguna de un campo salvo la página (que se quita).
+    fin_lista = tras.start() if tras else len(mascara)
+    agrupadas, pos = [], agrupa.end()
+    if "(" in mascara[agrupa.end() : fin_lista]:
+        return None
+    for trozo in mascara[agrupa.end() : fin_lista].split(","):
+        texto = limpia[pos : pos + len(trozo)].strip()
+        agrupadas.append((texto, re.sub(r"\s+", "", trozo).split(".")[-1].lower()))
+        pos += len(trozo) + 1
+    if not any(n == "documento" for _, n in agrupadas):
+        return None
+    if any(n in ("campo", "nombrecampo", "valor", "valornumero", "valorfecha", "fila", "confianza", "corregido", "motivosinvalor") for _, n in agrupadas):
+        return None
+    pagina_agrupa = any(n == "pagina" for _, n in agrupadas)
+    # Fuera del WHERE, una columna de un campo solo dentro de un CASE que diga de qué campo (el pivote); la página, además, suelta en el SELECT.
+    casos = [(a, b) for a, b in _casos(mascara) if re.search(r"\b(?:campo|nombreCampo)\b", mascara[a:b], re.I)]
+    suelta = None
+    for u in _DE_UN_CAMPO.finditer(mascara):
+        if donde.end() <= u.start() < agrupa.start():
+            continue
+        if de_otra_vista(u):
+            return None
+        if any(a <= u.start() < b for a, b in casos):
+            continue
+        if u.group(2).lower() == "pagina" and pagina_agrupa:
+            if agrupa.end() <= u.start() < fin_lista:
+                continue
+            if u.start() < desde.start() and suelta is None:
+                suelta = u
+                continue
+        return None
+    condicion = " AND ".join(de_un_campo)
+    seleccion = limpia[: desde.start()].rstrip()
+    if suelta is not None:
+        item = None
+        for m in _PAGINA_SUELTA.finditer(mascara, 0, desde.end()):
+            if m.start(1) == suelta.start():
+                item = m
+        if item is None:
+            return None
+        cambio = f"MAX(CASE WHEN {condicion} THEN {limpia[item.start(1) : item.end(1)]} END)" + ("" if item.group(2) else " AS pagina")
+        seleccion = seleccion[: item.start(1)] + cambio + seleccion[item.end(1) :]
+    nueva = f"{seleccion} {limpia[desde.start() : donde.start()].strip()}"
+    if del_documento:
+        nueva += " WHERE " + " AND ".join(del_documento)
+    nueva += " GROUP BY " + ", ".join(t for t, n in agrupadas if n != "pagina")
+    cumple = f"MAX(CASE WHEN {condicion} THEN 1 ELSE 0 END) = 1"
+    if tener:
+        nueva += f" HAVING ({limpia[tener.end() : orden.start() if orden else len(limpia)].strip()}) AND {cumple}"
+    else:
+        nueva += f" HAVING {cumple}"
+    if orden:
+        nueva += f" {limpia[orden.start() :].strip()}"
+    return nueva if campo_que_no_llega(nueva) is None else None
+
+
 #: Los tipos documentales del expediente desde el que se pregunta (los de sus documentos, extraídos o solo clasificados).
 CONSULTA_TIPOS_DEL_EXPEDIENTE = "SELECT DISTINCT tipoDocumental FROM consulta.vDocumentoDeExpediente WHERE tipoDocumental IS NOT NULL"
 #: `tipoDocumental = '…'`, `tipoDocumentalId = '…'` o la apertura de su `IN (…)`, en el SQL enmascarado.
@@ -1253,6 +1437,26 @@ _COLUMNA_INVALIDA = re.compile(r"Invalid column name '([^']+)'")
 _DE_DATOS = re.compile(r"\bFROM\s+consulta\.vDatoExtraido\b(?:\s+(?:AS\s+)?(?!(?:WHERE|GROUP|ORDER|HAVING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|OUTER|UNION|ON)\b)([A-Za-z_][A-Za-z0-9_]*))?", re.I)
 _COLUMNAS_DE_RENGLON = re.compile(r"\b(?:campo|nombreCampo|valor|valorNumero|valorFecha|fila|pagina|confianza|corregido|motivoSinValor|extraidoEn)\b", re.I)
 PIVOTE = "llaves_como_columnas"
+#: `documento IN (SELECT …` (con alias o sin él): la subconsulta que elige los documentos.
+_DOCUMENTOS_DE_SUBCONSULTA = re.compile(r"(?<![\w.\]])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?documento\s+IN\s*\(\s*(?=SELECT\b)", re.I)
+
+
+def _sin_subconsultas_de_documentos(mascara: str) -> tuple[str, list[tuple[int, int]]] | None:
+    """La máscara con lo de adentro de cada `documento IN (SELECT …)` en blanco (mismo largo) y dónde estaba cada una; None si un paréntesis no
+    cierra. Lo que queda es la consulta de afuera."""
+    salida, trozos = list(mascara), []
+    for m in _DOCUMENTOS_DE_SUBCONSULTA.finditer(mascara):
+        if trozos and m.start() < trozos[-1][1]:
+            continue  # está dentro de otra, que ya quedó en blanco entera
+        nivel, j = 1, m.end()
+        while j < len(mascara) and nivel:
+            nivel += {"(": 1, ")": -1}.get(mascara[j], 0)
+            j += 1
+        if nivel:
+            return None
+        trozos.append((m.end(), j - 1))
+        salida[m.end() : j - 1] = " " * (j - 1 - m.end())
+    return "".join(salida), trozos
 
 
 def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | None:
@@ -1265,7 +1469,12 @@ def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | 
     - si filtra UN campo en el WHERE (`campo = '…'`: un renglón por documento), se une a ese renglón por documento;
     - si no usa ninguna columna de renglón (campo, valor, pagina…), lee directamente del CTE, que trae documento, archivo y tipo documental.
     Solo una consulta de UN SELECT sobre consulta.vDatoExtraido, sin JOIN, sin OR en el WHERE, y con TODAS las columnas rechazadas siendo llaves de
-    campos del catálogo (no de grupos que se repiten). De cualquier otra no dice nada y se le pide la corrección al modelo, como siempre."""
+    campos del catálogo (no de grupos que se repiten). De cualquier otra no dice nada y se le pide la corrección al modelo, como siempre.
+
+    Desde el 2026-12-17 también cuando, además, elige los documentos con `documento IN (SELECT …)` (`SELECT SUM(sesiones_asistidas) … WHERE
+    documento IN (SELECT documento … HAVING MAX(CASE WHEN campo = 'nombre_empleado' AND valor LIKE '%Carlos%' …) = 1)`, «¿Cuántas sesiones asistió
+    Carlos Medina?» en la prueba de QA): esas subconsultas se dejan tal cual, siempre que no usen llaves como columnas, y lo demás se revisa y se
+    reescribe como antes. El mismo día: un `campo IN (…)` con solo esas llaves se quita (lo trae el CTE), y `IS NOT NULL` ya no cuenta como NOT."""
     llaves = list(dict.fromkeys(_COLUMNA_INVALIDA.findall(mensaje or "")))
     if not llaves:
         return None
@@ -1277,18 +1486,30 @@ def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | 
     if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ll) or ll.casefold() not in tipos for ll in llaves):
         return None
     mascara = _enmascarar(sql)
-    if len(re.findall(r"\bSELECT\b", mascara, re.I)) != 1 or re.search(r"\b(?:JOIN|APPLY|WITH|UNION|EXCEPT|INTERSECT)\b", mascara, re.I):
+    if re.search(r"\b(?:JOIN|APPLY|WITH|UNION|EXCEPT|INTERSECT)\b", mascara, re.I):
+        return None
+    # Las subconsultas `documento IN (SELECT …)` se quedan como están; lo que se revisa y se reescribe es la consulta de afuera (`afuera`: la
+    # máscara con ellas en blanco, del mismo largo, así que sus posiciones valen para `sql`).
+    quitadas = _sin_subconsultas_de_documentos(mascara)
+    if quitadas is None:
+        return None
+    afuera, subconsultas = quitadas
+    if len(re.findall(r"\bSELECT\b", afuera, re.I)) != 1:
         return None
     # La base no siempre nombra todas las columnas que rechaza: van también las demás llaves del catálogo que la consulta use como nombre.
     propias = {"documento", "archivo", "tipodocumentalid", "tipodocumental", "copias"} | {m.casefold() for m in _COLUMNAS_DE_RENGLON.pattern[5:-3].split("|")}
-    for palabra in dict.fromkeys(re.findall(r"(?<![.\w])[A-Za-z_][A-Za-z0-9_]*(?![\w(])", mascara)):
+    nombres = re.compile(r"(?<![.\w])[A-Za-z_][A-Za-z0-9_]*(?![\w(])")
+    for palabra in dict.fromkeys(nombres.findall(afuera)):
         if palabra.casefold() in tipos and palabra.casefold() not in propias and palabra.casefold() not in {ll.casefold() for ll in llaves}:
             llaves.append(palabra)
-    de = list(_DE_DATOS.finditer(mascara))
+    # Una subconsulta que también usa llaves como columnas ya no es este caso.
+    if any(p.casefold() in tipos and p.casefold() not in propias for a, b in subconsultas for p in nombres.findall(mascara[a:b])):
+        return None
+    de = list(_DE_DATOS.finditer(afuera))
     if len(de) != 1:
         return None
-    sigue = re.search(r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b", mascara[de[0].end() :], re.I)
-    if "," in mascara[de[0].end() : de[0].end() + sigue.start() if sigue else len(mascara)]:
+    sigue = re.search(r"\b(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY)\b", afuera[de[0].end() :], re.I)
+    if "," in afuera[de[0].end() : de[0].end() + sigue.start() if sigue else len(afuera)]:
         return None
     if re.search(r"\b" + PIVOTE + r"\b|\b_doc\b", mascara, re.I):
         return None
@@ -1300,15 +1521,33 @@ def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | 
 
     pivote = ", ".join(columna(ll) for ll in llaves)
     alias = de[0].group(1)
-    if not _COLUMNAS_DE_RENGLON.search(mascara):
+    if not _COLUMNAS_DE_RENGLON.search(afuera):
         cte = f"WITH {PIVOTE} AS (SELECT documento, archivo, tipoDocumentalId, tipoDocumental, {pivote} FROM consulta.vDatoExtraido GROUP BY documento, archivo, tipoDocumentalId, tipoDocumental) "
         return cte + sql[: de[0].start()] + f"FROM {PIVOTE}" + (f" {alias}" if alias else "") + sql[de[0].end() :]
-    donde = re.search(r"\bWHERE\b", mascara, re.I)
+    donde = re.search(r"\bWHERE\b", afuera, re.I)
     if not donde:
         return None
-    fin = _FIN_DEL_WHERE.search(mascara, donde.end())
-    trozo = mascara[donde.start() : fin.start() if fin else len(mascara)]
-    if re.search(r"\b(?:OR|CASE|IIF|NOT)\b", trozo, re.I) or len(_CAMPO_FILTRADO.findall(trozo)) != 1:
+    fin = _FIN_DEL_WHERE.search(afuera, donde.end())
+    fin_where = fin.start() if fin else len(afuera)
+    # `campo IN ('sesiones_programadas', 'sesiones_asistidas')` con solo llaves que la consulta ya usa como columnas: era para traer los renglones de
+    # esos campos, y el CTE ya los trae en uno por documento (unida a esos renglones, cada documento contaría dos veces). Si sin esa condición no queda
+    # ninguna columna de renglón, se quita y la consulta lee del CTE (NEX-634, 2026-12-17: «¿Cuántas sesiones le faltaron a Carlos Medina?»); si
+    # queda alguna, tampoco se puede unir (sin un `campo = '…'` serían varios renglones por documento) y no se reescribe.
+    condiciones = _condiciones(afuera, donde.end(), fin_where)
+    de_quien = rf"(?:{re.escape(alias)}\s*\.\s*)?" if alias else ""
+    mias = {ll.casefold() for ll in llaves}
+    sobran = [
+        (a, b) for a, b in condiciones
+        if re.fullmatch(rf"\s*{de_quien}campo\s+IN\s*\([\s',]*\)\s*", afuera[a:b], re.I)
+        and (textos := re.findall(r"'([^']*)'", sql[a:b])) and all(t.casefold() in mias for t in textos)
+    ]
+    if sobran:
+        quedan = [sql[a:b].strip() for a, b in condiciones if (a, b) not in sobran]
+        sin_ellas = sql[: donde.start()] + (f"WHERE {' AND '.join(quedan)} " if quedan else "") + sql[fin_where:].lstrip()
+        return llaves_como_columnas(sin_ellas.strip(), mensaje, catalogo)
+    trozo = afuera[donde.start() : fin_where]
+    # `IS NOT NULL` no niega ninguna condición: no cuenta como NOT (NEX-634, 2026-12-17: «¿Cuántos empleados tienen convocatoria registrada?»).
+    if re.search(r"\b(?:OR|CASE|IIF|NOT)\b", re.sub(r"\bIS\s+NOT\s+NULL\b", "IS NULL", trozo, flags=re.I), re.I) or len(_CAMPO_FILTRADO.findall(trozo)) != 1:
         return None
     cte = f"WITH {PIVOTE} AS (SELECT documento AS _doc, {pivote} FROM consulta.vDatoExtraido GROUP BY documento) "
     quien = alias or "consulta.vDatoExtraido"
@@ -2044,6 +2283,36 @@ def explicacion_con_lo_tomado(explicacion: str, tomado: str | None, sin_respaldo
     return f"Tomé {tomado} de tu pregunta anterior. {explicacion}".strip()[:300]
 
 
+#: NEX-634 «BS-09»: si el modelo no ha contestado en este tiempo, se le hace la misma petición otra vez y vale la primera que llegue bien. Medido el
+#: 2026-12-17 con 220 llamadas: casi todas tardan de 1 a 2.6 s, pero unas pocas se atoran 6, 9, 15 y hasta 22 s, y esa espera se sumaba entera a la
+#: respuesta; la segunda petición casi siempre llega en un par de segundos. Pasa en 2 o 3 de cada 100 llamadas, así que el costo extra es poco.
+RESPALDO_DEL_MODELO_S = 3.0
+
+
+async def _llamar_al_modelo(cabeceras: dict, cuerpo: dict) -> tuple[int, object]:
+    """`gemini._llamar` con una segunda petición de respaldo si la primera se atora (`RESPALDO_DEL_MODELO_S`). Vale la primera que conteste 200; si
+    ninguna, lo que dijo la última (o su excepción). Una respuesta mala que llega ANTES del tope (un 429 de cuota, por ejemplo) no se repite. La que
+    sobra se cancela."""
+    tareas = [asyncio.create_task(gemini._llamar(gemini._url(), cabeceras, cuerpo, GEMINI_TIMEOUT))]
+    try:
+        listas, _ = await asyncio.wait(tareas, timeout=RESPALDO_DEL_MODELO_S)
+        if not listas:
+            logger.info("Búsqueda: el modelo no contestó en %s s; se le pide otra vez y vale la primera que llegue.", RESPALDO_DEL_MODELO_S)
+            tareas.append(asyncio.create_task(gemini._llamar(gemini._url(), cabeceras, cuerpo, GEMINI_TIMEOUT)))
+        pendientes, ultima = set(tareas), None
+        while pendientes:
+            listas, pendientes = await asyncio.wait(pendientes, return_when=asyncio.FIRST_COMPLETED)
+            for t in listas:
+                ultima = t
+                if t.exception() is None and t.result()[0] == 200:
+                    return t.result()
+        return ultima.result()
+    finally:
+        for t in tareas:
+            if not t.done():
+                t.cancel()
+
+
 async def escribir(
     pregunta: str,
     catalogo: str | list[dict],
@@ -2073,7 +2342,7 @@ async def escribir(
     }
     cabeceras = {"Authorization": f"Bearer {token}", "x-goog-user-project": gemini.DOCAI_PROJECT_ID}
     try:
-        estado, respuesta = await gemini._llamar(gemini._url(), cabeceras, cuerpo, GEMINI_TIMEOUT)
+        estado, respuesta = await _llamar_al_modelo(cabeceras, cuerpo)
     except httpx.TimeoutException as exc:
         logger.warning("Búsqueda: el modelo no contestó en %s s (modelo %s).", GEMINI_TIMEOUT, GEMINI_MODELO)
         raise ModeloNoDisponible(MENSAJE_FALLO, 502) from exc
@@ -2144,12 +2413,14 @@ def _primeros(ejemplos: list[Ejemplo], cuantos: int) -> list[Ejemplo]:
 
 
 async def elegir_ejemplos(
-    tenant: str, pregunta: str, registro: dict | None = None, operaciones: list[busqueda_conectores.Operacion] | None = None
+    tenant: str, pregunta: str, registro: dict | None = None, operaciones: list[busqueda_conectores.Operacion] | None = None,
+    adelantado: asyncio.Task | None = None,
 ) -> list[Ejemplo]:
     """Los ejemplos para esta pregunta: los `BUSQUEDA_EJEMPLOS_POR_PREGUNTA` más parecidos por significado entre los comunes y los aprobados de ESTA
     organización, con el más parecido al final (junto a la pregunta). Si caben todos, van todos sin sacar vectores. Si los vectores fallan, el juego
     común y los aprobados más recientes. Suma a `registro` los tokens del modelo de vectores. `operaciones` (NEX-659), las de los conectores que la Búsqueda
-    puede usar: un ejemplo que usó otra se deja fuera, y los que usaron una de estas van además de los otros."""
+    puede usar: un ejemplo que usó otra se deja fuera, y los que usaron una de estas van además de los otros. `adelantado` (NEX-634 «BS-09»), el vector
+    de `pregunta` si ya se pidió (`_responder` lo pide mientras prepara lo demás: `embeddings.vectores([pregunta])`); sin él, se pide aquí."""
     base = comunes()
     filas, aprobados = [], []
     for f in await asyncio.to_thread(bitacora.ejemplos_para_elegir, tenant):
@@ -2167,8 +2438,13 @@ async def elegir_ejemplos(
     try:
         faltan_comunes = [e for e in base if (etiqueta, e.pregunta) not in _VECTORES_COMUNES]
         faltan_aprobados = [(e, f) for e, f in zip(aprobados, filas) if not f["vector"] or f["etiqueta"] != etiqueta]
-        textos = [pregunta] + [e.pregunta for e in faltan_comunes] + [e.pregunta for e, _ in faltan_aprobados]
-        vectores, tokens = await embeddings.vectores(textos)
+        textos = [e.pregunta for e in faltan_comunes] + [e.pregunta for e, _ in faltan_aprobados]
+        if adelantado is not None:
+            (de_la_pregunta,), tokens = await adelantado
+            otros, mas = await embeddings.vectores(textos)  # casi siempre ninguno: los comunes se sacan al arrancar y los aprobados se guardan
+            vectores, tokens = [de_la_pregunta, *otros], tokens + mas
+        else:
+            vectores, tokens = await embeddings.vectores([pregunta, *textos])
         if registro is not None:
             registro["embeddings"] += tokens
     except embeddings.SinEmbeddings as exc:
@@ -2319,8 +2595,10 @@ def _datos_con_nombre(filas: list[list], catalogo: list[dict]) -> list[list]:
 
 
 #: Con conectores, cuánto se espera lo que escribe el modelo sin ellos a la vista cuando ya se sabe que no hace falta ninguno (NEX-659). Casi siempre ya
-#: llegó; si se atora, vale lo que escribió con ellos.
-ESPERA_DE_SIEMPRE_S = 10
+#: llegó; si se atora, vale lo que escribió con ellos. Medido el 2026-12-17 (NEX-634, 21 preguntas × 2): en 19 de 42 ya estaba, casi todas las demás
+#: llegaban en menos de 0.3 s de más, y las que no tardaban 0.5, 1.3 y 13.9 s. Antes eran 10 s; con 1.5 s se quitan los picos grandes y solo en 1 de 42
+#: vale lo escrito con los conectores a la vista (un tope más corto ahorra poco más y cambiaría la consulta en más preguntas).
+ESPERA_DE_SIEMPRE_S = 1.5
 #: Las que ya nadie espera y se dejan terminar: sin una referencia, Python las puede borrar a medias.
 _EN_CURSO: set[asyncio.Task] = set()
 
@@ -2339,12 +2617,21 @@ async def _responder(
     tope = await asyncio.to_thread(bitacora.tope_alcanzado, tenant, registro["usuario"])
     if tope is not None:
         raise tope
-    catalogo = await asyncio.to_thread(catalogo_de, tenant)
-    # NEX-612: también los procesos (sus nombres, las palabras de su Resultado y sus valores finales), para que «la Revisión de Completitud» se reconozca.
-    procesos_org = await asyncio.to_thread(procesos_de, tenant)
+    # NEX-634 «BS-09»: el vector de la pregunta (con el que se eligen los ejemplos) se pide YA, mientras se lee lo demás: eran de 150 a 770 ms en fila,
+    # después de preparar. Si al final se reusa una respuesta de antes, se cancela. Los ejemplos se eligen con la anterior, si sigue una conversación
+    # («¿y de esas?» sola no dice nada).
+    para_elegir = f"{historial[-1]['pregunta']} {pregunta}" if historial else pregunta
+    adelantado: asyncio.Task | None = None
+    if not (expediente and pide_resumen(pregunta)):
+        adelantado = asyncio.create_task(embeddings.vectores([para_elegir]))
+        _EN_CURSO.add(adelantado)
+        adelantado.add_done_callback(_termino)
+    # El catálogo, los procesos (NEX-612: sus nombres, las palabras de su Resultado y sus valores finales, para que «la Revisión de Completitud» se
+    # reconozca) y los conectores que puede usar la Búsqueda (NEX-659; si cambian, una respuesta de antes ya no se reusa), a la vez.
+    catalogo, procesos_org, operaciones = await asyncio.gather(
+        asyncio.to_thread(catalogo_de, tenant), asyncio.to_thread(procesos_de, tenant), asyncio.to_thread(busqueda_conectores.disponibles, tenant)
+    )
     texto_catalogo = _catalogo_en_texto(catalogo, procesos_org)
-    # NEX-659: y los conectores que puede usar la Búsqueda, si quien administra dejó alguno. Si cambian, una respuesta de antes ya no se reusa.
-    operaciones = await asyncio.to_thread(busqueda_conectores.disponibles, tenant)
     texto_conectores = busqueda_conectores.en_texto(operaciones)
     registro["huella"] = hashlib.sha256("\n\n".join(filter(None, (texto_catalogo, texto_conectores))).encode("utf-8")).hexdigest()
     # NEX-612: desde un expediente, la conexión lo fija (todas las vistas solo traen lo suyo).
@@ -2459,14 +2746,15 @@ async def _responder(
             respuesta.columnas_dinero = de_dinero(sql, respuesta.columnas)
             if por_mejorar is None:
                 registro.update(anotado)
+                if adelantado is not None:
+                    adelantado.cancel()  # se reusó: el vector ya no hace falta
                 return respuesta
             logger.info("Búsqueda: la consulta de %s %s; se le pregunta al modelo.", fuente["id"], por_mejorar)
             respaldo = respuesta, anotado
 
-    # Los ejemplos se eligen por el significado de la pregunta; si sigue una conversación, junto con la anterior («¿y de esas?» sola no dice nada).
-    para_elegir = f"{historial[-1]['pregunta']} {pregunta}" if historial else pregunta
+    # Los ejemplos se eligen por el significado de la pregunta (`para_elegir`, arriba); su vector ya se pidió (`adelantado`), aquí solo se espera lo que falte.
     t_ejemplos = time.monotonic()
-    ejemplos = await elegir_ejemplos(tenant, para_elegir, registro, operaciones)
+    ejemplos = await elegir_ejemplos(tenant, para_elegir, registro, operaciones, adelantado)
     tiempos["ejemplos"] = _ms(t_ejemplos)
     registro["ejemplos"] = [e.id for e in ejemplos]
     registro["modelo"] = GEMINI_MODELO
@@ -2585,6 +2873,19 @@ async def _responder(
             logger.info("Búsqueda: intento %s no pasó (%s).", intento, motivo[:200])
             # Llaves de campos usadas como columnas: se reescribe aquí, sin otra llamada al modelo. Si la reescrita no corre, se le pide la corrección.
             r = None
+            if isinstance(exc, ConsultaInvalida):
+                # NEX-634 «BS-09»: se queda con un campo en el WHERE y pide otros. Se pasa al HAVING aquí (`campo_al_having`), sin otra llamada al
+                # modelo: es lo que él escribía en la segunda vuelta. Aunque salga vacía (lo que pedía no está), vale; si no corre, se le pide a él.
+                try:
+                    al_having = campo_al_having(escrito["consulta"])
+                    if al_having:
+                        al_having = revisar(al_having)
+                        r = await correr(al_having)
+                        sql = escrito["consulta"] = al_having
+                        logger.info("Búsqueda: la consulta se quedaba con un campo en el WHERE y pedía otros; la condición pasó al HAVING sin el modelo.")
+                except Exception as exc2:  # noqa: BLE001  (es una ayuda: si falla, sigue el camino de siempre)
+                    r = None
+                    logger.info("Búsqueda: la consulta con la condición en el HAVING no corrió (%s); se le pide la corrección al modelo.", str(exc2)[:200])
             if isinstance(exc, consulta.ConsultaRechazada):
                 try:
                     arreglada = llaves_como_columnas(escrito["consulta"].strip().rstrip(";"), exc.mensaje, catalogo)

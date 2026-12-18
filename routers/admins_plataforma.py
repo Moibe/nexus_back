@@ -173,18 +173,23 @@ def _anotar(accion: str, usuario_guid: str, **datos) -> None:
     summary="Listar los administradores de plataforma",
     description=(
         "Los que existen, en el orden de su alta, con su estado (`pendiente`, `activo` o `inactivo`). Los retirados ya no salen. "
-        "Cada uno trae `creados`: las cuentas que dio de alta (según la bitácora), con su rol, su organización y su estado."
+        "Cada uno trae `creados`: las cuentas que dio de alta (según la bitácora), con su rol, su organización y su estado. "
+        "`retirados` son los administradores de plataforma que ya se retiraron y dieron de alta alguna cuenta (del retiro más reciente "
+        "al más viejo), con `retiradoEn`, `motivo` y sus `creados`: retirar a un superadmin no toca las cuentas que creó, y así se "
+        "siguen viendo. Uno retirado que no creó ninguna no sale."
     ),
 )
 def listar():
     try:
         admins = usuarios.administradores_de_plataforma()
+        retirados = usuarios.administradores_retirados()
         creados = _creados_por_actor()
     except ErrorAlmacen as exc:
         raise almacen_no_disponible(exc) from exc
     return {
         "total": len(admins),
         "administradores": [{**_resumen(u), "creados": creados.get(u["guid"], [])} for u in admins],
+        "retirados": [{**r, "creados": creados[r["guid"]]} for r in retirados if creados.get(r["guid"])],
     }
 
 
