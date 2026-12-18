@@ -697,6 +697,28 @@ for sql, por_que in (
     ("SELECT curp FROM consulta.vDatoExtraido WHERE documento IN (SELECT documento FROM consulta.vDatoExtraido", "con un paréntesis sin cerrar"),
 ):
     rev(f"no se reescribe {por_que}", busqueda.llaves_como_columnas(sql, "Invalid column name 'curp'.", cat_a) is None)
+# 2026-12-17, las dos formas que seguían pidiendo la segunda vuelta en dev. `… AND valor IS NOT NULL` («¿Cuántos empleados tienen convocatoria
+# registrada?»): el IS NOT NULL no es una negación. Y `campo IN (…)` con solo llaves que ya van como columnas («¿Cuántas sesiones le faltaron a
+# Carlos Medina?»): sobra, el pivote las trae en un renglón por documento.
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "cuántas curp distintas hay en las INE con nombre",
+              {"consulta": "SELECT COUNT(DISTINCT curp) AS [CURP distintas] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' AND campo = 'nombre' AND valor IS NOT NULL",
+               "explicacion": "", "noSePuede": None})
+rev("con `valor IS NOT NULL`: se une al renglón del nombre y cuenta 1, con UNA llamada al modelo",
+    r.status_code == 200 and r.json()["filas"] == [[1]] and len(llamadas) == antes + 1, r.text[:400])
+antes = len(llamadas)
+r = preguntar(a_admin, ORG_A, "nombre y curp de las INE, filtrando esos dos campos",
+              {"consulta": "SELECT documento, archivo AS [Archivo], nombre AS [Nombre], curp AS [CURP] FROM consulta.vDatoExtraido WHERE tipoDocumental = 'INE' "
+                           "AND campo IN ('nombre', 'curp') ORDER BY archivo", "explicacion": "", "noSePuede": None})
+rev("con `campo IN` de solo esas llaves: se quita y lee del pivote, un renglón por documento y UNA llamada al modelo",
+    r.status_code == 200 and [f[-3:] for f in r.json()["filas"]] == [["ine-ana.pdf", "ANA PRUEBA LOPEZ", "PRLA900101MDFXXX01"], ["ine-juan.pdf", "JUAN PÉREZ", None]]
+    and len(llamadas) == antes + 1 and "campo IN" not in (r.json().get("consulta") or "").split(") SELECT", 1)[-1], r.text[:400])
+for sql, por_que in (
+    ("SELECT curp FROM consulta.vDatoExtraido WHERE campo IN ('curp', 'vigencia')", "si el `campo IN` trae un campo que no va como columna"),
+    ("SELECT valor, curp FROM consulta.vDatoExtraido WHERE campo IN ('curp')", "si sin el `campo IN` queda una columna de renglón"),
+    ("SELECT curp FROM consulta.vDatoExtraido WHERE campo = 'nombre' AND valor IS NOT NULL AND NOT valor = 'x'", "con un NOT de verdad"),
+):
+    rev(f"no se reescribe {por_que}", busqueda.llaves_como_columnas(sql, "Invalid column name 'curp'.", cat_a) is None)
 
 # ── [10] El corchete de un grupo en LIKE ────────────────────────────────────────────────────────────────────────────────────────────────
 titulo("10 · el índice de un grupo en un LIKE se escapa (NEX-638 «BS-13»)")

@@ -1084,6 +1084,29 @@ _VISTA_DE_DATOS = re.compile(
 )
 #: Lo que parte el WHERE en condiciones: los paréntesis, el BETWEEN (su AND no separa) y los AND.
 _TROZOS_DEL_WHERE = re.compile(r"[()]|\bBETWEEN\b|\bAND\b", re.I)
+
+
+def _condiciones(mascara: str, desde: int, hasta: int) -> list[tuple[int, int]]:
+    """Dónde está cada condición del WHERE (entre `desde` y `hasta` de la consulta enmascarada): lo que separan los AND de afuera de todo paréntesis,
+    sin contar el AND de un BETWEEN."""
+    trozos, inicio, hondo, entre = [], desde, 0, 0
+    for m in _TROZOS_DEL_WHERE.finditer(mascara, desde, hasta):
+        t = m.group(0).upper()
+        if t == "(":
+            hondo += 1
+        elif t == ")":
+            hondo -= 1
+        elif hondo == 0 and t == "BETWEEN":
+            entre += 1
+        elif hondo == 0 and entre:
+            entre -= 1
+        elif hondo == 0:
+            trozos.append((inicio, m.start()))
+            inicio = m.end()
+    trozos.append((inicio, hasta))
+    return trozos
+
+
 #: `pagina` como columna suelta del SELECT (con su alias o sin él), justo antes de otra columna o del FROM.
 _PAGINA_SUELTA = re.compile(r",\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?pagina)\s*(AS\s+(?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*)\s*)?(?=,|\bFROM\b)", re.I)
 
@@ -1160,23 +1183,8 @@ def campo_al_having(sql: str) -> str | None:
         return m.group(1) is not None and m.group(1).casefold() != alias.casefold()
 
     # El WHERE, condición por condición (sin OR, CASE ni NOT: `campo_que_no_llega` no opina de otro): las de un campo, y las del documento.
-    trozos, inicio, hondo, entre = [], donde.end(), 0, 0
-    for m in _TROZOS_DEL_WHERE.finditer(mascara, donde.end(), agrupa.start()):
-        t = m.group(0).upper()
-        if t == "(":
-            hondo += 1
-        elif t == ")":
-            hondo -= 1
-        elif hondo == 0 and t == "BETWEEN":
-            entre += 1
-        elif hondo == 0 and entre:
-            entre -= 1
-        elif hondo == 0:
-            trozos.append((inicio, m.start()))
-            inicio = m.end()
-    trozos.append((inicio, agrupa.start()))
     del_documento, de_un_campo = [], []
-    for a, b in trozos:
+    for a, b in _condiciones(mascara, donde.end(), agrupa.start()):
         texto = limpia[a:b].strip()
         if not texto:
             return None
@@ -1466,7 +1474,7 @@ def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | 
     Desde el 2026-12-17 también cuando, además, elige los documentos con `documento IN (SELECT …)` (`SELECT SUM(sesiones_asistidas) … WHERE
     documento IN (SELECT documento … HAVING MAX(CASE WHEN campo = 'nombre_empleado' AND valor LIKE '%Carlos%' …) = 1)`, «¿Cuántas sesiones asistió
     Carlos Medina?» en la prueba de QA): esas subconsultas se dejan tal cual, siempre que no usen llaves como columnas, y lo demás se revisa y se
-    reescribe como antes."""
+    reescribe como antes. El mismo día: un `campo IN (…)` con solo esas llaves se quita (lo trae el CTE), y `IS NOT NULL` ya no cuenta como NOT."""
     llaves = list(dict.fromkeys(_COLUMNA_INVALIDA.findall(mensaje or "")))
     if not llaves:
         return None
@@ -1520,8 +1528,26 @@ def llaves_como_columnas(sql: str, mensaje: str, catalogo: list[dict]) -> str | 
     if not donde:
         return None
     fin = _FIN_DEL_WHERE.search(afuera, donde.end())
-    trozo = afuera[donde.start() : fin.start() if fin else len(afuera)]
-    if re.search(r"\b(?:OR|CASE|IIF|NOT)\b", trozo, re.I) or len(_CAMPO_FILTRADO.findall(trozo)) != 1:
+    fin_where = fin.start() if fin else len(afuera)
+    # `campo IN ('sesiones_programadas', 'sesiones_asistidas')` con solo llaves que la consulta ya usa como columnas: era para traer los renglones de
+    # esos campos, y el CTE ya los trae en uno por documento (unida a esos renglones, cada documento contaría dos veces). Si sin esa condición no queda
+    # ninguna columna de renglón, se quita y la consulta lee del CTE (NEX-634, 2026-12-17: «¿Cuántas sesiones le faltaron a Carlos Medina?»); si
+    # queda alguna, tampoco se puede unir (sin un `campo = '…'` serían varios renglones por documento) y no se reescribe.
+    condiciones = _condiciones(afuera, donde.end(), fin_where)
+    de_quien = rf"(?:{re.escape(alias)}\s*\.\s*)?" if alias else ""
+    mias = {ll.casefold() for ll in llaves}
+    sobran = [
+        (a, b) for a, b in condiciones
+        if re.fullmatch(rf"\s*{de_quien}campo\s+IN\s*\([\s',]*\)\s*", afuera[a:b], re.I)
+        and (textos := re.findall(r"'([^']*)'", sql[a:b])) and all(t.casefold() in mias for t in textos)
+    ]
+    if sobran:
+        quedan = [sql[a:b].strip() for a, b in condiciones if (a, b) not in sobran]
+        sin_ellas = sql[: donde.start()] + (f"WHERE {' AND '.join(quedan)} " if quedan else "") + sql[fin_where:].lstrip()
+        return llaves_como_columnas(sin_ellas.strip(), mensaje, catalogo)
+    trozo = afuera[donde.start() : fin_where]
+    # `IS NOT NULL` no niega ninguna condición: no cuenta como NOT (NEX-634, 2026-12-17: «¿Cuántos empleados tienen convocatoria registrada?»).
+    if re.search(r"\b(?:OR|CASE|IIF|NOT)\b", re.sub(r"\bIS\s+NOT\s+NULL\b", "IS NULL", trozo, flags=re.I), re.I) or len(_CAMPO_FILTRADO.findall(trozo)) != 1:
         return None
     cte = f"WITH {PIVOTE} AS (SELECT documento AS _doc, {pivote} FROM consulta.vDatoExtraido GROUP BY documento) "
     quien = alias or "consulta.vDatoExtraido"
