@@ -2283,6 +2283,36 @@ def explicacion_con_lo_tomado(explicacion: str, tomado: str | None, sin_respaldo
     return f"Tomé {tomado} de tu pregunta anterior. {explicacion}".strip()[:300]
 
 
+#: NEX-634 «BS-09»: si el modelo no ha contestado en este tiempo, se le hace la misma petición otra vez y vale la primera que llegue bien. Medido el
+#: 2026-12-17 con 220 llamadas: casi todas tardan de 1 a 2.6 s, pero unas pocas se atoran 6, 9, 15 y hasta 22 s, y esa espera se sumaba entera a la
+#: respuesta; la segunda petición casi siempre llega en un par de segundos. Pasa en 2 o 3 de cada 100 llamadas, así que el costo extra es poco.
+RESPALDO_DEL_MODELO_S = 3.0
+
+
+async def _llamar_al_modelo(cabeceras: dict, cuerpo: dict) -> tuple[int, object]:
+    """`gemini._llamar` con una segunda petición de respaldo si la primera se atora (`RESPALDO_DEL_MODELO_S`). Vale la primera que conteste 200; si
+    ninguna, lo que dijo la última (o su excepción). Una respuesta mala que llega ANTES del tope (un 429 de cuota, por ejemplo) no se repite. La que
+    sobra se cancela."""
+    tareas = [asyncio.create_task(gemini._llamar(gemini._url(), cabeceras, cuerpo, GEMINI_TIMEOUT))]
+    try:
+        listas, _ = await asyncio.wait(tareas, timeout=RESPALDO_DEL_MODELO_S)
+        if not listas:
+            logger.info("Búsqueda: el modelo no contestó en %s s; se le pide otra vez y vale la primera que llegue.", RESPALDO_DEL_MODELO_S)
+            tareas.append(asyncio.create_task(gemini._llamar(gemini._url(), cabeceras, cuerpo, GEMINI_TIMEOUT)))
+        pendientes, ultima = set(tareas), None
+        while pendientes:
+            listas, pendientes = await asyncio.wait(pendientes, return_when=asyncio.FIRST_COMPLETED)
+            for t in listas:
+                ultima = t
+                if t.exception() is None and t.result()[0] == 200:
+                    return t.result()
+        return ultima.result()
+    finally:
+        for t in tareas:
+            if not t.done():
+                t.cancel()
+
+
 async def escribir(
     pregunta: str,
     catalogo: str | list[dict],
@@ -2312,7 +2342,7 @@ async def escribir(
     }
     cabeceras = {"Authorization": f"Bearer {token}", "x-goog-user-project": gemini.DOCAI_PROJECT_ID}
     try:
-        estado, respuesta = await gemini._llamar(gemini._url(), cabeceras, cuerpo, GEMINI_TIMEOUT)
+        estado, respuesta = await _llamar_al_modelo(cabeceras, cuerpo)
     except httpx.TimeoutException as exc:
         logger.warning("Búsqueda: el modelo no contestó en %s s (modelo %s).", GEMINI_TIMEOUT, GEMINI_MODELO)
         raise ModeloNoDisponible(MENSAJE_FALLO, 502) from exc

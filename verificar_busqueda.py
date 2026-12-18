@@ -82,6 +82,8 @@ import config  # noqa: E402
 from db import consulta, tablas  # noqa: E402
 from servicios import auth, busqueda, gemini, usuarios  # noqa: E402
 from servicios import busqueda_bitacora as bitacora  # noqa: E402
+import time  # noqa: E402
+import httpx  # noqa: E402
 
 fallos = 0
 
@@ -1110,6 +1112,58 @@ antes = len(llamadas)
 r = preguntar(a_admin, ORG_A, "una pregunta que ya se hizo", BUENA)
 rev("vacía, pero alguien dijo que sí le sirvió: se repite", r.status_code == 200 and r.json()["filas"] == [] and len(llamadas) == antes, r.text[:300])
 bitacora.reusable = de_siempre
+
+titulo("NEX-634: si el modelo se atora, se le pide otra vez y vale la primera que llegue")
+
+
+def modelo_con_tiempos(*pasos):
+    """Cada llamada toma el siguiente paso: (segundos, estado) o (segundos, excepción). Anota cuántas empezaron y cuántas se cancelaron."""
+    pendientes, cuenta = list(pasos), {"empezadas": 0, "canceladas": 0}
+
+    async def llamar(url, headers, cuerpo, timeout):
+        espera, que = pendientes.pop(0)
+        cuenta["empezadas"] += 1
+        cual = cuenta["empezadas"]
+        try:
+            await asyncio.sleep(espera)
+        except asyncio.CancelledError:
+            cuenta["canceladas"] += 1
+            raise
+        if isinstance(que, Exception):
+            raise que
+        return que, {"llamada": cual}
+    return llamar, cuenta
+
+
+respaldo_antes, llamar_antes = busqueda.RESPALDO_DEL_MODELO_S, gemini._llamar
+busqueda.RESPALDO_DEL_MODELO_S = 0.2
+for que, pasos, esperado, empezadas, canceladas, tope in (
+    ("contesta a tiempo: una sola petición", [(0.05, 200)], (200, 1), 1, 0, 0.2),
+    ("se atora: la segunda llega antes y la primera se cancela", [(5, 200), (0.05, 200)], (200, 2), 2, 1, 0.6),
+    ("se atora, pero llega antes que la segunda: vale ella", [(0.3, 200), (5, 200)], (200, 1), 2, 1, 0.6),
+    ("un 429 antes del tope no se repite", [(0.05, 429)], (429, 1), 1, 0, 0.2),
+    ("la segunda falla rápido: se espera a la primera", [(0.5, 200), (0.01, 500)], (200, 1), 2, 0, 0.9),
+    ("las dos fallan: queda lo de la última", [(0.3, 503), (0.2, 500)], (500, 2), 2, 0, 0.9),
+):
+    gemini._llamar, cuenta = modelo_con_tiempos(*pasos)
+    t0 = time.monotonic()
+    estado, cuerpo_r = asyncio.run(busqueda._llamar_al_modelo({}, {}))
+    tardo = time.monotonic() - t0
+    rev(f"modelo con respaldo — {que}", (estado, cuerpo_r["llamada"]) == esperado and cuenta["empezadas"] == empezadas and cuenta["canceladas"] == canceladas and tardo < tope, (estado, cuerpo_r, cuenta, round(tardo, 2)))
+gemini._llamar, cuenta = modelo_con_tiempos((5, 200), (0.05, httpx.ConnectError("sin red")))
+try:
+    asyncio.run(asyncio.wait_for(busqueda._llamar_al_modelo({}, {}), 0.6))
+    rev("modelo con respaldo — si la segunda truena, se sigue esperando a la primera", False, "contestó")
+except asyncio.TimeoutError:
+    rev("modelo con respaldo — si la segunda truena, se sigue esperando a la primera (y al cortar, se cancela)", cuenta == {"empezadas": 2, "canceladas": 1}, cuenta)
+gemini._llamar, cuenta = modelo_con_tiempos((0.3, httpx.ReadTimeout("x")), (0.25, httpx.ReadTimeout("y")))
+try:
+    asyncio.run(busqueda._llamar_al_modelo({}, {}))
+    rev("modelo con respaldo — si las dos se vencen, se levanta el vencimiento", False, "contestó")
+except httpx.TimeoutException:
+    rev("modelo con respaldo — si las dos se vencen, se levanta el vencimiento", cuenta["empezadas"] == 2)
+busqueda.RESPALDO_DEL_MODELO_S, gemini._llamar = respaldo_antes, llamar_antes
+rev("el respaldo del modelo empieza a los pocos segundos, no antes de lo normal", 2.5 <= busqueda.RESPALDO_DEL_MODELO_S <= 5, busqueda.RESPALDO_DEL_MODELO_S)
 
 ARCHIVO_LECTURA.unlink()
 os.rmdir(carpeta)
