@@ -2324,7 +2324,7 @@ entero (el punto `@documento` de un tipo, solo para `existe`), un valor fijo o e
 más y que entra, con su nombre, a la lista de valores finales de la corrida, y el **resultado** es la palabra con la que termina el proceso
 («Aprobado», «Certificado»…, la que la organización escriba) según la regla que se le conecte pase, no pase o no se pueda saber por falta de datos.
 Aquí solo se **guarda ese dibujo**: `servicios/procesos.py` y `routers/procesos.py`. El back **no interpreta las reglas**, solo comprueba que el
-dibujo esté entero; correrlas sobre un expediente con datos reales y guardar lo que salió es de [Ejecuciones](#ejecuciones-correr-un-proceso-sobre-un-expediente-y-su-historial-2026-11-03),
+dibujo esté entero (con una excepción, «Alguna fila coincide», más abajo); correrlas sobre un expediente con datos reales y guardar lo que salió es de [Ejecuciones](#ejecuciones-correr-un-proceso-sobre-un-expediente-y-su-historial-2026-11-03),
 más abajo. Desde el 2026-11-05 un proceso **ya no se liga a ningún tipo** (se quitaron los expedientes virtuales): corre sobre cualquier expediente de la organización y los
 tipos documentales que dibuja son la declaración de sus entradas. Si un cliente viejo todavía manda `datos.tipoExpedienteVirtualId`, el servidor lo **ignora** (se guarda el
 proceso, no el campo, y no falla) y nunca lo devuelve.
@@ -2343,16 +2343,26 @@ es 409; **dos personas editando lo mismo**: guardar exige la `revision` que se e
 **Qué es un proceso guardado:** `nombre` (hasta 200), `descripcion`, `nodos` y `aristas`. Cada nodo es `{id, type, position, data}`
 con `type` `tipo-documental` (`data.tipoId`), `operador` (`data.operador` y los valores de ejemplo `a` y `b`, de hasta 5000
 caracteres porque el ejemplo de una lista son varios renglones) o `constante` (`data.familia` —`texto`, `numero`, `fecha` o
-`booleano`— y `data.valor`, de hasta 500), `valor-final` (`data.nombre`, de hasta 80 y puede ir vacío, y el valor de ejemplo `data.a`) o
+`booleano`— y `data.valor`, **siempre como texto**: `"true"`, `"150000"`, `"2026-01-31"`; de hasta 500), `valor-final` (`data.nombre`, de hasta 80 y puede ir vacío, y el valor de ejemplo `data.a`) o
 `resultado-final` (`data.si`, `data.no` y `data.sin`: las tres palabras, de 1 a 60 caracteres cada una, para cuando la regla conectada pasa, no pasa
 o no se puede evaluar; **un proceso tiene a lo más un resultado**, y desde el 2026-11-03 el lienzo no deja guardar uno sin él; **el back no lo exige**,
 porque activar o desactivar un proceso desde la lista guarda el dibujo entero y no debe fallar en los de antes —un proceso sin Resultado (o con el
 Resultado sin ninguna regla conectada) se guarda, pero no se puede ejecutar: ver `resultado_conectado`—); cada cable, `{id,
 source, sourceHandle, target, targetHandle}`. Se rechazan con 400: un id que no sea `proceso-…`, un nodo de un tipo inventado o sin
 posición, posiciones que no son números o pasan de un millón, ids de nodo o de cable repetidos, un cable que une un nodo que no
-existe, más de un resultado, más de 300 nodos o 600 cables, y más de 1 MB. **Lo que se guarda sale limpio**: del nodo y del cable solo lo que el lienzo
+existe, más de un resultado, un valor fijo que no es texto, número ni sí/no (un número o un sí/no de JSON se guarda como su texto, NEX-641), más de 300
+nodos o 600 cables, y más de 1 MB. **Lo que se guarda sale limpio**: del nodo y del cable solo lo que el lienzo
 usa (la librería manda también medidas y banderas de selección); lo demás que mande la pantalla (por ejemplo la vista) se conserva
 en `datos`. `revision`, `creadoPor`, `creadoEn`, `modificadoPor`, `modificadoEn` y `tenant` los pone el servidor y no se pueden forzar.
+
+**«Alguna fila coincide» se guarda solo bien conectada (NEX-663, 2026-12-17).** Es la única regla cuyos cables revisa el back, con lo mismo que exige el
+lienzo: a «Filas» (`a`), un grupo que se repite, entero; a «Valor» (`b`) e «Y también» (`c`), un solo valor (un campo que no se repite, un valor fijo, el
+dato de una consulta o el número de otra regla); y `columnaB` y `columnaC`, columnas de ese grupo. Lo demás es 400 con el motivo. Antes se guardaba, y con
+el grupo en «Valor» la ejecución corría y respondía «No pasa» aunque el valor estuviera en las filas. Dos cosas NO son un error: lo que falta (un cable, una
+columna sin elegir), porque un proceso incompleto se puede guardar, y lo que ya estaba guardado así, porque un campo puede cambiar en la biblioteca después
+de armar el proceso y moverlo o desactivarlo tiene que seguir funcionando.
+
+Qué lleva un proceso, con un ejemplo que se puede mandar tal cual, está en la documentación de la API: `/docs-interno` › Procesos › `PUT /procesos/{id}`.
 
 **Auditoría.** Crear y borrar dejan `PROCESS_CREATED` y `PROCESS_DELETED` (quién, qué organización, `procesoId`, `nombre`); guardar a
 secas, no: mover un nodo o escribir un valor de ejemplo son muchos guardados y no cambian lo que el proceso ES. El rastro no lleva el
@@ -2368,7 +2378,8 @@ avisa a los procesos que lo usan (el lienzo muestra «Tipo documental no disponi
 ```
 
 Offline: crear, ver desde otra persona, 409 por revisión, aislamiento entre organizaciones, validación del dibujo, que lo guardado
-salga limpio, listas de ejemplo largas y valores fijos, auditoría y corte a media escritura. Se probó rompiendo 22 reglas del
+salga limpio, listas de ejemplo largas y valores fijos, «Alguna fila coincide» bien conectada, que el ejemplo de la documentación se pueda guardar,
+auditoría y corte a media escritura. Se probó rompiendo 22 reglas del
 servicio y del router a propósito: las 22 se detectan.
 
 ## Ejecuciones: correr un proceso sobre un expediente, y su historial (2026-11-03)

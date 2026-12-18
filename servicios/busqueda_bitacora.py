@@ -347,7 +347,7 @@ def reusable(tenant: str, clave: str, huella: str, en_expediente: bool = False) 
     # `useful` es bit: True, False o None. Una respuesta marcada «no me sirvió» no se repite: se le vuelve a preguntar al modelo.
     if p and p["sqlText"] and p["useful"] is not False:
         return {"origen": "anterior", "id": p["publicId"], "consulta": p["sqlText"], "conector": conector_de(p["connectorJson"]),
-                "explicacion": p["explanation"] or "", "sugerencias": sugerencias_de(p["suggestionsJson"])}
+                "explicacion": p["explanation"] or "", "sugerencias": sugerencias_de(p["suggestionsJson"]), "util": p["useful"] is True}
     return None
 
 

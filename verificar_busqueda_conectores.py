@@ -1059,6 +1059,7 @@ rev("si usa un conector no espera a la otra", r.json()["conector"] is not None a
 busqueda.ESPERA_DE_SIEMPRE_S, espera = 0.4, busqueda.ESPERA_DE_SIEMPRE_S
 r = preguntar(escrito(None, CON_VACIOS))
 busqueda.ESPERA_DE_SIEMPRE_S = espera
+rev("la espera de la de siempre es corta (NEX-634): un pico del modelo no se suma entero", 1 <= espera <= 2, espera)
 rev("y si la de siempre se atora, no se espera para siempre: vale la otra", len(r.json()["filas"]) == 5 and 350 <= r.json()["tiempos"]["modelo"] < 1500 and anotado()[:4] == ("ok", 1, 1000, 10), (r.json()["tiempos"], anotado()))
 gemini._llamar = modelo_de_verdad
 
