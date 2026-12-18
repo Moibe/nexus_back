@@ -2565,8 +2565,10 @@ def _datos_con_nombre(filas: list[list], catalogo: list[dict]) -> list[list]:
 
 
 #: Con conectores, cuánto se espera lo que escribe el modelo sin ellos a la vista cuando ya se sabe que no hace falta ninguno (NEX-659). Casi siempre ya
-#: llegó; si se atora, vale lo que escribió con ellos.
-ESPERA_DE_SIEMPRE_S = 10
+#: llegó; si se atora, vale lo que escribió con ellos. Medido el 2026-12-17 (NEX-634, 21 preguntas × 2): en 19 de 42 ya estaba, casi todas las demás
+#: llegaban en menos de 0.3 s de más, y las que no tardaban 0.5, 1.3 y 13.9 s. Antes eran 10 s; con 1.5 s se quitan los picos grandes y solo en 1 de 42
+#: vale lo escrito con los conectores a la vista (un tope más corto ahorra poco más y cambiaría la consulta en más preguntas).
+ESPERA_DE_SIEMPRE_S = 1.5
 #: Las que ya nadie espera y se dejan terminar: sin una referencia, Python las puede borrar a medias.
 _EN_CURSO: set[asyncio.Task] = set()
 
