@@ -197,6 +197,8 @@ def registrar_clasificacion(tenant: str, documento_id: object, respuesta: dict[s
     tablas = _tablas()
     categoria = respuesta.get("categoria") if isinstance(respuesta.get("categoria"), str) else None
     confianza = _confianza(respuesta.get("confianza"))
+    # Por qué quedó sin tipo aunque el clasificador reconoció uno (0041, `servicios/comprobar_documento.py`): el texto lo escribimos nosotros.
+    motivo = respuesta.get("motivo").strip()[:_MAX_MOTIVO_CLASIFICACION] if isinstance(respuesta.get("motivo"), str) and respuesta.get("motivo").strip() else None
     with tablas.transaccion() as cur:
         documento = _documento(cur, tenant, documento_id)
         tipo = None
@@ -213,12 +215,14 @@ def registrar_clasificacion(tenant: str, documento_id: object, respuesta: dict[s
                 if cercano and (tipo is None or cercano[0] != tipo[0]) and all(a["tipoId"] != cercano[1] for a in alternativas):
                     alternativas.append({"tipoId": cercano[1], "nombre": cercano[2], "confianza": _confianza(alt.get("confianza"))})
         cur.execute(
-            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy, alternativesJson) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy, alternativesJson, reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             documento, categoria[:120] if categoria else None, tipo[0] if tipo else None, confianza, procesador_id[:120], por,
-            json.dumps(alternativas, ensure_ascii=False) if alternativas else None,
+            json.dumps(alternativas, ensure_ascii=False) if alternativas else None, motivo,
         )
-    return {"tipoId": tipo[1] if tipo else None, "tipoNombre": tipo[2] if tipo else None, "confianza": confianza, "alternativas": alternativas}
+    return {
+        "tipoId": tipo[1] if tipo else None, "tipoNombre": tipo[2] if tipo else None, "confianza": confianza, "alternativas": alternativas, "motivo": motivo,
+    }
 
 
 def registrar_lectura_fallida(tenant: str, documento_id: object, motivo: str, por: str) -> None:
@@ -234,6 +238,8 @@ def registrar_lectura_fallida(tenant: str, documento_id: object, motivo: str, po
 
 #: Cuántos tipos cercanos se guardan de cada clasificación (HU 4 de HITL: «los tipos alternativos cercanos»).
 MAX_ALTERNATIVAS = 2
+#: El largo del motivo de una clasificación sin tipo (la columna `reason` de la 0041).
+_MAX_MOTIVO_CLASIFICACION = 300
 #: Debajo de esta confianza, una clasificación del modelo es DUDOSA (HU 4 de HITL): el mismo umbral por omisión de los campos.
 UMBRAL_CLASIFICACION = 75.0
 
@@ -260,9 +266,10 @@ def clasificar_a_mano(tenant: str, documento_id: object, tipo_id: str, por: str)
 
 
 def clasificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
-    """La ÚLTIMA clasificación de varios documentos (HU 4 de HITL, 0031): `{tipoId, tipoNombre, confianza, porPersona, alternativas, dudosa}`.
+    """La ÚLTIMA clasificación de varios documentos (HU 4 de HITL, 0031): `{tipoId, tipoNombre, confianza, porPersona, alternativas, dudosa, motivo}`.
     `alternativas` con el nombre VIGENTE de cada tipo (los borrados se omiten). `dudosa`: es del modelo, reconoció un tipo y su confianza es menor a
-    `UMBRAL_CLASIFICACION`. Un documento sin clasificar no aparece. Sin base: `{}`."""
+    `UMBRAL_CLASIFICACION`. `motivo` (0041): por qué quedó sin tipo aunque el clasificador reconoció uno, o `None`. Un documento sin clasificar no
+    aparece. Sin base: `{}`."""
     ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]
     if not SQLSERVER_HOST or not ids:
         return {}
@@ -274,9 +281,9 @@ def clasificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]
         for i in range(0, len(ids), 500):
             lote = ids[i : i + 500]
             cur.execute(
-                "SELECT d.publicId, x.tipoId, x.confianza, x.origen, x.alternativas, x.por FROM nexus.documents d "
+                "SELECT d.publicId, x.tipoId, x.confianza, x.origen, x.alternativas, x.por, x.motivo FROM nexus.documents d "
                 "CROSS APPLY (SELECT TOP (1) t.publicId AS tipoId, c.confidence AS confianza, c.source AS origen, c.alternativesJson AS alternativas, "
-                "c.classifiedBy AS por FROM nexus.documentClassifications c LEFT JOIN nexus.documentTypes t ON t.documentTypeId = c.documentTypeId "
+                "c.classifiedBy AS por, c.reason AS motivo FROM nexus.documentClassifications c LEFT JOIN nexus.documentTypes t ON t.documentTypeId = c.documentTypeId "
                 "WHERE c.documentId = d.documentId ORDER BY c.classificationId DESC) x "
                 f"WHERE d.tenant = ? AND d.publicId IN ({', '.join('?' * len(lote))})",
                 tenant, *lote,
@@ -300,6 +307,7 @@ def clasificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]
                     "porPersona": por_persona,
                     "alternativas": alternativas,
                     "dudosa": (not por_persona) and bool(f["tipoId"]) and confianza is not None and confianza < UMBRAL_CLASIFICACION,
+                    "motivo": f["motivo"] or None,
                 }
     return resultado
 

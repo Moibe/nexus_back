@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from config import MAX_SUBIDA_BYTES, MAX_SUBIDA_MB
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import aislamiento, clasificadores, datos_extraidos, ia, legibilidad
+from servicios import aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad
 from servicios.tipos_documentales import procesadores_con_dueno
 from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, revisar_tamano, revisar_tipo
 
@@ -314,7 +314,11 @@ async def _guardar_extraccion(tenant, documento, tipo, procesador, version, inic
         "se guarda: es lo que dice de qué tipo es ese documento (el expediente lo "
         "muestra en `tipoDocumental`), y si falla se guarda el intento con su motivo "
         "(«No se pudo leer»). Ya no mete el documento a ningún lado: "
-        "desde el 2026-11-05 no hay expedientes virtuales."
+        "desde el 2026-11-05 no hay expedientes virtuales. "
+        "Desde el 2026-12-21, cuando el clasificador reconoce un tipo se comprueba que el archivo sea el documento y no una hoja que solo "
+        "transcribe sus datos (por ejemplo, el PDF del «Registro de OT» de un pasaporte). Si es una hoja, la respuesta es `categoria: \"otro\"`, "
+        "`confianza: null`, el tipo reconocido va primero en `alternativas` y `motivo` dice por qué (un texto que se puede mostrar). Si la "
+        "comprobación no se puede hacer, queda lo que dijo el clasificador."
     ),
 )
 async def clasificar(
@@ -361,6 +365,9 @@ async def clasificar(
             except Exception:  # noqa: BLE001
                 logger.exception("No se pudo anotar que el documento %s no se pudo leer", documento)
         raise _fallar(exc, "No se pudo clasificar el documento.") from exc
+
+    # ¿Es el documento, o una hoja que solo transcribe sus datos? (2026-12-21). Nunca levanta: si no se puede saber, queda lo que dijo el clasificador.
+    respuesta = await comprobar_documento.revisar(respuesta, contenido, archivo.content_type or "", tenant)
 
     if documento.strip():
         # Guardarla nunca cambia la respuesta: la clasificación ya se pagó y el Pipeline la necesita para seguir.

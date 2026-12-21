@@ -206,6 +206,9 @@ GEMINI_MODELO = os.getenv("GEMINI_MODELO", "gemini-3.1-flash-lite")
 # `global` es la región donde respondieron los modelos 3.x al probarlos (2026-11-05); se puede cambiar por una regional si Google lo pide.
 GEMINI_REGION = os.getenv("GEMINI_REGION", "global")
 GEMINI_TIMEOUT = _numero("GEMINI_TIMEOUT", 30)
+# Después de clasificar, ¿el archivo es el documento o una hoja que solo transcribe sus datos? (2026-12-21, `servicios/comprobar_documento.py`). Se
+# apaga con COMPROBAR_DOCUMENTO=0; las pruebas del back lo apagan en `pruebas_sql.preparar` porque fingen el clasificador con bytes que no son documentos.
+COMPROBAR_DOCUMENTO = (os.getenv("COMPROBAR_DOCUMENTO") or "1").strip().lower() not in {"0", "false", "no"}
 
 # ── Documentos largos (más de 15 páginas) ─────────────────────────────────────
 # El procesamiento EN LÍNEA de Document AI rechaza un documento de más de 15 páginas ("Document pages exceed the limit: 15 got
