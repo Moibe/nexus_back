@@ -96,7 +96,7 @@ from routers import ia as ia_router
 from routers.bandeja import MIME_BANDEJA
 from routers.errores import almacen_no_disponible
 from servicios import aislamiento, almacen, auditoria, clasificadores, datos_extraidos, documentos, expedientes, ia, tipos_documentales
-from servicios import generico, separar
+from servicios import comprobar_documento, generico, separar
 from servicios.almacen import ErrorAlmacen
 from servicios.ubicar_campos import ErrorUbicar
 from servicios.subidas import normalizar_tipo
@@ -661,6 +661,8 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
     except Exception as exc:  # noqa: BLE001
         logger.exception("No se pudo clasificar al subir el documento %s", documento["id"])
         return await no_clasificado(ia_router.motivo_de_lectura(exc, contenido, documento["mime"]))
+    # ¿Es el documento, o una hoja que solo transcribe sus datos? (2026-12-21). Nunca levanta: si no se puede saber, queda lo que dijo el clasificador.
+    respuesta = await comprobar_documento.revisar(respuesta, contenido, documento["mime"], tenant)
     try:
         anotado = await run_in_threadpool(
             datos_extraidos.registrar_clasificacion, tenant, documento["id"], respuesta, clasificadores.id_de(tenant) or "", actor.guid
@@ -669,7 +671,8 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
         logger.exception("No se pudo guardar la clasificación del documento %s", documento["id"])
         return await no_clasificado("El documento se leyó, pero no se pudo guardar el resultado. Vuelve a procesarlo")
     if not anotado["tipoId"]:
-        return resultado("sin_tipo", confianza=anotado["confianza"])
+        sin_tipo = resultado("sin_tipo", confianza=anotado["confianza"])
+        return {**sin_tipo, "motivo": anotado["motivo"]} if anotado.get("motivo") else sin_tipo
     return resultado("clasificado", {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, anotado["confianza"])
 
 
