@@ -203,6 +203,9 @@ def preparar(contenedor: str = CONTENEDOR, puerto: int = PUERTO, dejar: bool = F
             raise SystemExit(f"El corredor no pudo aplicar las migraciones:\n{(r.stdout + r.stderr).strip()[-1500:]}")
 
     aplicar(hasta)
+    # Las pruebas fingen el clasificador con bytes que no son documentos: la comprobación con Gemini (`servicios/comprobar_documento.py`) no se
+    # debe llamar aquí. La prueba de esa comprobación la vuelve a encender.
+    os.environ.setdefault("COMPROBAR_DOCUMENTO", "0")
     os.environ.update(
         SQLSERVER_HOST="127.0.0.1", SQLSERVER_PORT=str(PUERTO), SQLSERVER_DB=BASE,
         SQLSERVER_USER="usrNexus", SQLSERVER_PASSWORD=claves["app"], SQLSERVER_TRUST_CERT="yes", SQLSERVER_DRIVER=driver,
