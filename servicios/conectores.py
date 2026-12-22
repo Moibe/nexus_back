@@ -53,7 +53,9 @@ pública (privadas, loopback, link-local, reservadas, IPv4 escondidas en IPv6) o
 luego se CONECTA a la IP ya revisada, con el nombre original en `Host` y en el SNI (así no se cuela un DNS que cambie entre la revisión y la
 conexión), sin proxies del entorno y sin seguir redirecciones a ciegas: la descarga de la especificación sigue hasta 3, revisando cada una; la
 prueba de una operación no sigue ninguna (la credencial podría viajar a otro lado) y dice a dónde redirige. Solo `https`; `http` únicamente
-hacia loopback y con `WEBHOOKS_PERMITIR_LOCAL`, que es de desarrollo. Las respuestas se leen hasta 1 MB y se enseñan hasta 20,000 caracteres.
+hacia loopback y con `WEBHOOKS_PERMITIR_LOCAL`, que es de desarrollo. La única excepción son los servidores de `CONECTORES_INTERNOS_PERMITIDOS`
+(2026-12-22): APIs internas de confianza que nombra quien administra el servidor en el `.env`, para todas las organizaciones; esos pasan aunque
+resuelvan a una red interna (nunca a loopback, link-local, sin especificar o multidifusión) y todo lo demás les aplica igual. Las respuestas se leen hasta 1 MB y se enseñan hasta 20,000 caracteres.
 
 Además, `limite` deja 30 llamadas salientes por minuto por organización (descargas y pruebas juntas): el servidor no debe servir de relevo de
 ráfagas hacia terceros. Los procesos y la Búsqueda tienen el suyo. Viven en memoria: con un solo proceso uvicorn alcanza. Conseguir el token de OAuth2 es
@@ -67,12 +69,14 @@ from __future__ import annotations
 import base64
 import functools
 import hashlib
+import html
 import ipaddress
 import json
 import logging
 import math
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -333,6 +337,21 @@ def _texto_corto(v: Any, tope: int) -> str:
     return v.strip()[:tope] if isinstance(v, str) else ""
 
 
+_RE_SALTO_HTML = re.compile(r"<\s*(br|/p|/div|/li)\s*/?\s*>", re.I)
+_RE_ETIQUETA_HTML = re.compile(r"</?[a-zA-Z][^<>]{0,200}>")
+
+
+def _sin_html(v: Any, tope: int) -> str:
+    """Una descripción de la especificación, sin sus etiquetas HTML (`<br />`, `<b>`…): muchas APIs las escriben así y en pantalla salían tal cual
+    (2026-12-22). Lo que no parece etiqueta (`a < b`) se queda."""
+    if not isinstance(v, str):
+        return ""
+    if "<" in v or "&" in v:
+        v = html.unescape(_RE_ETIQUETA_HTML.sub("", _RE_SALTO_HTML.sub(" ", v)))
+        v = re.sub(r"[ \t]{2,}", " ", v)
+    return v.strip()[:tope]
+
+
 def _ejemplo(doc: dict, p: dict, esquema: dict, items: dict) -> Any:
     """El primer ejemplo que declare la especificación: `example`/`examples` del parámetro, del esquema (3.1: lista) o `x-example` (Swagger 2)."""
     if p.get("example") is not None:
@@ -392,7 +411,7 @@ def _parametro(doc: dict, p: Any) -> dict | None:
         "en": donde,
         "requerido": bool(p.get("required")) or donde == "path",
         "tipo": tipo,
-        "descripcion": _texto_corto(p.get("description"), 1000),
+        "descripcion": _sin_html(p.get("description"), 1000),
         "enum": _valor_json(enum[:MAX_OPCIONES]) if isinstance(enum, list) and enum else None,
         "ejemplo": _valor_corto(_ejemplo(doc, p, esquema, items)),
         "porDefecto": _valor_corto(esquema["default"] if "default" in esquema else p.get("default")),
@@ -422,7 +441,7 @@ def _oauth2_declarado(doc: dict, url_base: str) -> dict | None:
         permisos = flujo.get("scopes") if isinstance(flujo.get("scopes"), dict) else {}
         return {
             "urlToken": url[:MAX_URL],
-            "permisos": [{"nombre": str(k)[:200], "descripcion": _texto_corto(v, 300)} for k, v in list(permisos.items())[:60] if str(k).strip()],
+            "permisos": [{"nombre": str(k)[:200], "descripcion": _sin_html(v, 300)} for k, v in list(permisos.items())[:60] if str(k).strip()],
         }
     return None
 
@@ -455,8 +474,8 @@ def _analizar(doc: dict) -> tuple[dict, dict[str, dict]]:
             "id": _id_de_operacion(op.get("operationId"), ruta),
             "metodo": "GET",
             "ruta": ruta[:500],
-            "resumen": _texto_corto(op.get("summary"), 300),
-            "descripcion": _texto_corto(op.get("description"), 2000),
+            "resumen": _sin_html(op.get("summary"), 300),
+            "descripcion": _sin_html(op.get("description"), 2000),
             "parametros": parametros,
         })
         crudas.append(op)
@@ -559,7 +578,7 @@ def _datos_declarados(doc: dict, op: dict) -> list[dict]:
             datos.setdefault(campo, {
                 "campo": campo,
                 "tipo": {"integer": "numero", "number": "numero", "boolean": "si_no"}.get(str(tipo)) or ("fecha" if formato in ("date", "date-time") else "texto"),
-                "descripcion": _texto_corto(esquema.get("description"), 160),
+                "descripcion": _sin_html(esquema.get("description"), 160),
                 "valores": [_texto(v)[:60] for v in valores if v is not None][:MAX_VALORES_DE_DATO] if isinstance(valores, list) else [],
             })
     return list(datos.values()) or _datos_aprendidos(ejemplo)
@@ -636,6 +655,31 @@ def _url_permitida(url: str) -> tuple[str, str, int]:
     return esquema, host, puerto or (443 if esquema == "https" else 80)
 
 
+def _resolver(host: str, puerto: int) -> str:
+    """La IP a la que se va a conectar, ya revisada. La guarda de siempre (`entrega_webhooks._resolver`), salvo para un servidor de
+    `CONECTORES_INTERNOS_PERMITIDOS`: ese puede estar en una red interna, pero nunca en loopback, link-local (ahí viven los metadatos de una
+    nube), sin especificar ni multidifusión."""
+    if host.lower().rstrip(".") not in config.CONECTORES_INTERNOS_PERMITIDOS:
+        return entrega_webhooks._resolver(host, puerto)
+    try:
+        infos = socket.getaddrinfo(host, puerto, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise entrega_webhooks.Rechazo(f"No se pudo resolver el nombre {host}. Revisa que la URL esté bien escrita.") from exc
+    direcciones = []
+    for *_, direccion in infos:
+        try:
+            direcciones.append(ipaddress.ip_address(str(direccion[0]).split("%")[0]))
+        except ValueError:
+            continue
+    if not direcciones:
+        raise entrega_webhooks.Rechazo(f"No se pudo resolver el nombre {host}. Revisa que la URL esté bien escrita.")
+    for d in direcciones:
+        d = getattr(d, "ipv4_mapped", None) or d
+        if d.is_loopback or d.is_link_local or d.is_unspecified or d.is_multicast:
+            raise entrega_webhooks.Rechazo(_MENSAJE_INTERNA, definitivo=True)
+    return str(direcciones[0])
+
+
 def _de(quien: str) -> str:
     """«de la API», «del servidor de autorización»."""
     return f"del {quien[3:]}" if quien.startswith("el ") else f"de {quien}"
@@ -659,7 +703,7 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
     except Invalido as exc:
         raise Rechazo(str(exc)) from exc
     try:
-        ip = entrega_webhooks._resolver(host, puerto)
+        ip = _resolver(host, puerto)
     except entrega_webhooks.Rechazo as exc:
         raise Rechazo(_MENSAJE_INTERNA if exc.definitivo else str(exc)) from exc
     if esquema == "http" and not ipaddress.ip_address(ip).is_loopback:
@@ -1088,6 +1132,18 @@ def _momento(v: Any) -> str | None:
     return v.isoformat(timespec="seconds") + "Z" if v is not None else None
 
 
+def _operaciones_limpias(ops: list[dict]) -> list[dict]:
+    """Las operaciones guardadas ANTES del 2026-12-22 pueden traer HTML en sus textos: se limpia al enseñarlas (las nuevas ya se guardan limpias)."""
+    for o in ops:
+        for llave in ("resumen", "descripcion"):
+            if isinstance(o.get(llave), str) and "<" in o[llave]:
+                o[llave] = _sin_html(o[llave], 2000)
+        for p in o.get("parametros") or []:
+            if isinstance(p, dict) and isinstance(p.get("descripcion"), str) and "<" in p["descripcion"]:
+                p["descripcion"] = _sin_html(p["descripcion"], 1000)
+    return ops
+
+
 def _publica(f: dict, spec: str | None = None) -> dict:
     d = {
         "id": f["publicId"],
@@ -1095,7 +1151,7 @@ def _publica(f: dict, spec: str | None = None) -> dict:
         "descripcion": f["description"] or "",
         "urlBase": f["baseUrl"],
         "titulo": f["specTitle"] or "",
-        "operaciones": json.loads(f["operationsJson"] or "[]"),
+        "operaciones": _operaciones_limpias(json.loads(f["operationsJson"] or "[]")),
         "busqueda": [o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")],  # las que puede usar la Búsqueda (NEX-659)
         "auth": {
             "tipo": f["authType"],
