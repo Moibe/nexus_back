@@ -437,6 +437,69 @@ except servicio.Rechazo as exc:
     rev("sin el permiso de desarrollo, loopback (http://127.0.0.1) se rechaza", True)
 config.WEBHOOKS_PERMITIR_LOCAL = True
 
+# Servidores internos de confianza (CONECTORES_INTERNOS_PERMITIDOS, 2026-12-22): pasan aunque resuelvan a una red interna; los demás no.
+import socket as _socket  # noqa: E402
+
+_DNS_FALSO = {"api.interna.mx": "10.1.2.3", "otra.interna.mx": "10.1.2.4", "csi.interna.mx": "172.10.30.15", "trampa.interna.mx": "127.0.0.1",
+              "nube.interna.mx": "169.254.169.254", "mapeada.interna.mx": "::ffff:127.0.0.1"}
+_getaddrinfo = _socket.getaddrinfo
+
+
+def _dns_falso(host, puerto, *a, **k):
+    if host in _DNS_FALSO:
+        ip = _DNS_FALSO[host]
+        return [(_socket.AF_INET6 if ":" in ip else _socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, puerto))]
+    return _getaddrinfo(host, puerto, *a, **k)
+
+
+_socket.getaddrinfo = _dns_falso
+_lista_previa = config.CONECTORES_INTERNOS_PERMITIDOS
+try:
+    config.CONECTORES_INTERNOS_PERMITIDOS = frozenset()
+    for nombre in ("api.interna.mx", "csi.interna.mx"):
+        try:
+            servicio._resolver(nombre, 443)
+            rev(f"sin lista, {nombre} (red interna) se rechaza", False, "pasó")
+        except servicio.entrega_webhooks.Rechazo as exc:
+            rev(f"sin lista, {nombre} (red interna) se rechaza", exc.definitivo, str(exc))
+    config.CONECTORES_INTERNOS_PERMITIDOS = frozenset({"api.interna.mx", "csi.interna.mx", "trampa.interna.mx", "nube.interna.mx", "mapeada.interna.mx"})
+    rev("en la lista, un servidor de red privada pasa", servicio._resolver("api.interna.mx", 443) == "10.1.2.3")
+    rev("en la lista, pasa sin importar mayúsculas ni el punto final", servicio._resolver("api.interna.mx", 443) == servicio._resolver("api.interna.mx", 8443) == "10.1.2.3"
+        and "API.Interna.MX.".lower().rstrip(".") in config.CONECTORES_INTERNOS_PERMITIDOS)
+    rev("en la lista, uno de la red de CSI (WEBHOOKS_REDES_BLOQUEADAS) pasa", servicio._resolver("csi.interna.mx", 443) == "172.10.30.15")
+    try:
+        servicio._resolver("otra.interna.mx", 443)
+        rev("otro servidor interno que NO está en la lista se sigue rechazando", False, "pasó")
+    except servicio.entrega_webhooks.Rechazo as exc:
+        rev("otro servidor interno que NO está en la lista se sigue rechazando", exc.definitivo, str(exc))
+    for nombre, que in (("trampa.interna.mx", "loopback"), ("nube.interna.mx", "link-local"), ("mapeada.interna.mx", "loopback escondido en IPv6")):
+        try:
+            servicio._resolver(nombre, 443)
+            rev(f"ni estando en la lista pasa uno que resuelve a {que}", False, "pasó")
+        except servicio.entrega_webhooks.Rechazo as exc:
+            rev(f"ni estando en la lista pasa uno que resuelve a {que}", exc.definitivo, str(exc))
+    try:
+        servicio._pedir("http://api.interna.mx/v1/lista")
+        rev("en la lista, http sin cifrar se sigue rechazando", False, "pasó")
+    except servicio.Rechazo as exc:
+        rev("en la lista, http sin cifrar se sigue rechazando", "https" in str(exc), str(exc))
+    try:
+        servicio._pedir("https://otra.interna.mx/v1/lista")
+        rev("fuera de la lista, la persona lee el mensaje de red interna", False, "pasó")
+    except servicio.Rechazo as exc:
+        rev("fuera de la lista, la persona lee el mensaje de red interna", "red interna" in str(exc), str(exc))
+finally:
+    config.CONECTORES_INTERNOS_PERMITIDOS = _lista_previa
+    _socket.getaddrinfo = _getaddrinfo
+
+# Las descripciones de la especificación llegan sin etiquetas HTML (2026-12-22).
+rev("una descripción con <br /> y <b> se limpia", servicio._sin_html("Devuelve catálogos.\n<br /><b>NOTA: </b> Dudas con <b>Producto</b>", 500) == "Devuelve catálogos.\n NOTA: Dudas con Producto",
+    servicio._sin_html("Devuelve catálogos.\n<br /><b>NOTA: </b> Dudas con <b>Producto</b>", 500))
+rev("lo que no es etiqueta se queda (a < b, &amp;)", servicio._sin_html("si a < b &amp; c > d", 500) == "si a < b & c > d", servicio._sin_html("si a < b &amp; c > d", 500))
+rev("las operaciones guardadas con HTML se limpian al enseñarlas",
+    servicio._operaciones_limpias([{"resumen": "<i>Lista</i>", "descripcion": "x<br/>y", "parametros": [{"descripcion": "<b>id</b>"}]}])
+    == [{"resumen": "Lista", "descripcion": "x y", "parametros": [{"descripcion": "id"}]}])
+
 
 def certificado_propio() -> bytes:
     """Un certificado para 127.0.0.1 firmado por él mismo; con su llave, en `prueba.pem`."""
