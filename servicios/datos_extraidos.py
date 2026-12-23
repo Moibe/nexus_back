@@ -21,6 +21,7 @@ de qué documento se trata. Así nadie puede guardar datos que Document AI no pr
 Solo SQL (decisión del 2026-10-28): sin base, escribir levanta `SinBase` y leer devuelve «nada todavía».
 """
 
+import functools
 import json
 import logging
 import re
@@ -29,7 +30,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from config import SQLSERVER_HOST
-from servicios import indice_semantico, transformaciones
+from servicios import indice_semantico, transformaciones, validaciones
 from servicios.bloques import es_campo
 from servicios.tipos_documentales_comun import momento
 
@@ -375,6 +376,9 @@ def registrar_extraccion(
                         "sinTrasladar": sin_trasladar,
                     },
                 }
+        if estado != "error":
+            # NEX-675: esta extracción ya se hizo con las reglas de «datos que no pueden ser»: se le aplican (a las de antes, no).
+            metadata = {**metadata, _SELLO_DE_VALIDACIONES: VERSION_DE_VALIDACIONES}
         cur.execute(
             "INSERT INTO nexus.extractionRuns (publicId, documentId, documentTypeId, documentTypePublicId, documentTypeName, documentTypeRevision, engine, "
             "processorId, processorVersion, status, errorDetail, confidenceAverage, confidenceMinimum, pageCount, metadataJson, startedAt, finishedAt, createdBy) "
@@ -581,17 +585,50 @@ def normalizar_fechas_guardadas() -> dict[str, int]:
 _RE_PRIMERA_LLAVE = re.compile(r"[\[.]")
 
 
+def campos_del_tipo(data_json: str | None) -> list[dict]:
+    """Los campos de un tipo documental, de su `dataJson` como está en la biblioteca. Sin tipo (se borró), o con algo que no se entiende, ninguno."""
+    try:
+        campos = (json.loads(data_json) if data_json else {}).get("campos") or []
+    except (ValueError, AttributeError):
+        return []
+    return [c for c in campos if isinstance(c, dict)] if isinstance(campos, list) else []
+
+
+@functools.lru_cache(maxsize=256)
+def _plan_de_validacion(data_json: str | None) -> validaciones.Plan:
+    """Qué hay que revisarle a los datos de un tipo documental (NEX-675). Con memoria: una lista de 500 documentos suele ser de un puñado de tipos."""
+    return validaciones.plan_de(campos_del_tipo(data_json))
+
+
+#: NEX-675: la versión de las reglas de `servicios/validaciones.py` con que se SELLA cada extracción (en su `metadataJson`). Las reglas solo se le
+#: aplican a lo que se extrajo con ellas ya puestas: un documento leído antes no cambia de estado el día que esto se despliega (medido en dev el
+#: 2026-12-23: de aplicarse a todo, 17 documentos de muestra pasaban solos a «En duda»). «Volver a procesar» un documento lo sella y lo trae.
+#: Una regla nueva sube el número, y quien la agregue decide desde qué sello aplica.
+VERSION_DE_VALIDACIONES = 1
+_SELLO_DE_VALIDACIONES = "validaciones"
+
+
+def _sello_de_validaciones(metadata_json: str | None) -> int:
+    """La versión de reglas con que se hizo una corrida (su sello en `metadataJson`); 0 si es de antes de que existieran, o si no se entiende."""
+    try:
+        sello = (json.loads(metadata_json) if metadata_json else {}).get(_SELLO_DE_VALIDACIONES)
+    except (ValueError, AttributeError):
+        return 0
+    return sello if isinstance(sello, int) and not isinstance(sello, bool) and sello > 0 else 0
+
+
+def _alertas_de(metadata_json: str | None, tipo_json: str | None, hechos: list[dict]) -> dict[str, dict]:
+    """Lo que los datos de un documento traen de imposible (`validaciones.revisar`), si su extracción está sellada; si es de antes, nada."""
+    return validaciones.revisar(_plan_de_validacion(tipo_json), hechos) if _sello_de_validaciones(metadata_json) else {}
+
+
 def umbrales_de(data_json: str | None) -> dict[str, float]:
     """El «Umbral de confianza» (paso 3) de cada campo de un tipo documental, por el nombre con que el extractor lo devuelve (`esquema.nombres_en_google`,
     el mismo cruce que usan las ejecuciones y las reglas de normalización). Un grupo da el suyo a sus subcampos (la ruta empieza con su nombre). Sin
     umbral, o uno que no es número, el campo no aparece."""
     from servicios.esquema import nombres_en_google
 
-    try:
-        campos = (json.loads(data_json) if data_json else {}).get("campos") or []
-    except (ValueError, AttributeError):
-        return {}
-    campos = [c for c in campos if isinstance(c, dict)] if isinstance(campos, list) else []
+    campos = campos_del_tipo(data_json)
     nombres = nombres_en_google(campos)
     salida: dict[str, float] = {}
     for campo in campos:
@@ -680,6 +717,7 @@ def de_documento(tenant: str, documento_id: object) -> dict:
         historial = _historial_revision(tablas, cur, documento)
         correcciones = {"trasladadas": [], "sinTrasladar": []}
         umbrales: dict[str, float] = {}
+        alertas: dict[str, dict] = {}
         if campos:
             cur.execute(
                 "SELECT r.metadataJson, t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId WHERE r.runId = ?",
@@ -688,6 +726,8 @@ def de_documento(tenant: str, documento_id: object) -> dict:
             meta_json, tipo_json = cur.fetchone()
             correcciones = _correcciones_de(meta_json)
             umbrales = umbrales_de(tipo_json)
+            # NEX-675: lo que la extracción leyó pero no puede ser (un RFC imposible, una fecha que no existe, un total que no cuadra).
+            alertas = _alertas_de(meta_json, tipo_json, campos)
     trasladadas = {t["ruta"]: t.get("deExtraccion") for t in correcciones["trasladadas"]}
 
     def revision_de(c: dict) -> dict | None:
@@ -696,6 +736,17 @@ def de_documento(tenant: str, documento_id: object) -> dict:
         if r is None:
             return None
         return {"como": r["como"], "en": momento(r["en"]), "porNombre": c["corregidoPorNombre"] if r["como"] == CORREGIDO else c["confirmadoPorNombre"]}
+
+    def revision_y_alerta(c: dict) -> dict:
+        # HU 3 de HITL (NEX-620): por qué pide revisión según lo que LEYÓ la extracción (`sin_valor`, `dato_invalido`, `confianza_baja` o null) y, si
+        # ya se revisó después de la última reapertura, cómo (`corregido` o `esta_bien`), cuándo y quién. Pendiente = lo primero sin lo segundo.
+        # NEX-675: `alerta` es lo que el dato tiene de imposible (`{regla, detalle}`): la del valor de HOY, se haya revisado o no (un «Está bien» no
+        # lo vuelve posible; una corrección a un valor posible la quita); y, si el campo sigue pendiente por lo que se leyó, la de lo leído.
+        suyas = alertas.get(c["fieldPath"]) or {}
+        motivo = _motivo_de_revision(c, umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]), suyas)
+        revision = revision_de(c)
+        alerta = suyas.get("vigente") or (suyas.get("pide") if motivo == DATO_INVALIDO and revision is None else None)
+        return {"pideRevision": motivo, "revision": revision, "alerta": alerta}
 
     def trasladada_de(c: dict) -> str | None:
         # Una corrección trasladada conserva su fecha, que es de antes de la corrida que la tiene; una que se hizo después ya es nueva.
@@ -751,10 +802,7 @@ def de_documento(tenant: str, documento_id: object) -> dict:
                 "umbral": umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]),
                 # De qué parte de la página salió (fracciones 0-1 desde la esquina superior izquierda), o `None` si la extracción no lo dijo.
                 "zona": _zona(c),
-                # HU 3 de HITL (NEX-620): por qué pide revisión según lo que LEYÓ la extracción (`sin_valor`, `confianza_baja` o null) y, si ya se
-                # revisó después de la última reapertura, cómo (`corregido` o `esta_bien`), cuándo y quién. Pendiente = lo primero sin lo segundo.
-                "pideRevision": _motivo_de_revision(c, umbrales.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0])),
-                "revision": revision_de(c),
+                **revision_y_alerta(c),
                 "corridaId": c["corridaId"],
             }
             for c in campos
@@ -831,8 +879,10 @@ class NoRevisado(ValueError):
     """Solo se reabre un documento «Revisado» (HU 3 de HITL)."""
 
 
-#: Por qué un campo pide revisión (HU 2 y 3 de HITL), juzgando lo que LEYÓ la extracción.
+#: Por qué un campo pide revisión (HU 2 y 3 de HITL), juzgando lo que LEYÓ la extracción. `dato_invalido` (NEX-675): trae un valor, quizá leído con
+#: toda la confianza, que no puede ser (`servicios/validaciones.py`); pesa más que la confianza baja, porque dice qué está mal.
 SIN_VALOR = "sin_valor"
+DATO_INVALIDO = "dato_invalido"
 CONFIANZA_BAJA = "confianza_baja"
 #: Cómo quedó revisado un campo (HU 3 de HITL): corregido a mano o con «Está bien».
 CORREGIDO = "corregido"
@@ -849,12 +899,17 @@ def _pide_revision(valor: Any, confianza: Any, umbral: float | None) -> bool:
     return confianza is not None and float(confianza) < (umbral if umbral is not None else UMBRAL_POR_OMISION)
 
 
-def _motivo_de_revision(c: dict, umbral: float | None) -> str | None:
-    """Por qué un campo pide revisión: `sin_valor`, `confianza_baja` o `None`. Se juzga lo que LEYÓ la extracción (`valueExtracted`), no lo que se
-    corrigió después: corregir es atender la petición, no borrarla (así lo cuenta `solicitados` desde la 0027)."""
+def _motivo_de_revision(c: dict, umbral: float | None, alertas: dict | None = None) -> str | None:
+    """Por qué un campo pide revisión: `sin_valor`, `dato_invalido`, `confianza_baja` o `None`. Se juzga lo que LEYÓ la extracción (`valueExtracted`),
+    no lo que se corrigió después: corregir es atender la petición, no borrarla (así lo cuenta `solicitados` desde la 0027).
+
+    `alertas`: las del campo en `validaciones.revisar` (NEX-675). Su `pide` es la de lo leído; la del total, que es una cuenta entre campos, se hace con
+    los valores de hoy (si se corrige el subtotal mal leído, el total deja de pedir revisión)."""
     extraido = c["valueExtracted"]
     if extraido is None or extraido == "":
         return SIN_VALOR
+    if alertas and alertas.get("pide"):
+        return DATO_INVALIDO
     return CONFIANZA_BAJA if _pide_revision(extraido, c["confidence"], umbral) else None
 
 
@@ -896,11 +951,12 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         return _sin_leer(tablas, cur, tenant, ids)
     corridas = sorted({c["runId"] for c in campos})
     cur.execute(
-        "SELECT r.runId, t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId "
+        "SELECT r.runId, t.dataJson, r.metadataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId "
         f"WHERE r.runId IN ({', '.join('?' * len(corridas))})",
         *corridas,
     )
-    umbrales = {fila[0]: umbrales_de(fila[1]) for fila in cur.fetchall()}
+    de_corrida = {fila[0]: (fila[1], fila[2]) for fila in cur.fetchall()}
+    umbrales = {corrida: umbrales_de(tipo_json) for corrida, (tipo_json, _) in de_corrida.items()}
     # El último renglón de la línea de tiempo (verificar o reabrir) y, aparte, la última reapertura: tras reabrir y volver a verificar, lo abierto se
     # sigue contando desde la reapertura.
     cur.execute(
@@ -929,8 +985,11 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         corte = reabierto["reabiertoEn"] if reabierto else None
         abiertos: list[tuple[dict, str]] = []
         resueltos: list[dict] = []
+        # NEX-675: lo que este documento trae de imposible, con los campos de su tipo como están hoy (si su extracción ya es de las selladas).
+        tipo_json, meta_json = de_corrida.get(corrida, (None, None))
+        alertas = _alertas_de(meta_json, tipo_json, suyos)
         for c in suyos:
-            motivo_c = _motivo_de_revision(c, u.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]))
+            motivo_c = _motivo_de_revision(c, u.get(_RE_PRIMERA_LLAVE.split(c["fieldPath"], 1)[0]), alertas.get(c["fieldPath"]))
             if motivo_c is None:
                 continue
             resolucion = _resolucion(c, corte)
@@ -940,9 +999,11 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
                 resueltos.append(resolucion)
         # Cuántos campos pidieron revisión en esta extracción: los que la siguen pidiendo y los que ya se resolvieron.
         solicitados = len(abiertos) + len(resueltos)
-        # El MOTIVO de lo abierto (HU 2 de HITL, NEX-619): cuántos vinieron sin valor y cuántos con confianza menor a su umbral.
+        # El MOTIVO de lo abierto (HU 2 de HITL, NEX-619): cuántos vinieron sin valor, cuántos con un dato que no puede ser (NEX-675) y cuántos con
+        # confianza menor a su umbral.
         sin_valor = sum(1 for _, m in abiertos if m == SIN_VALOR)
-        motivo = {"sinValor": sin_valor, "confianzaBaja": len(abiertos) - sin_valor}
+        invalidos = sum(1 for _, m in abiertos if m == DATO_INVALIDO)
+        motivo = {"sinValor": sin_valor, "datoInvalido": invalidos, "confianzaBaja": len(abiertos) - sin_valor - invalidos}
         # HU 3 de HITL: si se reabrió en esta extracción, cuándo y quién (la pantalla lo dice en «En duda»).
         reapertura = {
             "reabiertoEn": momento(reabierto["reabiertoEn"]) if reabierto else None,
@@ -1005,7 +1066,7 @@ def _sin_leer(tablas, cur, tenant: str, ids: list[str]) -> dict[str, dict]:
 
 def _no_leido(motivo: str | None, extraccion: str | None) -> dict:
     """La `verificacion` de un documento que se intentó procesar y no dejó datos. `extraccion`: el estado de su corrida, o `None` si ni se clasificó."""
-    return {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None,
+    return {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "datoInvalido": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None,
             "verificadoPorNombre": None, "porCorrecciones": False, "reabiertoEn": None, "reabiertoPor": None, "reabiertoPorNombre": None,
             "motivo": motivo, "extraccion": extraccion}
 
@@ -1013,7 +1074,7 @@ def _no_leido(motivo: str | None, extraccion: str | None) -> dict:
 def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
     """Para la columna «Verificación» del expediente: por documento, `estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`
     o `sin_pendientes`), cuántos campos siguen pidiendo revisión (`pendientes`), cuántos la pidieron en esta extracción (`solicitados`, abiertos
-    o ya corregidos), el motivo de los que siguen pidiéndola (`sinValor`, `confianzaBaja`; HU 2 de HITL) y, si está verificado, cuándo y quién (`verificadoEn`,
+    o ya corregidos), el motivo de los que siguen pidiéndola (`sinValor`, `datoInvalido`, `confianzaBaja`; HU 2 de HITL) y, si está verificado, cuándo y quién (`verificadoEn`,
     `verificadoPor`, `verificadoPorNombre`; `porCorrecciones` si quedó verificado porque se corrigió todo lo que pedía revisión, sin «Marcar como
     verificado»). Un documento sin datos extraídos no aparece. Sin base: `{}`."""
     ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]
@@ -1061,17 +1122,22 @@ def confirmar(tenant: str, documento_id: object, ruta: object, por: str) -> dict
         raise CampoNoEncontrado(ruta)
     with tablas.transaccion() as cur:
         documento = _documento(cur, tenant, documento_id)
+        # Todos los campos vigentes, no solo el que se confirma: la cuenta del total (NEX-675) se hace con los demás.
         cur.execute(
-            "SELECT v.factId, v.runId, v.fieldPath, v.valueNormalized, v.valueExtracted, v.confidence FROM nexus.vEntityFactCurrent v WHERE v.documentId = ? AND v.fieldPath = ?",
-            documento, ruta,
+            "SELECT v.factId, v.runId, v.fieldPath, v.valueNormalized, v.valueExtracted, v.confidence FROM nexus.vEntityFactCurrent v WHERE v.documentId = ?",
+            documento,
         )
-        fila = tablas.una(cur)
+        vigentes = tablas.filas(cur)
+        fila = next((f for f in vigentes if f["fieldPath"] == ruta), None)
         if fila is None:
             raise CampoNoEncontrado(ruta)
-        cur.execute("SELECT t.dataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId WHERE r.runId = ?", fila["runId"])
-        tipo = cur.fetchone()
-        umbral = umbrales_de(tipo[0] if tipo else None).get(_RE_PRIMERA_LLAVE.split(ruta, 1)[0])
-        if _motivo_de_revision(fila, umbral) is None:
+        cur.execute(
+            "SELECT t.dataJson, r.metadataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId WHERE r.runId = ?",
+            fila["runId"],
+        )
+        tipo_json, meta_json = cur.fetchone() or (None, None)
+        umbral = umbrales_de(tipo_json).get(_RE_PRIMERA_LLAVE.split(ruta, 1)[0])
+        if _motivo_de_revision(fila, umbral, _alertas_de(meta_json, tipo_json, vigentes).get(ruta)) is None:
             raise CampoSinDuda(ruta)
         cur.execute(
             "INSERT INTO nexus.fieldConfirmations (factId, valueConfirmed, confirmedBy) VALUES (?, ?, ?)",

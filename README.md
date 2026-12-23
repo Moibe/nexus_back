@@ -2281,6 +2281,29 @@ distinto), solo después de que el proveedor lo rechazó. Una extracción que ta
 con clasificación dudosa, sin tipo o sin procesar), `listo` si no, y `null` si está vacío o nada suyo se ha procesado. El front pinta la misma regla al
 abrirlo (`estadoDeExpediente`, `expedientes.ts`): si cambia una, cambia la otra. Prueba: `verificar_lecturas_fallidas.py`.
 
+**Un dato que no puede ser también pide revisión (NEX-675, 2026-12-23; sin migración).** La confianza dice qué tan bien se LEYÓ un campo, no si lo leído
+puede ser cierto: una hoja con rótulos de factura y datos de relleno se leía al 100 % y quedaba como un documento bueno. Ahora un campo también pide
+revisión por `dato_invalido` (además de `sin_valor` y `confianza_baja`; pesa más que la confianza baja, porque dice qué está mal), `verificacion` cuenta
+`datoInvalido`, y cada campo de `GET /expedientes/documentos/{id}/datos` trae su `alerta: {regla, detalle}`, con una frase que cita el valor. Las reglas
+están en `servicios/validaciones.py` (puro, sin base):
+
+| Regla | Qué pide |
+|---|---|
+| `rfc` | la forma de un RFC y que la fecha que lleva dentro exista. No exige el dígito verificador; los genéricos `XAXX010101000` y `XEXX010101000` pasan |
+| `curp` | la forma de una CURP, con fecha de nacimiento y clave de entidad reales |
+| `curp_digito` | lo mismo que `curp` y, además, el dígito verificador. Solo si se elige: una CURP inventada casi nunca lo cumple |
+| `folio_fiscal` | un UUID (8-4-4-4-12) que no sea un solo carácter repetido |
+| `clave_elector` | la forma de la clave de elector, con fecha real |
+| `fecha` | que exista en el calendario. Lo que no tiene forma de fecha no se juzga, y una fecha escrita mes/día («12/25/2026») tampoco |
+| `total` | que cuadre: subtotal menos descuentos, más impuestos trasladados, menos retenidos (1.00 de tolerancia). Es una cuenta entre campos |
+
+Qué regla le toca a cada campo lo dicen su NOMBRE y su tipo de dato («RFC del emisor» → `rfc`); el campo puede traer `validacion` (una regla, o
+`ninguna`) para decidirlo a mano, y cambiarla aplica de inmediato. Las reglas de un solo campo juzgan lo que LEYÓ la extracción; la del total, los valores
+de hoy (corregido el subtotal mal leído, el total deja de pedir revisión). Tres decisiones: **no es retroactivo** (cada extracción lleva el sello
+`validaciones` en su `metadataJson` y solo a las selladas se les aplican: lo procesado antes no cambia de estado hasta que se vuelve a procesar),
+**«Está bien» resuelve el campo pero su `alerta` sigue** mientras el valor sea imposible (corregirlo a uno posible la quita), y **no dice que un
+documento sea falso**: pide que una persona lo mire. Pruebas: `verificar_validaciones.py` (las reglas) y `verificar_datos_invalidos.py` (de punta a punta).
+
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.
 Los roles de solo consulta (Compliance, Auditor y Viewer) reciben 403 `sin_permiso` al intentar organizar (propuesta de producto, pendiente de confirmar con César).

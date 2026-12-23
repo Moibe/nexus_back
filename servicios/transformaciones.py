@@ -81,26 +81,34 @@ _HORA_AL_FINAL = re.compile(
 )
 
 
-def fecha_iso(valor: str) -> str | None:
-    """La fecha en AAAA-MM-DD, o `None` si no se entiende."""
+def partes_de_fecha(valor: str) -> tuple[int, int, int] | None:
+    """`(día, mes, año)` de lo que tiene FORMA de fecha, exista o no en el calendario: «00/00/0000» da `(0, 0, 0)` y «31/02/2026», `(31, 2, 2026)`.
+    `None` si no se entiende como fecha. Es la gramática de `fecha_iso`, separada para poder distinguir «no es una fecha» de «es una fecha que no
+    existe» (`servicios/validaciones.py`, NEX-675)."""
     t = _sin_acentos(valor.strip().lower())
     # Una hora al final no estorba: se queda el día como lo dice el documento. También con su zona (INC-01, reporte de Alexis del 7-dic sobre staging: la
     # Carátula de Vida trae «29/04/2023 12:00 h (UTC-06:00)» y no se entendía: el campo quedaba como texto y «Entre» lo daba fuera de rango).
     t = re.sub(_HORA_AL_FINAL, "", t).strip()
     if m := re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", t):
-        return _fecha(int(m[3]), int(m[2]), int(m[1]))
+        return int(m[3]), int(m[2]), int(m[1])
     if m := re.fullmatch(r"(\d{1,2})[-/.\s](\d{1,2})[-/.\s](\d{2}|\d{4})", t):
-        return _fecha(int(m[1]), int(m[2]), _anio(m[3]))
+        return int(m[1]), int(m[2]), _anio(m[3])
     if m := re.fullmatch(r"(\d{8})", t):  # AAAAMMDD
-        return _fecha(int(t[6:8]), int(t[4:6]), int(t[0:4]))
+        return int(t[6:8]), int(t[4:6]), int(t[0:4])
     # «15 de marzo de 2026», «15-MAR-2026», «15 mar. 2026», «marzo 15, 2026»
     if m := re.fullmatch(r"(\d{1,2})(?:\s*de)?[\s\-/.]*([a-z]+)\.?(?:\s*de(?:l)?)?[\s\-/.,]*(\d{2}|\d{4})", t):
         mes = _MESES.get(m[2])
-        return _fecha(int(m[1]), mes, _anio(m[3])) if mes else None
+        return (int(m[1]), mes, _anio(m[3])) if mes else None
     if m := re.fullmatch(r"([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})", t):
         mes = _MESES.get(m[1])
-        return _fecha(int(m[2]), mes, int(m[3])) if mes else None
+        return (int(m[2]), mes, int(m[3])) if mes else None
     return None
+
+
+def fecha_iso(valor: str) -> str | None:
+    """La fecha en AAAA-MM-DD, o `None` si no se entiende (o si tiene forma de fecha pero no existe)."""
+    partes = partes_de_fecha(valor)
+    return _fecha(*partes) if partes else None
 
 
 TIPO_FECHA = "fecha"

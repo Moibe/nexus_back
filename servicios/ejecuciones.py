@@ -183,7 +183,8 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
     Un campo que el documento no trae queda con `valores` vacío: la regla que lo use dirá «sin valores».
 
     HU 5 de HITL (NEX-622): un punto lleva además `enDuda: True` si alguno de sus campos (con valor o sin él) sigue pidiendo revisión: la extracción lo
-    leyó sin valor o con poca confianza (`pideRevision`) y nadie lo ha revisado desde entonces (`revision`). Así la ejecución puede decir por qué faltó."""
+    leyó sin valor, con un dato que no puede ser (NEX-675) o con poca confianza (`pideRevision`) y nadie lo ha revisado desde entonces (`revision`). Así
+    la ejecución puede decir por qué faltó."""
     nombres = esquema.nombres_en_google(campos)
     por_ruta = {h["ruta"]: h for h in hechos}
 

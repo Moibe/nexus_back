@@ -211,7 +211,8 @@ def crear(entrada: NuevoExpediente, authorization: str | None = Header(default=N
         "Los documentos de la organización, del más viejo al más nuevo, cada uno con los expedientes en que está (`id` y `nombre`). "
         "Con `sin_expediente=true`, solo los que no están en ninguno (el void); con `false`, solo los que están en al menos uno. "
         "Cada documento trae su `tipoDocumental` y su `verificacion`, la misma que al ver un expediente (`null` si nunca se ha intentado extraer), "
-        "con `sinValor` y `confianzaBaja`: de los campos que siguen pidiendo revisión, cuántos vinieron sin valor y cuántos con confianza menor a su umbral."
+        "con `sinValor`, `datoInvalido` y `confianzaBaja`: de los campos que siguen pidiendo revisión, cuántos vinieron sin valor, cuántos con un dato que no "
+        "puede ser (NEX-675: un RFC, CURP, folio fiscal, clave de elector o fecha imposibles, o un total que no cuadra) y cuántos con confianza menor a su umbral."
     ),
 )
 def listar_documentos(
@@ -274,10 +275,15 @@ class Correccion(BaseModel):
         "apareció, y `correccionTrasladadaDe` cuando su corrección a mano se hizo en una extracción anterior y pasó a esta al reprocesar "
         "(NEX-614); un campo corregido trae además `corregidoPorNombre` (quién, con su nombre) y `motivoCorreccion`. `correccionesSinTrasladar`: las correcciones de la extracción anterior que NO pasaron a la vigente (`ruta`, `valor`, "
         "`motivo`: `campo_ausente`, `fila_distinta` u `otro_tipo`, `deExtraccion`, `corregidoPor`), para avisarlo. "
-        "HU 3 de HITL (0029): cada campo trae `pideRevision` (`sin_valor`, `confianza_baja` o null, según lo que LEYÓ la extracción) y `revision` "
+        "HU 3 de HITL (0029): cada campo trae `pideRevision` (`sin_valor`, `dato_invalido`, `confianza_baja` o null, según lo que LEYÓ la extracción) y `revision` "
         "(`como`: `corregido` o `esta_bien`, `en`, `porNombre`; null si nadie lo ha revisado desde la última reapertura): pendiente es lo primero sin "
         "lo segundo. `verificacion`: el estado del documento, el mismo de las listas. `historialRevision`: verificar, reabrir, correcciones y «Está "
         "bien», de lo más reciente a lo más viejo (`accion`, `en`, `porNombre`, `campo`, `valor`, `motivo`, `pedia`). "
+        "NEX-675: `alerta` (`{regla, detalle}` o null) dice qué tiene de imposible el dato, con una frase que cita el valor: aparte de la confianza con que se "
+        "leyó, que puede ser del 100 %. `regla`: `rfc`, `curp`, `curp_digito`, `folio_fiscal`, `clave_elector`, `fecha` o `total`. Sigue ahí mientras el valor de hoy sea "
+        "imposible, aunque alguien le haya dicho «Está bien»; corregirlo a un valor posible la quita. Qué regla le toca a cada campo lo dicen su nombre y su tipo de "
+        "dato, o la `validacion` que se le ponga en el tipo documental (una regla, o `ninguna`). Solo se juzgan las extracciones hechas desde que existen estas "
+        "reglas: un documento procesado antes no cambia de estado hasta que se vuelve a procesar. "
         "Todo `null`/vacío si el documento no se ha procesado desde que se guardan (migración 0007)."
     ),
 )
@@ -446,7 +452,7 @@ def registrar_documento_manual(
         "El expediente trae `duplicados`: los tipos que tienen dos o más documentos, con cuáles son (`[{tipoId, tipoNombre, documentos: [{id, nombre}]}]`). "
         "Son marcas informativas que se calculan al leer: no se guardan y sacar un documento las quita. Cada documento trae también `verificacion` (0027): "
         "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`, `sin_pendientes` o `no_se_pudo_leer`: se intentó extraer y no quedó ningún "
-        "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `sinValor` y `confianzaBaja` (el motivo de "
+        "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `sinValor`, `datoInvalido` y `confianzaBaja` (el motivo de "
         "los pendientes), `verificadoEn`, "
         "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer. Un tipo documental que admite varios "
         "documentos por expediente (`admiteVarios`) no se marca repetido. HU 4 de HITL (0030): `descartados` son los documentos que salieron del "
@@ -525,7 +531,7 @@ def _verificacion_generica(g: dict | None) -> dict | None:
     if not g or not g.get("aceptado"):
         return None
     return {
-        "estado": datos_extraidos.VERIFICADO_SIN_SOLICITUD, "pendientes": 0, "solicitados": 0, "sinValor": 0, "confianzaBaja": 0,
+        "estado": datos_extraidos.VERIFICADO_SIN_SOLICITUD, "pendientes": 0, "solicitados": 0, "sinValor": 0, "datoInvalido": 0, "confianzaBaja": 0,
         "verificadoEn": g["aceptadoEn"], "verificadoPor": g["aceptadoPor"], "verificadoPorNombre": g["aceptadoPorNombre"], "porCorrecciones": False,
         "generico": True,
     }
