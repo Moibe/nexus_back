@@ -26,7 +26,12 @@ lo rechaza. Lo que se prueba:
 - los límites de las llamadas (NEX-657): hasta 3 redirecciones al descargar, respuestas de hasta 1 MB, 15 segundos de espera, y 30 pruebas y descargas
   (juntas) y 120 consultas de procesos por minuto, por organización;
 - lo que ve Nexus Monitor (NEX-661): cada llamada deja un renglón sin sus parámetros, con de dónde vino y cómo terminó; las de 7 y 30 días, también las
-  de un conector ya borrado; y nunca la credencial, ni siquiera si va en la ruta de la URL base.
+  de un conector ya borrado; y nunca la credencial, ni siquiera si va en la ruta de la URL base;
+- las operaciones POST como consulta (NEX-680, secciones 9 a 9d): cómo se lee su cuerpo de la especificación (JSON con sus datos anidados, multipart,
+  formulario, el archivo tal cual o en base64; Swagger 2), que solo se exponen las que autoriza quien administra (y queda en la bitácora), lo que recibe
+  la API al probarlas, que desde un proceso el archivo es un documento de la organización que lee el servidor, y que la Búsqueda no las usa;
+- la credencial con fecha de vencimiento (NEX-679, sección 10): los tres estados, el aviso a quien administra 3 días antes, que vencida no se llama a
+  la API y se marca (`credencialVencida`), lo mismo si el token no se renueva o la API contesta 401, y que su valor no sale por ningún lado.
 """
 
 import base64
@@ -34,6 +39,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -131,6 +137,19 @@ def sumar_persona(bearer_admin: str, correo: str, rol: str, contrasena: str) -> 
 recibidas: list[dict] = []
 
 
+def partes_de(tipo: str, bruto: bytes) -> list[dict]:
+    """Las partes de un multipart, leídas a mano para no tocar un solo byte del archivo: `[{campo, archivo, tipo, contenido}]`."""
+    limite = re.search(r'boundary="?([^";]+)"?', tipo).group(1).encode()
+    salida = []
+    for trozo in bruto.split(b"--" + limite)[1:-1]:
+        cabecera, _, contenido = trozo.removeprefix(b"\r\n").partition(b"\r\n\r\n")
+        texto = cabecera.decode("utf-8")
+        de = lambda patron: (m.group(1) if (m := re.search(patron, texto)) else None)  # noqa: E731
+        salida.append({"campo": de(r'(?<![a-z])name="([^"]*)"'), "archivo": de(r'filename="([^"]*)"'), "tipo": de(r"(?im)^content-type:\s*(.+?)\s*$"),
+                       "contenido": contenido.removesuffix(b"\r\n")})
+    return salida
+
+
 class Autorizacion:
     """El servidor de autorización de la «API de terceros»: lo que acepta y lo que ha entregado."""
 
@@ -149,7 +168,11 @@ class Api(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         partes = urlsplit(self.path)
-        crudo = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
+        bruto = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if partes.path.startswith("/v1/"):  # una operación POST de la API (NEX-680); lo demás es el servidor de autorización
+            self._operacion_post(partes, bruto)
+            return
+        crudo = bruto.decode()
         formulario = {k: v[0] for k, v in parse_qs(crudo, keep_blank_values=True).items()}
         Autorizacion.pedidos.append({"ruta": partes.path, "cabeceras": {k.lower(): v for k, v in self.headers.items()}, "formulario": formulario})
         time.sleep(Autorizacion.demora)
@@ -167,6 +190,31 @@ class Api(BaseHTTPRequestHandler):
             self._entregar(formulario)
         else:
             self._json(404, {"mensaje": "aquí no es"})
+
+    def _operacion_post(self, partes, bruto: bytes):
+        """Una operación POST: anota lo que recibió (método, ruta, consulta, cabeceras y el cuerpo, ya leído según su tipo) y contesta."""
+        cabeceras = {k.lower(): v for k, v in self.headers.items()}
+        tipo = cabeceras.get("content-type", "")
+        recibido = {"metodo": "POST", "ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": cabeceras, "tipo": tipo.split(";")[0].strip(), "bruto": bruto}
+        if recibido["tipo"] == "application/json":
+            recibido["json"] = json.loads(bruto.decode("utf-8"))
+        elif recibido["tipo"] == "application/x-www-form-urlencoded":
+            recibido["formulario"] = parse_qs(bruto.decode("utf-8"), keep_blank_values=True)
+        elif recibido["tipo"] == "multipart/form-data":
+            recibido["partes"] = partes_de(tipo, bruto)
+        recibidas.append(recibido)
+        if partes.path == "/v1/mover":  # como /v1/saldo: solo con un token vigente
+            portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+            self._json(200, {"movido": recibido.get("json")}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
+        elif partes.path == "/v1/eco-post":
+            self._json(200, {"cabeceras": dict(self.headers.items()), "bytes": len(bruto), "numero": 5})
+        elif partes.path.startswith("/v1/expedientes/"):
+            archivo = next((p for p in recibido.get("partes", []) if p["archivo"] is not None), None)
+            self._json(201, {"recibido": True, "nombre": archivo and archivo["archivo"], "bytes": archivo and len(archivo["contenido"])})
+        elif partes.path in ("/v1/validar", "/v1/formulario", "/v1/crudo", "/v1/en-base64", "/v1/crear"):
+            self._json(200, {"valido": True, "folio": "F-1", "bytes": len(bruto)})
+        else:
+            self._json(404, {"error": "?"})
 
     def _entregar(self, formulario):
         basic = self.headers.get("authorization") or ""
@@ -210,6 +258,8 @@ class Api(BaseHTTPRequestHandler):
             self._json(200, cuerpo)
         elif partes.path == "/v1/lista":
             self._json(200, {"ids": parse_qs(partes.query).get("id", [])})
+        elif partes.path == "/v1/validar":
+            self._json(200, {"valido": True})
         elif partes.path == "/v1/no-existe":
             self._json(404, {"error": "no encontrado"})
         elif partes.path == "/v1/mudado":
@@ -339,9 +389,10 @@ SWAGGER_2 = {
 titulo("1 · leer la especificación")
 a = servicio.analizar_spec(json.dumps(SPEC_31))
 ops = {o["id"]: o for o in a["operaciones"]}
-rev("OpenAPI 3.1: título, versión, URL base de `servers` y solo las GET (2 ignoradas: post y delete)",
-    a["titulo"] == "Clima de prueba" and a["version"] == "OpenAPI 3.1.0" and a["urlBaseSugerida"] == API + "/v1" and a["ignoradas"] == 2
-    and sorted(ops) == sorted(["clima_de_ciudad", "lista", "lista_2", "no_existe", "get_mudado"]), json.dumps(a)[:600])
+rev("OpenAPI 3.1: título, versión, URL base de `servers`, las GET y, después de todas ellas, la POST (1 ignorada: delete)",
+    a["titulo"] == "Clima de prueba" and a["version"] == "OpenAPI 3.1.0" and a["urlBaseSugerida"] == API + "/v1" and a["ignoradas"] == 1
+    and [o["id"] for o in a["operaciones"]] == ["clima_de_ciudad", "lista", "lista_2", "no_existe", "get_mudado", "no_se_expone"]
+    and [o["metodo"] for o in a["operaciones"]] == ["GET"] * 5 + ["POST"] and ops["no_se_expone"]["cuerpo"] is None and "cuerpo" not in ops["lista"], json.dumps(a)[:600])
 p = {x["nombre"]: x for x in ops["clima_de_ciudad"]["parametros"]}
 rev("parámetro de ruta por $ref al esquema: obligatorio, con su ejemplo", p["ciudad"]["en"] == "path" and p["ciudad"]["requerido"] and p["ciudad"]["ejemplo"] == "Mexicali", p.get("ciudad"))
 rev("parámetro por $ref con anyOf [X, null]: tipo, enum y valor por omisión", p["unidades"]["tipo"] == "string" and p["unidades"]["enum"] == ["c", "f"] and p["unidades"]["porDefecto"] == "c" and not p["unidades"]["requerido"], p.get("unidades"))
@@ -358,7 +409,8 @@ for texto, motivo in (
     ("", "vacía"),
     ('{"openapi": "3.0.0"}', "paths"),
     ('{"paths": {"/a": {"get": {}}}}', "versión"),
-    ('{"openapi": "3.0.0", "paths": {"/a": {"post": {}}}}', "GET"),
+    ('{"openapi": "3.0.0", "paths": {"/a": {"delete": {}}}}', "GET"),
+    ('{"openapi": "3.0.0", "paths": {"/a": {"post": {"requestBody": {"content": {"application/xml": {"schema": {"type": "object"}}}}}}}}', "POST con un cuerpo"),
     ("openapi: 3.0.0\na: &x [1]\nb: *x\npaths: {}\n", "alias"),
     ("{" + " " * (3 * 1024 * 1024) + "}", "3 MB"),
     ("esto: [no: es", "ni YAML"),
@@ -546,7 +598,7 @@ SPEC = json.dumps(SPEC_31)
 r = c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin))
 rev("listado vacío al principio, y dice que hay con qué cifrar", r.status_code == 200 and r.json() == {"conectores": [], "cifradoDisponible": True}, r.text)
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "spec": SPEC}, headers=cab(a_admin))
-rev("analizar por la ruta: 200 con las operaciones", r.status_code == 200 and len(r.json()["operaciones"]) == 5, r.text[:300])
+rev("analizar por la ruta: 200 con las operaciones (5 GET y 1 POST)", r.status_code == 200 and len(r.json()["operaciones"]) == 6, r.text[:300])
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "spec": "{}"}, headers=cab(a_admin))
 rev("analizar algo que no es OpenAPI: 400 con el motivo", r.status_code == 400 and "paths" in r.json()["detail"], r.text)
 
@@ -556,7 +608,7 @@ r = c.post("/conectores/", json=alta, headers=cab(a_admin))
 cuerpo = r.json() if r.status_code == 201 else {}
 ID = cuerpo.get("id", "")
 rev("alta con credencial: 201, URL base de la especificación, la credencial solo como «configurada»",
-    r.status_code == 201 and cuerpo["urlBase"] == API + "/v1" and cuerpo["auth"] == {"tipo": "header", "nombre": "X-API-Key", "configurada": True}
+    r.status_code == 201 and cuerpo["urlBase"] == API + "/v1" and cuerpo["auth"] == {"tipo": "header", "nombre": "X-API-Key", "configurada": True, "vencimiento": None}
     and SECRETO not in r.text and r.headers.get("cache-control") == "no-store", r.text[:400])
 r = c.post("/conectores/", json={**alta, "operaciones": ["clima_de_ciudad"]}, headers=cab(a_admin))
 rev("otro con el mismo nombre: 409", r.status_code == 409, r.text)
@@ -727,7 +779,7 @@ def descifrada(identificador: str) -> dict:
 r = c.post("/conectores/", json=alta_o, headers=cab(a_admin))
 ID_O = r.json().get("id", "") if r.status_code == 201 else ""
 rev("alta: 201 con la dirección del token y los permisos (sin repetir); del client id y el secret solo dice que están",
-    r.status_code == 201 and r.json()["auth"] == {"tipo": "oauth2", "nombre": "", "configurada": True, "urlToken": API + "/oauth/token", "permisos": "leer escribir"}
+    r.status_code == 201 and r.json()["auth"] == {"tipo": "oauth2", "nombre": "", "configurada": True, "urlToken": API + "/oauth/token", "permisos": "leer escribir", "vencimiento": None}
     and Autorizacion.cliente not in r.text and Autorizacion.secreto not in r.text, r.text[:500])
 fila = en_la_base(ID_O)
 rev("en la base, los dos van cifrados juntos (el client id tampoco queda a la vista)",
@@ -1155,6 +1207,432 @@ rev("uno borrado sigue saliendo mientras tenga llamadas en los 30 días, marcado
 sql.execute("UPDATE nexus.connectorCalls SET createdAt = DATEADD(day, -31, createdAt) WHERE connectorPublicId = ?", AVISOS)
 rev("…y después ya no", "Avisos nuevos" not in de_b(monitor()))
 rev("sin la llave de servicio: 401", c.get("/monitor-conectores/").status_code == 401)
+
+# ── [9] Operaciones POST como consulta autorizada (NEX-680) ─────────────────
+titulo("9 · operaciones POST: leerlas de la especificación (NEX-680)")
+SPEC_POST = {
+    "openapi": "3.0.3",
+    "info": {"title": "Validaciones"},
+    "servers": [{"url": API + "/v1"}],
+    "components": {"schemas": {
+        "Domicilio": {"type": "object", "required": ["cp"], "properties": {"cp": {"type": "string"}, "estado": {"type": "string"}}},
+        "Validacion": {"type": "object", "required": ["rfc", "monto"], "properties": {
+            "rfc": {"type": "string", "example": "XAXX010101000"},
+            "monto": {"type": "number"},
+            "vigente": {"type": "boolean"},
+            "anios": {"type": "integer"},
+            "etiquetas": {"type": "array", "items": {"type": "string"}},
+            "domicilio": {"$ref": "#/components/schemas/Domicilio"},
+            "extras": {"type": "object"},
+            "folio": {"type": "string", "readOnly": True},
+        }},
+    }},
+    "paths": {
+        "/validar": {
+            "get": {"operationId": "validar", "responses": {"200": {"content": {"application/json": {"schema": {"properties": {"valido": {"type": "boolean"}}}}}}}},
+            "post": {
+                "operationId": "validar", "summary": "Validar un RFC",
+                "parameters": [{"name": "rfc", "in": "query", "schema": {"type": "string"}}, {"name": "X-Canal", "in": "header", "schema": {"type": "string"}},
+                               {"name": "Content-Type", "in": "header", "schema": {"type": "string"}}],
+                "requestBody": {"required": True, "content": {"application/xml": {"schema": {"type": "object"}}, "application/json": {"schema": {"$ref": "#/components/schemas/Validacion"}}}},
+            },
+        },
+        "/expedientes/{id}/documentos": {"post": {
+            "operationId": "subir_documento", "summary": "Subir un documento",
+            "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "requestBody": {"content": {"multipart/form-data": {"schema": {"type": "object", "required": ["archivo"], "properties": {
+                "archivo": {"type": "string", "format": "binary"}, "tipo": {"type": "string"}, "etiquetas": {"type": "array", "items": {"type": "string"}}}}}}},
+        }},
+        "/formulario": {"post": {"operationId": "formulario", "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {
+            "type": "object", "required": ["curp"], "properties": {"curp": {"type": "string"}, "ids": {"type": "array", "items": {"type": "integer"}}}}}}}}},
+        "/crudo": {"post": {"operationId": "crudo", "requestBody": {"required": True, "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}}}}},
+        "/en-base64": {"post": {"operationId": "en_base64", "requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "required": ["documento"], "properties": {"documento": {"type": "string", "format": "byte"}, "nombre": {"type": "string"}}}}}}}},
+        "/eco-post": {"post": {"operationId": "eco_post"}},
+        "/mover": {"post": {"operationId": "mover", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["monto"], "properties": {"monto": {"type": "number"}}}}}}}},
+        "/solo-xml": {"post": {"operationId": "solo_xml", "requestBody": {"content": {"application/xml": {"schema": {"type": "object"}}}}}},
+        "/reemplazar": {"put": {"operationId": "reemplazar"}},
+    },
+}
+TODAS_P = ["validar", "validar_2", "subir_documento", "formulario", "crudo", "en_base64", "eco_post", "mover"]
+ap = servicio.analizar_spec(json.dumps(SPEC_POST))
+pops = {o["id"]: o for o in ap["operaciones"]}
+rev("las POST van después de las GET, y una GET y una POST con el mismo operationId no se pisan (la GET conserva el suyo); un cuerpo solo en XML y un PUT se ignoran",
+    [o["id"] for o in ap["operaciones"]] == TODAS_P and ap["ignoradas"] == 2 and pops["validar"]["metodo"] == "GET" and pops["validar_2"]["metodo"] == "POST",
+    ([o["id"] for o in ap["operaciones"]], ap["ignoradas"]))
+rev("de cada POST, con qué forma se manda su cuerpo (si declara varias, la que se sabe mandar)",
+    {i: (o.get("cuerpo"), o.get("tipoDeCuerpo")) for i, o in pops.items() if o["metodo"] == "POST"} == {
+        "validar_2": ("json", "application/json"), "subir_documento": ("multipart", "multipart/form-data"), "formulario": ("formulario", "application/x-www-form-urlencoded"),
+        "crudo": ("archivo", "application/pdf"), "en_base64": ("json", "application/json"), "eco_post": (None, None), "mover": ("json", "application/json")},
+    {i: (o.get("cuerpo"), o.get("tipoDeCuerpo")) for i, o in pops.items()})
+v = {x["nombre"]: x for x in pops["validar_2"]["parametros"]}
+rev("un cuerpo JSON se abre en sus datos, también los anidados; lo de solo lectura no se pide; el que se llama igual que uno de la consulta se distingue",
+    list(v) == ["rfc", "X-Canal", "Content-Type", "cuerpo.rfc", "monto", "vigente", "anios", "etiquetas", "domicilio.cp", "domicilio.estado", "extras"]
+    and v["rfc"]["en"] == "query" and v["cuerpo.rfc"]["en"] == "body" and v["cuerpo.rfc"]["llave"] == ["rfc"] and v["cuerpo.rfc"]["ejemplo"] == "XAXX010101000", list(v))
+rev("…cada dato con su tipo, si es obligatorio, si es una lista o si se escribe como JSON",
+    (v["cuerpo.rfc"]["requerido"], v["monto"]["requerido"], v["vigente"]["requerido"]) == (True, True, False)
+    and (v["monto"]["tipo"], v["vigente"]["tipo"], v["anios"]["tipo"]) == ("number", "boolean", "integer") and v["etiquetas"]["lista"] and v["etiquetas"]["tipo"] == "string"
+    and v["domicilio.cp"]["llave"] == ["domicilio", "cp"] and not v["domicilio.cp"]["requerido"] and v["extras"].get("json") is True and "json" not in v["monto"], v)
+m = {x["nombre"]: x for x in pops["subir_documento"]["parametros"]}
+rev("un multipart: el parámetro de la ruta y sus campos; el archivo se reconoce (binario) y es obligatorio",
+    list(m) == ["id", "archivo", "tipo", "etiquetas"] and m["id"]["en"] == "path" and m["archivo"].get("archivo") == "binario" and m["archivo"]["requerido"]
+    and "archivo" not in m["tipo"] and m["etiquetas"]["lista"], m)
+rev("un cuerpo que es el archivo tal cual: un solo parámetro, obligatorio; y un archivo dentro de un JSON va en base64",
+    [(x["nombre"], x.get("archivo"), x["requerido"], x["llave"]) for x in pops["crudo"]["parametros"]] == [("archivo", "binario", True, [])]
+    and [(x["nombre"], x.get("archivo"), x["requerido"]) for x in pops["en_base64"]["parametros"]] == [("documento", "base64", True), ("nombre", None, False)],
+    (pops["crudo"]["parametros"], pops["en_base64"]["parametros"]))
+SWAGGER_POST = {
+    "swagger": "2.0", "info": {"title": "Viejo con POST"}, "host": "api.ejemplo.com", "basePath": "/v2", "schemes": ["https"],
+    "paths": {
+        "/subir": {"post": {"operationId": "subir", "consumes": ["multipart/form-data"], "parameters": [
+            {"name": "archivo", "in": "formData", "type": "file", "required": True, "description": "El <b>PDF</b>"},
+            {"name": "nota", "in": "formData", "type": "string", "x-example": "hola"}]}},
+        "/crear": {"post": {"operationId": "crear", "parameters": [{"name": "datos", "in": "body", "required": True, "schema": {
+            "type": "object", "required": ["nombre"], "properties": {"nombre": {"type": "string"}, "edad": {"type": "integer"}}}}]}},
+        "/forma": {"post": {"operationId": "forma", "parameters": [{"name": "a", "in": "formData", "type": "string"}]}},
+        "/xml": {"post": {"operationId": "xml", "consumes": ["application/xml"], "parameters": [{"name": "datos", "in": "body", "schema": {"type": "object"}}]}},
+    },
+}
+s2p = servicio.analizar_spec(json.dumps(SWAGGER_POST))
+s2 = {o["id"]: o for o in s2p["operaciones"]}
+rev("Swagger 2: `formData` con un archivo es multipart, sin archivo es un formulario, e `in: body` es un JSON; lo que solo se manda en XML se ignora",
+    {i: o["cuerpo"] for i, o in s2.items()} == {"subir": "multipart", "crear": "json", "forma": "formulario"} and s2p["ignoradas"] == 1
+    and [(x["nombre"], x.get("archivo"), x["requerido"], x["descripcion"], x["ejemplo"]) for x in s2["subir"]["parametros"]] == [("archivo", "binario", True, "El PDF", None), ("nota", None, False, "", "hola")]
+    and [(x["nombre"], x["tipo"], x["requerido"]) for x in s2["crear"]["parametros"]] == [("nombre", "string", True), ("edad", "integer", False)], json.dumps(s2p)[:900])
+# Una operación mal escrita no impide leer las demás: los conectores que ya existen se vuelven a leer con este código, y antes una POST ni se miraba.
+mal_escrita = json.loads(json.dumps(SWAGGER_POST))
+mal_escrita["consumes"] = 5
+mal_escrita["paths"] |= {
+    "/ver": {"get": {"operationId": "ver", "parameters": [{"name": "folio", "in": "query", "type": "string"}]}, "post": {"operationId": "rara", "parameters": True, "consumes": True}},
+    "/nada": {"parameters": 3.5, "get": {"operationId": "nada", "parameters": "folio"}},
+}
+raras = {o["id"]: o for o in servicio.analizar_spec(json.dumps(mal_escrita))["operaciones"]}
+rev("una operación con `parameters` o `consumes` que no son una lista se lee sin parámetros, y las demás igual que siempre",
+    raras.keys() == {"ver", "nada", "subir", "crear", "forma", "rara"} and raras["rara"]["parametros"] == [] and raras["rara"]["cuerpo"] is None and raras["nada"]["parametros"] == []
+    and [x["nombre"] for x in raras["ver"]["parametros"]] == ["folio"] and raras["subir"] == s2["subir"], json.dumps(raras)[:900])
+
+titulo("9b · operaciones POST: solo las que autoriza quien administra")
+servicio.limite._llamadas.clear()
+servicio.limite_consultas._llamadas.clear()
+SECRETO_P = "clave-" + secrets.token_hex(8)
+alta_p = {"tenant": ORG_A, "nombre": "Validaciones", "spec": json.dumps(SPEC_POST), "operaciones": TODAS_P, "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": SECRETO_P}}
+r = c.post("/conectores/", json=alta_p, headers=cab(a_admin))
+rev("alta con operaciones POST sin autorizarlas: 400, y dice que quien administra las tiene que autorizar como operaciones de consulta",
+    r.status_code == 400 and "POST" in r.json()["detail"] and "autorizarlas como operaciones de consulta" in r.json()["detail"], r.text)
+r = c.post("/conectores/", json={**alta_p, "postAutorizadas": ["validar_2"]}, headers=cab(a_admin))
+rev("…autorizando solo una, las demás siguen sin poder exponerse: 400", r.status_code == 400 and "POST" in r.json()["detail"], r.text)
+r = c.post("/conectores/", json={**alta_p, "operaciones": ["validar", "validar_2"]}, headers=cab(a_admin))
+rev("…con una sola sin autorizar, el mensaje la nombra", r.status_code == 400 and "«Validar un RFC» es una operación POST" in r.json()["detail"] and "autorizarla" in r.json()["detail"], r.text)
+r = c.post("/conectores/", json={**alta_p, "operaciones": ["validar", "validar_2"], "postAutorizadas": ["validar_2", "validar", "inventada"]}, headers=cab(a_admin))
+ID_P = r.json().get("id", "") if r.status_code == 201 else ""
+rev("con la POST autorizada: 201, y cada operación guarda su método y la forma de su cuerpo",
+    r.status_code == 201 and [(o["id"], o["metodo"], o.get("cuerpo")) for o in r.json()["operaciones"]] == [("validar", "GET", None), ("validar_2", "POST", "json")], r.text[:400])
+creado = [e for e in auditoria.eventos({auditoria.CONNECTOR_CREATED}) if e.get("conector") == ID_P]
+rev("…la bitácora del alta dice qué operaciones POST se autorizaron (y solo esas)", bool(creado) and creado[-1].get("postAutorizadas") == ["validar_2"], creado)
+sin_post = [e for e in auditoria.eventos({auditoria.CONNECTOR_CREATED}) if e.get("conector") == ID_INTERNA]
+rev("…y la de un conector sin POST no trae nada de eso", bool(sin_post) and "postAutorizadas" not in sin_post[-1], sin_post)
+r = c.put(f"/conectores/{ID_P}", json={"tenant": ORG_A, "operaciones": TODAS_P}, headers=cab(a_admin))
+quedan = c.get(f"/conectores/{ID_P}", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["operaciones"]
+rev("al editar, exponer otras POST sin autorizarlas: 400 y no cambia nada", r.status_code == 400 and "POST" in r.json()["detail"] and len(quedan) == 2, r.text)
+r = c.put(f"/conectores/{ID_P}", json={"tenant": ORG_A, "operaciones": TODAS_P, "postAutorizadas": TODAS_P}, headers=cab(a_viewer))
+rev("un Viewer no autoriza nada: 403", r.status_code == 403, r.text)
+NUEVAS_P = ["subir_documento", "formulario", "crudo", "en_base64", "eco_post", "mover"]
+r = c.put(f"/conectores/{ID_P}", json={"tenant": ORG_A, "operaciones": TODAS_P, "postAutorizadas": NUEVAS_P}, headers=cab(a_admin))
+rev("autorizándolas: 200; la que ya se exponía no hay que repetirla", r.status_code == 200 and [o["id"] for o in r.json()["operaciones"]] == TODAS_P, r.text[:300])
+editado = [e for e in auditoria.eventos({auditoria.CONNECTOR_UPDATED}) if e.get("conector") == ID_P]
+rev("…y la bitácora dice cuáles se autorizaron en ese cambio", bool(editado) and editado[-1].get("postAutorizadas") == NUEVAS_P and "operaciones" in editado[-1]["campos"], editado[-1:])
+r = c.put(f"/conectores/{ID_P}", json={"tenant": ORG_A, "descripcion": "Con operaciones POST"}, headers=cab(a_admin))
+editado = [e for e in auditoria.eventos({auditoria.CONNECTOR_UPDATED}) if e.get("conector") == ID_P]
+rev("editar otra cosa después no vuelve a pedir la autorización ni la anota otra vez", r.status_code == 200 and editado[-1]["campos"] == ["descripcion"] and "postAutorizadas" not in editado[-1], (r.text[:200], editado[-1:]))
+r = c.get(f"/conectores/{ID_P}/busqueda", params={"tenant": ORG_A}, headers=cab(a_admin))
+rev("a la Búsqueda solo se le ofrecen las operaciones GET", r.status_code == 200 and [o["id"] for o in r.json()["operaciones"]] == ["validar"], r.text[:300])
+r = c.put(f"/conectores/{ID_P}/busqueda", json={"tenant": ORG_A, "operaciones": ["validar_2"]}, headers=cab(a_admin))
+rev("…y no puede usar una POST: 400, lo dice", r.status_code == 400 and "solo usa operaciones de lectura (GET)" in r.json()["detail"], r.text)
+r = c.put(f"/conectores/{ID_P}/busqueda", json={"tenant": ORG_A, "operaciones": ["validar"]}, headers=cab(a_admin))
+rev("…la GET del mismo conector sí", r.status_code == 200 and [x["id"] for x in servicio.operaciones_en_busqueda(ORG_A) if x["conectorId"] == ID_P] == ["validar"], r.text[:300])
+
+titulo("9c · operaciones POST: lo que recibe la API al probarlas")
+ARCHIVO = b"%PDF-1.4\r\n\x00\xff\xfe--no-es-el-limite\r\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n"
+EN_64 = base64.b64encode(ARCHIVO).decode()
+ELEGIDO = {"nombre": "Póliza de Ana.pdf", "tipo": "application/pdf", "base64": EN_64}
+
+
+def probar_p(operacion: str, parametros: dict, identificador: str | None = None) -> dict:
+    """La prueba de una operación del conector de validaciones, y cuántas llamadas le llegaron a la API."""
+    servicio.limite._llamadas.clear()
+    antes_ = len(recibidas)
+    r_ = c.post(f"/conectores/{identificador or ID_P}/probar", json={"tenant": ORG_A, "operacion": operacion, "parametros": parametros}, headers=cab(a_admin))
+    assert r_.status_code == 200, r_.text
+    return {**r_.json(), "llamo": len(recibidas) - antes_, "texto": r_.text}
+
+
+logging.getLogger().addHandler(oido)
+anotado.clear()
+res = probar_p("validar_2", {"rfc": "EN-LA-CONSULTA", "X-Canal": "web", "Content-Type": "text/plain", "cuerpo.rfc": "XAXX010101000", "monto": "$ 1,250.50", "vigente": "sí", "anios": "3",
+                             "etiquetas": "a, b", "domicilio.cp": "21000", "domicilio.estado": "", "extras": '{"nivel": [1, 2]}'})
+logging.getLogger().removeHandler(oido)
+ult = recibidas[-1]
+rev("un cuerpo JSON: 200, dice que fue POST y trae la respuesta", res["ok"] and res["metodo"] == "POST" and res["estatus"] == 200 and '"folio": "F-1"' in res["cuerpo"] and res["llamo"] == 1, res)
+rev("…la API recibió el JSON armado: cada dato en su lugar y con su tipo (número, sí/no, entero, lista, objeto anidado, JSON libre), sin los vacíos",
+    ult.get("json") == {"rfc": "XAXX010101000", "monto": 1250.5, "vigente": True, "anios": 3, "etiquetas": ["a", "b"], "domicilio": {"cp": "21000"}, "extras": {"nivel": [1, 2]}}, ult.get("json"))
+rev("…junto con la consulta, la cabecera y la credencial; el tipo del cuerpo lo pone el servidor, no un parámetro",
+    ult["metodo"] == "POST" and ult["ruta"] == "/v1/validar" and ult["consulta"] == {"rfc": ["EN-LA-CONSULTA"]} and ult["cabeceras"].get("x-canal") == "web"
+    and ult["cabeceras"].get("x-api-key") == SECRETO_P and ult["tipo"] == "application/json", {k: ult[k] for k in ("ruta", "consulta", "tipo")})
+junto = "\n".join(anotado)
+rev("…y el log del servidor dice que fue un POST, sin la credencial ni los datos", "Conectores: POST a 127.0.0.1 → 200" in junto and not any(x in junto for x in (SECRETO_P, "XAXX010101000", "/v1/validar")),
+    [x for x in anotado if "Conectores" in x][:4])
+res = probar_p("validar_2", {"cuerpo.rfc": "X", "monto": 10, "vigente": False})
+rev("los valores que ya llegan con su tipo (un número, un falso) se mandan igual", res["ok"] and recibidas[-1]["json"] == {"rfc": "X", "monto": 10, "vigente": False}, recibidas[-1].get("json"))
+res = probar_p("validar", {})
+rev("la GET del mismo conector sigue siendo GET", res["ok"] and res["metodo"] == "GET" and "metodo" not in recibidas[-1] and recibidas[-1]["ruta"] == "/v1/validar", res)
+for que, valores, pista in (
+    ("falta un dato obligatorio del cuerpo", {"cuerpo.rfc": "X"}, "Faltan parámetros obligatorios: monto."),
+    ("faltan los dos", {"rfc": "solo-el-de-la-consulta"}, "Faltan parámetros obligatorios: cuerpo.rfc, monto."),
+    ("un número que no lo es", {"cuerpo.rfc": "X", "monto": "mucho"}, "«monto» no es un número"),
+    ("un entero con decimales", {"cuerpo.rfc": "X", "monto": "1", "anios": "3.5"}, "«anios» no es un número entero"),
+    ("un entero de miles de dígitos", {"cuerpo.rfc": "X", "monto": "1", "anios": "9" * 6000}, "«anios» no es un número entero"),
+    ("un sí/no que no lo es", {"cuerpo.rfc": "X", "monto": "1", "vigente": "tal vez"}, "«vigente» no es un sí o un no"),
+    ("un JSON mal escrito", {"cuerpo.rfc": "X", "monto": "1", "extras": "{nivel"}, "«extras» no es JSON válido"),
+):
+    res = probar_p("validar_2", valores)
+    rev(f"{que}: no se llama a la API y lo dice («{res['error']}»)", not res["ok"] and res["estatus"] is None and res["llamo"] == 0 and pista in res["error"], res)
+
+res = probar_p("subir_documento", {"id": "E 1", "archivo": ELEGIDO, "tipo": "póliza", "etiquetas": ["x", "y"]})
+ult = recibidas[-1]
+por_campo = [(x["campo"], x["archivo"], x["tipo"], x["contenido"]) for x in ult.get("partes", [])]
+rev("un multipart con archivo: 201 es una respuesta buena", res["ok"] and res["estatus"] == 201 and res["metodo"] == "POST" and '"bytes": %d' % len(ARCHIVO) in res["cuerpo"], res)
+rev("…la API recibió el archivo byte por byte, con su nombre (con acentos) y su tipo, y los demás campos como texto (la lista, repetida)",
+    ult["ruta"] == "/v1/expedientes/E%201/documentos" and ult["tipo"] == "multipart/form-data"
+    and por_campo == [("archivo", "Póliza de Ana.pdf", "application/pdf", ARCHIVO), ("tipo", None, None, "póliza".encode()), ("etiquetas", None, None, b"x"), ("etiquetas", None, None, b"y")]
+    and ult["cabeceras"].get("x-api-key") == SECRETO_P, [(x[0], x[1], x[2], len(x[3])) for x in por_campo])
+rev("…y el archivo no vuelve en la respuesta de la prueba", EN_64[:40] not in res["texto"] and SECRETO_P not in res["texto"])
+for que, valor, pista in (
+    ("sin el archivo", None, "Faltan parámetros obligatorios: archivo."),
+    ("con un archivo sin contenido", {"nombre": "x.pdf", "tipo": "application/pdf"}, "Elige el archivo"),
+    ("con el id de un documento en vez del archivo (eso es de los procesos)", "documento-" + "0" * 32, "Elige el archivo"),
+    ("con un archivo que llegó roto", {"nombre": "x.pdf", "base64": "esto no es base64 !!"}, "no llegó completo"),
+):
+    res = probar_p("subir_documento", {"id": "E1", **({} if valor is None else {"archivo": valor})})
+    rev(f"{que}: no se llama a la API («{res['error']}»)", not res["ok"] and res["estatus"] is None and res["llamo"] == 0 and pista in res["error"], res)
+tope_archivo, servicio.MAX_BYTES_ARCHIVO_DE_PRUEBA = servicio.MAX_BYTES_ARCHIVO_DE_PRUEBA, len(ARCHIVO) - 1
+res = probar_p("subir_documento", {"id": "E1", "archivo": ELEGIDO})
+servicio.MAX_BYTES_ARCHIVO_DE_PRUEBA = tope_archivo
+rev("un archivo más pesado que el tope de la prueba (8 MB) tampoco sale", tope_archivo == 8 * 1024 * 1024 and res["llamo"] == 0 and "pesa más de" in res["error"], res)
+
+res = probar_p("formulario", {"curp": "PEGA800101HDFRRN09", "ids": "1, 2"})
+ult = recibidas[-1]
+rev("un formulario: llega como application/x-www-form-urlencoded, la lista repetida", res["ok"] and ult["tipo"] == "application/x-www-form-urlencoded"
+    and ult.get("formulario") == {"curp": ["PEGA800101HDFRRN09"], "ids": ["1", "2"]}, ult.get("formulario"))
+res = probar_p("formulario", {"ids": "1"})
+rev("…sin su dato obligatorio, no sale", res["llamo"] == 0 and "curp" in res["error"], res)
+res = probar_p("crudo", {"archivo": ELEGIDO})
+ult = recibidas[-1]
+rev("un cuerpo que es el archivo tal cual: llegan sus bytes y su tipo", res["ok"] and ult["bruto"] == ARCHIVO and ult["tipo"] == "application/pdf" and "partes" not in ult, (ult["tipo"], len(ult["bruto"])))
+res = probar_p("en_base64", {"documento": ELEGIDO, "nombre": "a.pdf"})
+rev("un archivo dentro de un JSON: llega en base64", res["ok"] and recibidas[-1].get("json") == {"documento": EN_64, "nombre": "a.pdf"}, str(recibidas[-1].get("json"))[:200])
+res = probar_p("eco_post", {})
+ult = recibidas[-1]
+rev("una POST sin cuerpo: sale vacía y sin tipo de contenido; si la API repite la credencial, va tapada",
+    res["ok"] and ult["bruto"] == b"" and "content-type" not in ult["cabeceras"] and SECRETO_P not in res["texto"] and "••••" in res["cuerpo"], (ult["cabeceras"], res["cuerpo"][:300]))
+rev("cada prueba POST quedó anotada para Monitor como las demás", ("prueba", "ok", 201, "subir_documento") in anotadas(ID_P) and ("prueba", "ok", 200, "validar_2") in anotadas(ID_P)
+    and len([x for x in anotadas(ID_P) if x[3] == "subir_documento"]) == 1, anotadas(ID_P))
+
+r = c.post("/conectores/", json={"tenant": ORG_A, "nombre": "Banco con POST", "spec": json.dumps(SPEC_POST), "operaciones": ["mover"], "postAutorizadas": ["mover"], "auth": OAUTH}, headers=cab(a_admin))
+ID_PO = r.json().get("id", "") if r.status_code == 201 else ""
+res = probar_p("mover", {"monto": "5"}, ID_PO)
+rev("una POST con OAuth2: pide el token y manda el cuerpo", r.status_code == 201 and res["ok"] and res["token"]["estado"] == "nuevo" and recibidas[-1].get("json") == {"monto": 5}
+    and recibidas[-1]["cabeceras"].get("authorization", "").removeprefix("Bearer ") in Autorizacion.vigentes, (r.text[:200], res))
+Autorizacion.vigentes.clear()
+res = probar_p("mover", {"monto": "6"}, ID_PO)
+rev("…si la API ya no acepta el token, pide otro y repite la llamada CON su cuerpo", res["ok"] and res["token"]["estado"] == "renovado" and res["llamo"] == 2
+    and [x.get("json") for x in recibidas[-2:]] == [{"monto": 6}, {"monto": 6}] and not any(t in res["texto"] for t in Autorizacion.vigentes), res)
+
+titulo("9d · operaciones POST desde un proceso: el archivo es un documento de la organización")
+
+
+def a_la_bandeja(bearer: str, tenant: str, nombre: str, contenido: bytes) -> str:
+    r_ = c.post("/bandeja/", files={"archivo": (nombre, contenido, "application/pdf")}, data={"tenant": tenant}, headers=cab(bearer))
+    assert r_.status_code == 201, r_.text
+    return r_.json()["documentoId"]
+
+
+def consultar_p(operacion: str, parametros: dict, bearer: str | None = None):
+    """La consulta de un proceso, y cuántas llamadas le llegaron a la API."""
+    servicio.limite_consultas._llamadas.clear()
+    antes_ = len(recibidas)
+    r_ = c.post(f"/conectores/{ID_P}/consultar", json={"tenant": ORG_A, "operacion": operacion, "parametros": parametros}, headers=cab(bearer or a_analista))
+    return r_, len(recibidas) - antes_
+
+
+DOC_A = a_la_bandeja(a_admin, ORG_A, "Acta de Ana.pdf", ARCHIVO)
+DOC_B = a_la_bandeja(b_admin, ORG_B, "Acta de Beto.pdf", ARCHIVO + b"%B\n")
+r, llamo = consultar_p("subir_documento", {"id": "7", "archivo": DOC_A, "tipo": "acta"})
+res, ult = r.json(), recibidas[-1]
+rev("quien ejecuta procesos (Analista) consulta una POST: 200 con la respuesta interpretada, el método y la ruta de la operación",
+    r.status_code == 200 and res["ok"] and res["metodo"] == "POST" and res["ruta"] == "/expedientes/{id}/documentos" and res["conector"] == "Validaciones"
+    and res["json"] == {"recibido": True, "nombre": "Acta de Ana.pdf", "bytes": len(ARCHIVO)} and "cuerpo" not in res and llamo == 1, r.text[:400])
+rev("…a la API le llegó el archivo del documento (lo leyó el servidor: de fuera solo vino su id), con su nombre y su tipo",
+    [(x["campo"], x["archivo"], x["tipo"], x["contenido"]) for x in ult["partes"]] == [("archivo", "Acta de Ana.pdf", "application/pdf", ARCHIVO), ("tipo", None, None, b"acta")],
+    [(x["campo"], x["archivo"], x["tipo"], len(x["contenido"])) for x in ult.get("partes", [])])
+rev("…y ni el archivo ni la credencial vuelven en la respuesta", EN_64[:40] not in r.text and SECRETO_P not in r.text)
+for que, valor in (("el documento de OTRA organización", DOC_B), ("un documento que no existe", "documento-" + "0" * 32), ("algo que no es un id", "Acta de Ana.pdf"),
+                   ("el archivo mismo en vez del id (eso es de «Probar»)", ELEGIDO)):
+    r, llamo = consultar_p("subir_documento", {"id": "7", "archivo": valor})
+    rev(f"con {que}: no se llama a la API y lo dice", r.status_code == 200 and not r.json()["ok"] and r.json()["estatus"] is None and llamo == 0
+        and r.json()["error"] == "El archivo que se iba a mandar no es un documento de la organización.", r.text)
+r, llamo = consultar_p("subir_documento", {"id": "7"})
+rev("sin el archivo, que es obligatorio: no se llama y nombra el parámetro", not r.json()["ok"] and llamo == 0 and r.json()["error"] == "Faltan parámetros obligatorios: archivo.", r.text)
+r, llamo = consultar_p("crudo", {"archivo": DOC_A})
+rev("el archivo como cuerpo entero también sale del documento", r.json()["ok"] and recibidas[-1]["bruto"] == ARCHIVO and recibidas[-1]["tipo"] == "application/pdf", r.text[:200])
+r, llamo = consultar_p("en_base64", {"documento": DOC_A})
+rev("…y el que va en base64 dentro de un JSON", r.json()["ok"] and recibidas[-1].get("json") == {"documento": EN_64}, r.text[:200])
+r, llamo = consultar_p("validar_2", {"cuerpo.rfc": "XAXX010101000", "monto": "99.5"})
+rev("una POST sin archivo: el cuerpo con los valores del proceso", r.json()["ok"] and r.json()["json"] == {"valido": True, "folio": "F-1", "bytes": len(recibidas[-1]["bruto"])}
+    and recibidas[-1]["json"] == {"rfc": "XAXX010101000", "monto": 99.5} and r.json()["ruta"] == "/validar", r.text[:300])
+r, llamo = consultar_p("validar_2", {"cuerpo.rfc": "XAXX010101000"})
+rev("…sin un dato obligatorio: la API no se llama y el motivo nombra el parámetro (CA-2)", r.status_code == 200 and not r.json()["ok"] and llamo == 0 and "monto" in r.json()["error"], r.text)
+r, llamo = consultar_p("subir_documento", {"id": "7", "archivo": DOC_A}, a_viewer)
+rev("un Viewer no consulta: 403", r.status_code == 403 and llamo == 0, r.text)
+del_proceso = [x for x in anotadas(ID_P) if x[0] == "proceso"]
+rev("solo las llamadas que salieron quedaron anotadas como «proceso»",
+    del_proceso == [("proceso", "ok", 201, "subir_documento"), ("proceso", "ok", 200, "crudo"), ("proceso", "ok", 200, "en_base64"), ("proceso", "ok", 200, "validar_2")], del_proceso)
+almacen_real = servicio._archivo_de_documento
+
+
+def almacen_caido(tenant_):
+    def leer(valor_):
+        raise servicio._NoSeArma("No se pudo leer el archivo del documento para mandarlo a la API.")
+    return leer
+
+
+servicio._archivo_de_documento = almacen_caido
+r, llamo = consultar_p("crudo", {"archivo": DOC_A})
+servicio._archivo_de_documento = almacen_real
+rev("si el archivo no se puede leer del almacén: no se llama y lo dice", not r.json()["ok"] and llamo == 0 and "No se pudo leer el archivo" in r.json()["error"], r.text)
+
+# ── [10] La credencial con fecha de vencimiento (NEX-679) ───────────────────
+titulo("10 · la credencial con fecha de vencimiento (NEX-679)")
+servicio.limite._llamadas.clear()
+servicio.limite_consultas._llamadas.clear()
+HOY = servicio._hoy()
+SECRETO_V = "clave-" + secrets.token_hex(8)
+
+
+def dia(n: int) -> str:
+    return (HOY + timedelta(days=n)).isoformat()
+
+
+def con_vence(identificador: str, **auth_nueva):
+    return c.put(f"/conectores/{identificador}", json={"tenant": ORG_A, "auth": {"tipo": "header", "nombre": "X-API-Key", **auth_nueva}}, headers=cab(a_admin))
+
+
+def avisos(bearer: str | None = None, tenant: str = ORG_A):
+    return c.get("/conectores/avisos", params={"tenant": tenant}, headers=cab(bearer or a_admin))
+
+
+def vence_en_base(identificador: str):
+    v_ = sql.execute("SELECT CONVERT(varchar(10), authExpiresOn, 23) FROM nexus.connectors WHERE publicId = ?", identificador).fetchone()[0]
+    return v_
+
+
+alta_v = {"tenant": ORG_A, "nombre": "Con fecha", "spec": SPEC, "operaciones": ["lista"], "auth": {"tipo": "header", "nombre": "X-API-Key", "secreto": SECRETO_V, "vence": dia(10)}}
+r = c.post("/conectores/", json=alta_v, headers=cab(a_admin))
+ID_V = r.json().get("id", "") if r.status_code == 201 else ""
+rev("alta con fecha de vencimiento: la devuelve con los días que faltan y «vigente»; la credencial sigue sin salir",
+    r.status_code == 201 and r.json()["auth"]["vencimiento"] == {"fecha": dia(10), "dias": 10, "estado": "vigente"} and SECRETO_V not in r.text and vence_en_base(ID_V) == dia(10), r.text[:400])
+r = avisos()
+rev("faltando 10 días todavía no hay aviso (se avisa 3 días antes)", r.status_code == 200 and r.json() == {"porVencer": [], "diasDeAviso": 3}, r.text)
+for texto in ("31/12/2030", "2030-02-30", "mañana", "1999-01-01"):
+    r = con_vence(ID_V, vence=texto)
+    rev(f"una fecha mal escrita («{texto}»): 400 y no cambia nada", r.status_code == 400 and "AAAA-MM-DD" in r.json()["detail"] and vence_en_base(ID_V) == dia(10), r.text)
+r = c.put(f"/conectores/{ID_V}", json={"tenant": ORG_A, "descripcion": "Con su fecha"}, headers=cab(a_admin))
+rev("editar otra cosa conserva la fecha", r.status_code == 200 and r.json()["auth"]["vencimiento"]["fecha"] == dia(10), r.text[:300])
+r = con_vence(ID_V)
+rev("…y mandar la autenticación sin la fecha (ni la credencial), también", r.status_code == 200 and r.json()["auth"]["vencimiento"]["fecha"] == dia(10) and r.json()["auth"]["configurada"], r.text[:300])
+r = con_vence(ID_V, vence=dia(4))
+rev("a 4 días: sigue «vigente»", r.status_code == 200 and r.json()["auth"]["vencimiento"] == {"fecha": dia(4), "dias": 4, "estado": "vigente"} and avisos().json()["porVencer"] == [], r.text[:300])
+r = con_vence(ID_V, vence=dia(3))
+aviso = avisos().json()["porVencer"]
+rev("a 3 días: «por vencer», y quien administra ve el aviso con la fecha (CA-2)", r.json()["auth"]["vencimiento"] == {"fecha": dia(3), "dias": 3, "estado": "por_vencer"}
+    and aviso == [{"id": ID_V, "nombre": "Con fecha", "fecha": dia(3), "dias": 3, "estado": "por_vencer"}], (r.text[:300], aviso))
+campos = [e["campos"] for e in auditoria.eventos({auditoria.CONNECTOR_UPDATED}) if e.get("conector") == ID_V]
+rev("cambiar la fecha queda en la bitácora como un cambio de la autenticación, no de la credencial", campos[-1] == ["auth"], campos[-3:])
+r = con_vence(ID_V, vence=dia(0))
+recibidas.clear()
+res = probar_p("lista", {}, ID_V)
+rev("el día que vence todavía sirve: «por vencer» con 0 días, y la llamada sale con la credencial", r.json()["auth"]["vencimiento"] == {"fecha": dia(0), "dias": 0, "estado": "por_vencer"}
+    and res["ok"] and res["llamo"] == 1 and recibidas[-1]["cabeceras"].get("x-api-key") == SECRETO_V and "credencialVencida" not in res, (r.text[:300], res))
+r = con_vence(ID_V, vence=dia(-1))
+rev("una fecha que ya pasó se acepta (así se anota una credencial que ya venció): «vencida», con los días que lleva", r.status_code == 200
+    and r.json()["auth"]["vencimiento"] == {"fecha": dia(-1), "dias": -1, "estado": "vencida"}, r.text[:300])
+res = probar_p("lista", {"id": "1"}, ID_V)
+rev("con la credencial vencida NO se llama a la API: lo dice, con la fecha, y lo marca (CA-3)", not res["ok"] and res["estatus"] is None and res["llamo"] == 0 and res.get("credencialVencida") is True
+    and res["error"] == f"La credencial del conector venció el {servicio._fecha_larga(HOY - timedelta(days=1))}. Actualízala en Configuración › Conectores." and SECRETO_V not in res["texto"], res)
+servicio.limite_consultas._llamadas.clear()
+antes_de = len(recibidas)
+r = c.post(f"/conectores/{ID_V}/consultar", json={"tenant": ORG_A, "operacion": "lista", "parametros": {}}, headers=cab(a_analista))
+rev("…también desde un proceso: 200 con ok=false, sin código y marcada; la API no recibe nada", r.status_code == 200 and not r.json()["ok"] and r.json()["estatus"] is None
+    and r.json().get("credencialVencida") is True and "venció el" in r.json()["error"] and len(recibidas) == antes_de and SECRETO_V not in r.text, r.text)
+rev("…y en la bitácora de uso queda como «sin credencial», sin código", anotadas(ID_V)[-2:] == [("prueba", "sin_credencial", None, "lista"), ("proceso", "sin_credencial", None, "lista")], anotadas(ID_V))
+ultima = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID_V)
+rev("el listado la trae como vencida, y la última prueba como fallida", ultima["auth"]["vencimiento"]["estado"] == "vencida" and ultima["ultimaPrueba"]["ok"] is False and ultima["ultimaPrueba"]["estatus"] is None, ultima)
+r = c.post("/conectores/", json={**alta_v, "nombre": "Otra fecha", "auth": {**alta_v["auth"], "vence": dia(2)}}, headers=cab(a_admin))
+ID_V2 = r.json()["id"]
+c.post("/conectores/", json={**alta_v, "nombre": "Fecha lejana", "auth": {**alta_v["auth"], "vence": dia(40)}}, headers=cab(a_admin))
+r = avisos()
+rev("el aviso trae la vencida y la que está por vencer, primero la que vence antes, y no la lejana ni las que no tienen fecha",
+    [(x["id"], x["estado"], x["dias"]) for x in r.json()["porVencer"]] == [(ID_V, "vencida", -1), (ID_V2, "por_vencer", 2)] and SECRETO_V not in r.text, r.text)
+rev("el aviso es de quien administra: un Viewer y un Analista, 403; otra organización ve los suyos (ninguno) y con el tenant ajeno, 403",
+    avisos(a_viewer).status_code == 403 and avisos(a_analista).status_code == 403 and avisos(b_admin, ORG_B).json()["porVencer"] == [] and avisos(b_admin).status_code == 403)
+r = con_vence(ID_V, secreto="otra-" + SECRETO_V, vence=dia(90))
+res = probar_p("lista", {}, ID_V)
+rev("al actualizar la credencial y su fecha vuelve a servir, y sale del aviso", r.status_code == 200 and r.json()["auth"]["vencimiento"]["estado"] == "vigente" and res["ok"] and "credencialVencida" not in res
+    and recibidas[-1]["cabeceras"].get("x-api-key") == "otra-" + SECRETO_V and [x["id"] for x in avisos().json()["porVencer"]] == [ID_V2], (r.text[:300], res))
+r = con_vence(ID_V, vence="")
+rev("una fecha vacía la quita: la credencial queda sin vencimiento", r.status_code == 200 and r.json()["auth"]["vencimiento"] is None and vence_en_base(ID_V) is None, r.text[:300])
+con_vence(ID_V, vence=dia(1))
+r = c.put(f"/conectores/{ID_V}", json={"tenant": ORG_A, "auth": {"tipo": "query", "nombre": "api_key", "secreto": SECRETO_V}}, headers=cab(a_admin))
+rev("cambiar a otra forma de autenticación es otra credencial: la fecha de la anterior no se hereda", r.status_code == 200 and r.json()["auth"]["vencimiento"] is None and vence_en_base(ID_V) is None, r.text[:300])
+con_vence(ID_V, secreto=SECRETO_V, vence=dia(1))
+r = c.put(f"/conectores/{ID_V}", json={"tenant": ORG_A, "auth": {"tipo": "none"}}, headers=cab(a_admin))
+rev("…y al quitar la autenticación se borra con ella", r.status_code == 200 and r.json()["auth"]["vencimiento"] is None and vence_en_base(ID_V) is None, r.text[:300])
+try:
+    sql.execute("UPDATE nexus.connectors SET authExpiresOn = '2030-01-01' WHERE publicId = ?", ID_V)
+    rev("la base no deja una fecha de vencimiento en un conector sin credencial", False, "pasó")
+except pyodbc.IntegrityError:
+    rev("la base no deja una fecha de vencimiento en un conector sin credencial", True)
+r = c.post("/conectores/", json={"tenant": ORG_A, "nombre": "Banco con fecha", "spec": json.dumps(SPEC_OAUTH), "operaciones": ["saldo", "rechaza"], "auth": {**OAUTH, "vence": dia(-2)}}, headers=cab(a_admin))
+ID_VO = r.json().get("id", "") if r.status_code == 201 else ""
+antes_de = len(Autorizacion.pedidos)
+res = probar_p("saldo", {}, ID_VO)
+rev("con OAuth2 también: vencida la credencial (el secret), ni se pide el token ni se llama a la API", r.status_code == 201 and r.json()["auth"]["vencimiento"]["estado"] == "vencida"
+    and res.get("credencialVencida") is True and res["llamo"] == 0 and len(Autorizacion.pedidos) == antes_de and "token" not in res, (r.text[:300], res))
+c.put(f"/conectores/{ID_VO}", json={"tenant": ORG_A, "auth": {**OAUTH, "vence": ""}}, headers=cab(a_admin))
+res = probar_p("saldo", {}, ID_VO)
+antes_de = len(Autorizacion.pedidos)
+Autorizacion.vida = 1
+servicio._tokens.olvidar(ID_VO)
+probar_p("saldo", {}, ID_VO)
+Autorizacion.vida = 3600
+time.sleep(1.1)
+otra = probar_p("saldo", {}, ID_VO)
+rev("con el servicio de tokens configurado, el token vencido se renueva solo, sin que nadie intervenga (CA-1)", res["ok"] and otra["ok"] and otra["token"]["estado"] == "renovado"
+    and "credencialVencida" not in otra and len(Autorizacion.pedidos) - antes_de == 2, (res, otra))
+res = probar_p("rechaza", {}, ID_VO)
+rev("si la API contesta 401 a un conector con credencial, se marca como credencial vencida o rechazada (y conserva el 401)", res["estatus"] == 401 and res.get("credencialVencida") is True, res)
+c.put(f"/conectores/{ID_VO}", json={"tenant": ORG_A, "auth": {**OAUTH, "secreto": "este-no-es-el-secret"}}, headers=cab(a_admin))
+servicio.limite_consultas._llamadas.clear()
+res = servicio.consultar(ORG_A, ID_VO, "saldo", {})
+rev("si el token no se puede renovar: no se llama a la API y se marca (CA-3)", not res["ok"] and res["estatus"] is None and res.get("credencialVencida") is True and res["token"]["estado"] == "fallo"
+    and res["error"].startswith("No se pudo obtener el token: ") and Autorizacion.secreto not in json.dumps(res), res)
+rev("…en la bitácora de uso sigue siendo «sin token»", anotadas(ID_VO)[-1] == ("proceso", "sin_token", None, "saldo"), anotadas(ID_VO)[-2:])
+r = c.put(f"/conectores/{ID_VO}", json={"tenant": ORG_A, "auth": {"tipo": "none"}}, headers=cab(a_admin))
+res = probar_p("rechaza", {}, ID_VO)
+rev("un 401 de una API a la que no se le manda credencial no se marca: no hay credencial que venza", r.status_code == 200 and res["estatus"] == 401 and "credencialVencida" not in res, res)
+todo = json.dumps([c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json(), avisos().json(),
+                   auditoria.eventos({auditoria.CONNECTOR_CREATED, auditoria.CONNECTOR_UPDATED, auditoria.CONNECTOR_TESTED})], ensure_ascii=False, default=str)
+rev("el valor de la credencial no aparece ni en el conector, ni en el aviso, ni en la bitácora (CA-4)",
+    not any(x in todo for x in (SECRETO_V, "otra-" + SECRETO_V, SECRETO_P, Autorizacion.secreto, Autorizacion.cliente, *Autorizacion.vigentes)), todo[:300])
 
 servidor.shutdown()
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

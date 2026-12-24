@@ -70,6 +70,17 @@ UNA decisión por ejecución (`processRunDecisions`): el resultado final, elegid
 que no puede ser una marcada ni la original, con su justificación, quién y cuándo. Si la ejecución no pedía decisión es un «cuestionamiento» y queda
 registrado igual. La foto no cambia: `resultado` sigue siendo el original y `decision` dice el final. Decidir es de `roles.PUEDEN_DECIDIR`.
 
+## Verificar un documento al cargarlo (historia B, NEX-678, migración 0042)
+
+Un tipo documental puede tener una «verificación al cargar»: un proceso del motor de reglas (`datos.verificacionAlCargar.procesoId` del tipo,
+`tipos_documentales.verificacion_al_cargar`) que corre SOLO cuando un documento de ese tipo termina de extraerse al entrar a un expediente. Es una
+ejecución como cualquier otra (la corre el servidor del front, con `reglas.ts`), con dos diferencias: `preparar` recibe el documento y usa ESE para su
+tipo documental (otros del mismo tipo no lo vuelven «repetido»), y `registrar` guarda cuál verificó (`processRuns.verifiedDocumentId`). Con eso
+`verificaciones_de` le dice al expediente el veredicto de cada documento, y el historial la muestra con su `documento`. Los veredictos son los cuatro
+casos de siempre: `si` (cumple), `alerta` (cumple con alerta), `no` (no cumple) y `sin` (faltan datos: también cuando la API que consulta el proceso no
+respondió, tardó de más o su credencial venció; la corrida deja la causa en `detalle.verificacion.causa`). Reintentar es volver a ejecutar: queda otra
+ejecución y la más reciente es la que cuenta.
+
 Solo SQL (decisión del 2026-10-28): sin base, escribir y leer levantan `SinBase`.
 """
 
@@ -247,21 +258,50 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
     return salida
 
 
-def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
+def preparar(tenant: str, expediente_id: object, proceso_id: object, documento_id: object = None) -> dict:
     """Todo lo que una ejecución necesita (ver el docstring del módulo): `expediente`, `proceso` (con su dibujo completo y su revisión), `tipos` (los tipos
     documentales que usa, con sus campos), `documentos` (por cada tipo: los documentos del EXPEDIENTE que lo cubren y, si es uno solo, sus valores) y
     `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos). Un tipo que admite varios documentos por expediente (HU 4 de HITL)
     nunca es duplicado: se usa el que entró más recientemente, va primero en `encontrados` y su id va en `usado`. El documento que se usa trae además
     su `estado` (HU 5 de HITL: el de la verificación, `None` si nunca se extrajo) y sus valores, `enDuda` en los puntos que siguen pidiendo revisión.
 
-    Levanta `NoEncontrado` (el expediente o el proceso no son de la organización) o `NoSePuedeEjecutar` (inactivo, sin Resultado o con el Resultado sin
-    regla). Con duplicados NO levanta nada: los entrega, y quien ejecuta decide no seguir (la pantalla los enseña)."""
+    Con `documento_id` (historia B, NEX-678) lo que se prepara es la VERIFICACIÓN de ese documento del expediente: de su tipo documental se usa ESE
+    documento (aunque el expediente traiga otros del mismo tipo: no cuentan como repetidos) y la respuesta lo dice en `documento` (`{id, nombre, tipoId}`).
+    Si además no viene `proceso_id`, el proceso es el que su tipo documental tiene como verificación al cargar (`tipos_documentales.verificacion_al_cargar`).
+
+    Levanta `NoEncontrado` (el expediente o el proceso no son de la organización, o el documento no está en el expediente) o `NoSePuedeEjecutar`
+    (inactivo, sin Resultado o con el Resultado sin regla; de una verificación, además: `sin_verificacion`, `verificacion_sin_proceso` y
+    `documento_fuera`). Con duplicados NO levanta nada: los entrega, y quien ejecuta decide no seguir (la pantalla los enseña)."""
     _tablas()
     expediente = expedientes.obtener(tenant, expediente_id)
     if expediente is None:
         raise NoEncontrado("expediente")
+    # Los documentos de TODO el expediente con su tipo documental vigente (el de su última extracción o, si no, el de su última clasificación).
+    documentos = expediente["documentos"]
+    tipos_de_doc = datos_extraidos.tipos_de(tenant, [d["id"] for d in documentos])
+    verificado: dict | None = None
+    de_su_tipo = False
+    if documento_id is not None:
+        elegido = next((d for d in documentos if d["id"] == documento_id), None)
+        if elegido is None:
+            raise NoEncontrado("documento")
+        tipo_del_documento = (tipos_de_doc.get(elegido["id"]) or {}).get("id")
+        verificado = {"id": elegido["id"], "nombre": elegido.get("nombreOriginal"), "tipoId": tipo_del_documento}
+        if proceso_id is None:
+            de_su_tipo = True
+            proceso_id = tipos_documentales.verificacion_al_cargar(tipos_documentales.obtener(tenant, tipo_del_documento)) if tipo_del_documento else None
+            if proceso_id is None:
+                raise NoSePuedeEjecutar(
+                    "sin_verificacion",
+                    "El tipo documental de ese documento no tiene una verificación al cargar." if tipo_del_documento
+                    else "Ese documento todavía no tiene tipo documental: no hay con qué verificarlo.",
+                )
     proceso = procesos.obtener(tenant, proceso_id) if isinstance(proceso_id, str) else None
     if proceso is None:
+        if de_su_tipo:
+            raise NoSePuedeEjecutar(
+                "verificacion_sin_proceso", "El proceso con que se verifica ese tipo documental ya no existe: elige otro en la biblioteca de tipos documentales."
+            )
         raise NoEncontrado("proceso")
     datos = proceso["datos"]
     if datos.get("activo") is False:
@@ -280,9 +320,6 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
             "tipos_no_activos", "Ese proceso usa tipos documentales que ya no están activos o se borraron: ábrelo en el motor de reglas y cámbialos."
         )
 
-    # Los documentos de TODO el expediente con su tipo documental vigente (el de su última extracción o, si no, el de su última clasificación).
-    documentos = expediente["documentos"]
-    tipos_de_doc = datos_extraidos.tipos_de(tenant, [d["id"] for d in documentos])
     con_tipo = [{**d, "tipoDocumental": tipos_de_doc.get(d["id"])} for d in documentos]
 
     tipos_ids: list[str] = []
@@ -290,6 +327,8 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
         tipo_id = (n.get("data") or {}).get("tipoId")
         if isinstance(tipo_id, str) and tipo_id not in tipos_ids:
             tipos_ids.append(tipo_id)
+    if verificado is not None and verificado["tipoId"] not in tipos_ids:
+        raise NoSePuedeEjecutar("documento_fuera", "Ese proceso no usa el tipo documental de este documento: no lo puede verificar.")
 
     tipos: list[dict] = []
     por_tipo: list[dict] = []
@@ -306,6 +345,9 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
             for d in con_tipo
             if (d["tipoDocumental"] or {}).get("id") == tipo_id
         ]
+        if verificado is not None and verificado["tipoId"] == tipo_id:
+            # NEX-678: lo que se verifica es ESE documento; los demás de su tipo no entran, así que tampoco lo vuelven «repetido».
+            encontrados = [e for e in encontrados if e["id"] == verificado["id"]]
         valores = None
         varios = len(encontrados) >= 2 and tipos_documentales.admite_varios(tipo)
         if varios:
@@ -330,6 +372,7 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object) -> dict:
         "tipos": tipos,
         "documentos": por_tipo,
         "duplicados": duplicados,
+        **({"documento": verificado} if verificado is not None else {}),
     }
 
 
@@ -415,13 +458,20 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
 
     Se niega (400) lo que no cuadra con el proceso: una palabra del Resultado que no es la que el proceso tiene para ese caso, o un valor final que no
     es de él. Y si el proceso cambió desde que se preparó la ejecución (`procesoRevision` ya no es la vigente), `Conflicto`: lo que se corrió ya no es
-    lo que hay y hay que volver a ejecutar."""
+    lo que hay y hay que volver a ejecutar.
+
+    `documentoId` (historia B, NEX-678; opcional): la ejecución es la VERIFICACIÓN de ese documento del expediente (la que corre sola al cargarlo, o al
+    reintentarla). Se guarda en `processRuns.verifiedDocumentId` (0042) y con eso el expediente sabe el veredicto de cada documento
+    (`verificaciones_de`). Tiene que ser un documento de ESE expediente."""
     if not isinstance(entrada, dict):
         raise EjecucionInvalida("La ejecución no es válida.")
     tablas = _tablas()
     expediente = expedientes.obtener(tenant, entrada.get("expedienteId"))
     if expediente is None:
         raise NoEncontrado("expediente")
+    verificado = entrada.get("documentoId")
+    if verificado is not None and (not isinstance(verificado, str) or not any(d["id"] == verificado for d in expediente["documentos"])):
+        raise EjecucionInvalida("El documento que se verifica no está en ese expediente.")
     proceso_id = entrada.get("procesoId")
     proceso = procesos.obtener(tenant, proceso_id) if isinstance(proceso_id, str) else None
     if proceso is None:
@@ -471,11 +521,11 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
         # y lo que exige `CK_processRuns_virtual` para una corrida sin virtual.
         cur.execute(
             "INSERT INTO nexus.processRuns (publicId, tenant, caseId, caseName, processId, processName, "
-            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy, unreviewedCount, decisionRequired) "
-            "OUTPUT INSERTED.processRunId VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "processRevision, outcomeCase, outcomeText, status, detailJson, definitionJson, executedBy, unreviewedCount, decisionRequired, verifiedDocumentId) "
+            "OUTPUT INSERTED.processRunId VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             publico, tenant, expediente["id"], expediente["nombre"],
             proceso["id"], datos["nombre"], proceso["revision"], caso, texto, "incompleta" if caso == "sin" else "completa", detalle_json, definicion_json, por,
-            sin_revisar, 1 if requiere_decision else 0,
+            sin_revisar, 1 if requiere_decision else 0, verificado,
         )
         corrida = cur.fetchone()[0]
         # HU 6 de HITL (0033): los documentos que usó, para saber después si alguno cambió. Solo los de su organización.
@@ -499,10 +549,15 @@ def registrar(tenant: str, por: str, entrada: Any) -> dict:
 _COLUMNAS = (
     "r.processRunId, r.publicId, r.caseId, r.caseName, r.virtualCaseId, r.virtualCaseName, r.virtualCaseTypeName, r.processId, r.processName, "
     "r.processRevision, r.outcomeCase, r.outcomeText, r.status, r.executedAt, r.executedBy, r.unreviewedCount, r.decisionRequired, "
-    "dd.kind AS decisionKind, dd.finalCase, dd.finalText, dd.justification, dd.decidedBy, dd.decidedAt"
+    "dd.kind AS decisionKind, dd.finalCase, dd.finalText, dd.justification, dd.decidedBy, dd.decidedAt, "
+    "r.verifiedDocumentId, vd.originalName AS verifiedDocumentName"
 )
-#: La ejecución con su decisión, si la tiene (HU 7 de HITL, 0034: a lo más una).
-_DESDE = "nexus.processRuns r LEFT JOIN nexus.processRunDecisions dd ON dd.processRunId = r.processRunId"
+#: La ejecución con su decisión, si la tiene (HU 7 de HITL, 0034: a lo más una), y con el nombre del documento que verificó, si es una verificación
+#: (NEX-678, 0042: `verifiedDocumentId` guarda el id público del documento, sin llave foránea, como el resto de la foto).
+_DESDE = (
+    "nexus.processRuns r LEFT JOIN nexus.processRunDecisions dd ON dd.processRunId = r.processRunId "
+    "LEFT JOIN nexus.documents vd ON vd.tenant = r.tenant AND vd.publicId = r.verifiedDocumentId"
+)
 _RESUMEN = f"SELECT {_COLUMNAS} FROM {_DESDE}"
 
 
@@ -584,6 +639,8 @@ def _resumen(f: dict, cache: dict[str, dict], desactualizadas: dict[int, dict] |
         "requiereDecision": bool(f.get("decisionRequired")),
         "decision": _decision(f, cache),
         "porDecidir": bool(f.get("decisionRequired")) and f.get("decisionKind") is None,
+        # NEX-678 (0042): el documento que verificó, si es la verificación de uno (la que corre al cargarlo); `null` en las demás.
+        "documento": {"id": f["verifiedDocumentId"], "nombre": f.get("verifiedDocumentName")} if f.get("verifiedDocumentId") else None,
     }
 
 
@@ -725,6 +782,47 @@ def opciones_de_filtro(tenant: str) -> dict:
     procesos.sort(key=lambda p: (_sin_acentos(p["nombre"]), p["id"]))
     personas.sort(key=lambda p: (p["nombre"] is None, _sin_acentos(p["nombre"] or ""), p["id"]))
     return {"procesos": procesos, "personas": personas}
+
+
+def verificaciones_de(tenant: str, expediente_id: object) -> dict[str, dict]:
+    """Historia B (NEX-678): la verificación MÁS RECIENTE de cada documento de un expediente, por el id del documento. Una verificación es una ejecución
+    que se guardó con su `documentoId` (la que corre sola al cargar un documento cuyo tipo documental la tiene configurada, o su reintento).
+
+    Cada una: `{ejecucionId, proceso: {id, nombre}, caso, texto, ejecutadaEn, causa, decision, porDecidir, desactualizada}`. `caso` es con el que terminó
+    (`si`, `alerta`, `no` o `sin`) y `texto` la palabra del proceso; `causa` es lo que la corrida dejó dicho de por qué no pudo decidir
+    (`detalle.verificacion.causa`: «La API no respondió…», «Credencial vencida…»), `None` si decidió; `decision` es el resultado final que alguien le dio
+    después (`{caso, texto}`), si lo hay; `desactualizada`, los documentos que usó y que cambiaron desde entonces (como en el historial: un dato que se
+    corrigió, otra extracción, otro tipo), `None` si ninguno: el veredicto ya no es de lo que el documento dice hoy. Sin base, o si el expediente no tiene
+    ninguna: vacío. La ejecución completa (qué se consultó, qué respondió, qué regla se aplicó) se abre con `obtener(ejecucionId)`."""
+    if not SQLSERVER_HOST or not isinstance(expediente_id, str):
+        return {}
+    tablas = _tablas()
+    with tablas.lectura() as cur:
+        cur.execute(
+            "SELECT r.processRunId, r.publicId, r.processId, r.processName, r.outcomeCase, r.outcomeText, r.executedAt, r.decisionRequired, r.verifiedDocumentId, "
+            "JSON_VALUE(r.detailJson, '$.verificacion.causa') AS causa, dd.kind AS decisionKind, dd.finalCase, dd.finalText "
+            "FROM nexus.processRuns r "
+            "JOIN (SELECT MAX(processRunId) AS ultima FROM nexus.processRuns "
+            "      WHERE tenant = ? AND caseId = ? AND verifiedDocumentId IS NOT NULL GROUP BY verifiedDocumentId) u ON u.ultima = r.processRunId "
+            "LEFT JOIN nexus.processRunDecisions dd ON dd.processRunId = r.processRunId",
+            tenant, expediente_id[:63],
+        )
+        filas = tablas.filas(cur)
+        desactualizadas = _desactualizadas(cur, filas)
+    return {
+        f["verifiedDocumentId"]: {
+            "ejecucionId": f["publicId"],
+            "proceso": {"id": f["processId"], "nombre": f["processName"]},
+            "caso": f["outcomeCase"],
+            "texto": f["outcomeText"],
+            "ejecutadaEn": momento(f["executedAt"]),
+            "causa": f["causa"],
+            "decision": {"caso": f["finalCase"], "texto": f["finalText"]} if f["decisionKind"] is not None else None,
+            "porDecidir": bool(f["decisionRequired"]) and f["decisionKind"] is None,
+            "desactualizada": desactualizadas.get(int(f["processRunId"])),
+        }
+        for f in filas
+    }
 
 
 def obtener(tenant: str, ejecucion_id: object) -> dict | None:

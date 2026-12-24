@@ -95,7 +95,7 @@ from routers.archivos import guardar_subida
 from routers import ia as ia_router
 from routers.bandeja import MIME_BANDEJA
 from routers.errores import almacen_no_disponible
-from servicios import aislamiento, almacen, auditoria, clasificadores, datos_extraidos, documentos, expedientes, ia, tipos_documentales
+from servicios import aislamiento, almacen, auditoria, clasificadores, datos_extraidos, documentos, ejecuciones, expedientes, ia, tipos_documentales
 from servicios import comprobar_documento, generico, separar
 from servicios.almacen import ErrorAlmacen
 from servicios.ubicar_campos import ErrorUbicar
@@ -459,7 +459,12 @@ def registrar_documento_manual(
         "expediente y siguen a la vista, cada uno con su `descarte` (`tipo`: `manual`, `otro_elegido` o `reemplazado`; `motivo`, `descartadoEn`, "
         "`descartadoPor`, `descartadoPorNombre` y `aFavorDe` `{id, nombre}`), del más reciente al más viejo. `revision` (NEX-668): el `estado` del "
         "expediente (`listo`, `con_dudas` o `null`) y `porRevisar`, cuántos documentos necesitan revisión. Un documento que ni siquiera se pudo clasificar "
-        "(el archivo no abre, el servicio no contestó) también es `no_se_pudo_leer`, con su `motivo` y `extraccion` en `null` (NEX-664)."
+        "(el archivo no abre, el servicio no contestó) también es `no_se_pudo_leer`, con su `motivo` y `extraccion` en `null` (NEX-664). "
+        "Historia B (NEX-678): cada documento trae `verificacionAlCargar`: `null` si su tipo documental no tiene una verificación al cargar y nunca se verificó; "
+        "si no, `{procesoId, ultima}`, con el proceso con que su tipo se verifica hoy (`null` si ya no tiene) y su verificación más reciente "
+        "(`{ejecucionId, proceso, caso, texto, ejecutadaEn, causa, decision, porDecidir, desactualizada}`; `caso`: `si` cumple, `alerta` cumple con alerta, "
+        "`no` no cumple, `sin` faltan datos, con su `causa`; `desactualizada`: lo que el documento cambió después de verificarse, `null` si nada), `null` si "
+        "todavía no se verifica."
     ),
 )
 def ver(expediente_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
@@ -477,6 +482,7 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
     # Cada documento dice si es uno de ellos y el expediente dice cuáles tipos tiene repetidos. Se calcula al leer: no se guarda nada. Un tipo que
     # admite varios documentos por expediente (HU 4 de HITL) no cuenta.
     docs, repetidos = _con_repetidos(docs, _que_admiten_varios(tenant))
+    docs = _con_verificacion_al_cargar(tenant, expediente_id, docs)
     # Los descartados (HU 4 de HITL, 0030): ya no están en el expediente, pero se enseñan aparte, con quién, cuándo y por qué, y se pueden devolver.
     try:
         fuera = expedientes.descartados(tenant, expediente_id)
@@ -484,6 +490,45 @@ def ver(expediente_id: str, tenant: str = Query(..., description="La organizaci�
         logger.exception("No se pudieron leer los descartados del expediente")
         fuera = []
     return {**detalle, "documentos": docs, "duplicados": repetidos, "descartados": fuera, "revision": expedientes.revision(docs)}
+
+
+def _con_verificacion_al_cargar(tenant: str, expediente_id: str, docs: list[dict]) -> list[dict]:
+    """Historia B (NEX-678): cada documento de UN expediente con `verificacionAlCargar`. `null` si su tipo documental no tiene una verificación al cargar
+    y el documento nunca se verificó; si no, `{procesoId, ultima}`: `procesoId` es el proceso con que su tipo se verifica HOY (`null` si ya no tiene) y
+    `ultima` es su verificación más reciente (`ejecuciones.verificaciones_de`: con qué caso terminó, la causa si faltaron datos, cuándo), `null` si
+    todavía no se verifica. Si la lectura falla, los documentos se entregan igual y SIN esa llave."""
+    try:
+        configuradas = tipos_documentales.verificaciones_al_cargar(tenant)
+        ultimas = ejecuciones.verificaciones_de(tenant, expediente_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la verificación al cargar de los documentos")
+        return docs
+    if not configuradas and not ultimas:
+        return [{**d, "verificacionAlCargar": None} for d in docs]
+    salida = []
+    for d in docs:
+        proceso = configuradas.get((d.get("tipoDocumental") or {}).get("id"))
+        ultima = ultimas.get(d["id"])
+        salida.append({**d, "verificacionAlCargar": {"procesoId": proceso, "ultima": ultima} if proceso or ultima else None})
+    return salida
+
+
+async def _verificacion_al_cargar(tenant: str, clasificacion: dict | None, extraccion: dict | None) -> dict | None:
+    """Historia B (NEX-678): si el documento que acaba de extraerse es de un tipo documental con «verificación al cargar», con qué proceso se verifica
+    (`{procesoId}`); si no, `None`. Es solo el AVISO: el back no corre reglas (ver `servicios/ejecuciones.py`), así que quien llamó, el servidor del
+    front, ejecuta ese proceso sobre el documento (`GET /ejecuciones/preparar?documento=…`) y guarda lo que salió, sin que la persona haga nada. Solo
+    cuando la extracción dejó algo que verificar (`extraido` o `no_reconocido`): si falló, se verifica cuando se vuelva a procesar. Nunca levanta."""
+    if not extraccion or extraccion.get("estado") not in ("extraido", "no_reconocido"):
+        return None
+    tipo_id = ((clasificacion or {}).get("tipo") or {}).get("id")
+    if not tipo_id:
+        return None
+    try:
+        proceso = tipos_documentales.verificacion_al_cargar(await run_in_threadpool(tipos_documentales.obtener, tenant, tipo_id))
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la verificación al cargar del tipo documental %s", tipo_id)
+        return None
+    return {"procesoId": proceso} if proceso else None
 
 
 def _con_repetidos(docs: list[dict], admiten_varios: frozenset[str]) -> tuple[list[dict], list[dict]]:
@@ -767,7 +812,9 @@ async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: di
         "Si el clasificador reconoció un tipo activo y con procesador, EXTRAE sus datos con ese procesador, igual que el pipeline de las "
         "bandejas (lo que luego leen los procesos): `extraccion.estado` es `extraido`, `no_reconocido`, `sin_tipo`, `tipo_no_activo`, `sin_procesador`, "
         "`error` o `no_extraido` (y `extraccionId` si se guardó la corrida). Tampoco tumba la subida. "
-        "Devuelve `{agregado, documento, clasificacion, extraccion}`."
+        "Devuelve `{agregado, documento, clasificacion, extraccion, verificacionAlCargar}`. `verificacionAlCargar` (historia B, NEX-678) es `{procesoId}` "
+        "cuando el tipo documental del documento tiene una verificación al cargar y la extracción dejó datos: quien llama ejecuta ese proceso sobre el "
+        "documento (`GET /ejecuciones/preparar?documento=…`) y guarda el veredicto; `null` si no hay nada que verificar."
     ),
 )
 async def subir_documento(
@@ -785,7 +832,10 @@ async def subir_documento(
     contenido = await run_in_threadpool(_releer, archivo)
     clasificacion = await _clasificar_al_subir(actor, tenant, documento, contenido)
     extraccion = await _extraer_al_subir(actor, tenant, documento, contenido, clasificacion)
-    return {"agregado": True, "documento": documento, "clasificacion": clasificacion, "extraccion": extraccion}
+    return {
+        "agregado": True, "documento": documento, "clasificacion": clasificacion, "extraccion": extraccion,
+        "verificacionAlCargar": await _verificacion_al_cargar(tenant, clasificacion, extraccion),
+    }
 
 
 @router.delete(
@@ -998,7 +1048,7 @@ def elegir_entre_repetidos(expediente_id: str, entrada: Eleccion, authorization:
     description=(
         "HU 4 de HITL: vuelve a procesar el archivo GUARDADO del documento, igual que al subirlo. Si el documento ya tiene tipo documental (el de su "
         "última extracción o, si no, el de su última clasificación) solo vuelve a EXTRAER con ese tipo; si no lo tiene, primero lo CLASIFICA. Cuesta lo "
-        "mismo que subirlo (Document AI). Devuelve `{clasificacion, extraccion}` con la misma forma que la subida; `clasificacion.reclasificado` dice si se "
+        "mismo que subirlo (Document AI). Devuelve `{clasificacion, extraccion, verificacionAlCargar}` con la misma forma que la subida; `clasificacion.reclasificado` dice si se "
         "volvió a clasificar. Nunca falla por Document AI: cómo terminó cada paso lo dicen sus `estado`. 404 si el documento no está en el expediente."
     ),
 )
@@ -1041,7 +1091,7 @@ async def reprocesar_documento(expediente_id: str, documento_id: str, entrada: S
         clasificacion=clasificacion["estado"],
         extraccion=extraccion["estado"],
     )
-    return {"clasificacion": clasificacion, "extraccion": extraccion}
+    return {"clasificacion": clasificacion, "extraccion": extraccion, "verificacionAlCargar": await _verificacion_al_cargar(tenant, clasificacion, extraccion)}
 
 
 async def _del_expediente(tenant: str, expediente_id: str, documento_id: str) -> tuple[dict, dict]:
@@ -1146,7 +1196,7 @@ class Separacion(BaseModel):
     description=(
         "HU 4 de HITL (0032): parte el PDF del documento en uno por rango de `paginas` («1-2, 3-5»). Cada parte nace como un documento nuevo del "
         "expediente, se clasifica y se extrae como al subirla (cuesta lo mismo que subir cada una); el original sale del expediente como `separado`, a "
-        "favor de la primera parte, y se puede devolver. Devuelve `{partes: [{documento, paginas, clasificacion, extraccion}], separado}`. 400 si no es "
+        "favor de la primera parte, y se puede devolver. Devuelve `{partes: [{documento, paginas, clasificacion, extraccion, verificacionAlCargar}], separado}`. 400 si no es "
         "un PDF de dos o más páginas o los rangos no sirven (el mensaje dice por qué); 503 si el servidor no puede partir PDF."
     ),
 )
@@ -1187,6 +1237,7 @@ async def separar_documento(expediente_id: str, documento_id: str, entrada: Sepa
         contenido_parte = parte.pop("contenido")
         parte["clasificacion"] = await _clasificar_al_subir(actor, tenant, parte["documento"], contenido_parte)
         parte["extraccion"] = await _extraer_al_subir(actor, tenant, parte["documento"], contenido_parte, parte["clasificacion"])
+        parte["verificacionAlCargar"] = await _verificacion_al_cargar(tenant, parte["clasificacion"], parte["extraccion"])
     _anotar(
         auditoria.CASE_DOCUMENT_SPLIT, actor, tenant, expedienteId=expediente_id, nombre=detalle["nombre"], documentoId=documento_id,
         nombreOriginal=nombre, partes=[{"documentoId": p["documento"]["id"], "paginas": p["paginas"]} for p in partes],
@@ -1206,7 +1257,7 @@ class EleccionDeTipo(BaseModel):
     description=(
         "HU 4 de HITL (0031): una persona decide de qué tipo es el documento. Si `tipo` es el que ya tiene, lo CONFIRMA (queda anotado quién y cuándo, y "
         "la clasificación deja de ser dudosa; no se gasta nada). Si es otro, lo anota y vuelve a EXTRAER el archivo guardado con ese tipo, igual que al "
-        "subirlo (cuesta lo mismo, Document AI). Devuelve `{confirmado, tipo, extraccion}` (`extraccion` es `null` al confirmar). 404 si el documento no "
+        "subirlo (cuesta lo mismo, Document AI). Devuelve `{confirmado, tipo, extraccion, verificacionAlCargar}` (`extraccion` es `null` al confirmar). 404 si el documento no "
         "está en el expediente o el tipo no es de la organización; 409 `tipo_no_activo` si se elige otro tipo que no está activo con su procesador."
     ),
 )
@@ -1245,6 +1296,7 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
     except datos_extraidos.TipoNoEncontrado as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese tipo documental no existe en tu organización.") from exc
     extraccion = None
+    por_verificar = None
     if not confirmar:
         try:
             contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
@@ -1252,6 +1304,7 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
             raise almacen_no_disponible(exc) from exc
         clasificacion = {"estado": "clasificado", "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "confianza": None}
         extraccion = await _extraer_al_subir(actor, tenant, documento, contenido, clasificacion)
+        por_verificar = await _verificacion_al_cargar(tenant, clasificacion, extraccion)
     _anotar(
         auditoria.DOCUMENT_TYPE_CONFIRMED if confirmar else auditoria.DOCUMENT_RECLASSIFIED,
         actor,
@@ -1264,7 +1317,10 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
         tipo=anotado["tipoId"],
         **({"extraccion": extraccion["estado"]} if extraccion else {}),
     )
-    return {"confirmado": confirmar, "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "extraccion": extraccion}
+    return {
+        "confirmado": confirmar, "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "extraccion": extraccion,
+        "verificacionAlCargar": por_verificar,
+    }
 
 
 @router.post(
@@ -1276,7 +1332,7 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
         "HU 4 de HITL: sube `archivo` a este expediente (igual que `POST /{id}/documentos`: se clasifica y se extrae) y DESCARTA el documento "
         "`documento_id` con `tipo: reemplazado` y `aFavorDe` el nuevo. El documento de antes no se borra: queda en `descartados` y se puede devolver. "
         "Todo se comprueba antes de guardar: el rol, el formato y que `documento_id` esté en el expediente (404 si no). "
-        "Devuelve `{documento, reemplazado, clasificacion, extraccion}`."
+        "Devuelve `{documento, reemplazado, clasificacion, extraccion, verificacionAlCargar}`."
     ),
 )
 async def reemplazar_documento(
@@ -1306,4 +1362,7 @@ async def reemplazar_documento(
     contenido = await run_in_threadpool(_releer, archivo)
     clasificacion = await _clasificar_al_subir(actor, tenant, nuevo, contenido)
     extraccion = await _extraer_al_subir(actor, tenant, nuevo, contenido, clasificacion)
-    return {"documento": nuevo, "reemplazado": documento_id, "clasificacion": clasificacion, "extraccion": extraccion}
+    return {
+        "documento": nuevo, "reemplazado": documento_id, "clasificacion": clasificacion, "extraccion": extraccion,
+        "verificacionAlCargar": await _verificacion_al_cargar(tenant, clasificacion, extraccion),
+    }

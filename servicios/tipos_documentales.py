@@ -91,6 +91,21 @@ def que_admiten_varios(tenant: str) -> frozenset[str]:
     return frozenset(t["id"] for t in listar(tenant) if admite_varios(t))
 
 
+def verificacion_al_cargar(tipo: dict | None) -> str | None:
+    """El proceso con que se VERIFICA un documento de este tipo en cuanto termina de extraerse al subirlo a un expediente (historia B, NEX-678:
+    «recibir un veredicto al cargar un documento, para no ejecutar pasos por separado»), o `None` si el tipo no tiene. Va en sus datos como
+    `verificacionAlCargar: {procesoId}` y, como `admiteVarios`, no es parte de la DEFINICIÓN del tipo: se pone y se quita con el tipo activo. El proceso
+    es uno del motor de reglas de la organización, y es él quien consulta la API externa («Consultar API») y da el veredicto."""
+    dicho = (tipo.get("datos") or {}).get("verificacionAlCargar") if isinstance(tipo, dict) else None
+    proceso = dicho.get("procesoId") if isinstance(dicho, dict) else None
+    return proceso if isinstance(proceso, str) and proceso.strip() else None
+
+
+def verificaciones_al_cargar(tenant: str) -> dict[str, str]:
+    """`{tipoId: procesoId}` de los tipos de la organización que tienen verificación al cargar."""
+    return {t["id"]: proceso for t in listar(tenant) if (proceso := verificacion_al_cargar(t))}
+
+
 def guardar(tenant: str, tipo_id: str, datos: object, revision: int, por: str) -> tuple[dict, dict | None]:
     """Crea (`revision == 0`) o actualiza (`revision` = la que se editó) un tipo.
 

@@ -33,12 +33,15 @@ MIGRACION = 37
 
 
 def _como_termino(resultado: dict | None) -> tuple[str, int | None, int | None]:
-    """`(outcome, código, ms)` de lo que devolvió `conectores.ejecutar`; None es que la credencial guardada no se pudo descifrar."""
+    """`(outcome, código, ms)` de lo que devolvió `conectores.ejecutar`; None es que la credencial guardada no se pudo descifrar. Una credencial con la
+    fecha de vencimiento ya pasada (NEX-679: no se llama a la API) también es `sin_credencial`."""
     if resultado is None:
         return "sin_credencial", None, None
     if resultado["estatus"] is not None:
         return "ok" if resultado["ok"] else "error", resultado["estatus"], resultado["ms"]
-    return "sin_token" if (resultado.get("token") or {}).get("estado") == "fallo" else "sin_respuesta", None, None
+    if (resultado.get("token") or {}).get("estado") == "fallo":
+        return "sin_token", None, None
+    return "sin_credencial" if resultado.get("credencialVencida") else "sin_respuesta", None, None
 
 
 def anotar(fila: dict, operacion: str, origen: str, resultado: dict | None) -> None:

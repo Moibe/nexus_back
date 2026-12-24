@@ -360,7 +360,12 @@ def _datos_de_consulta(datos: dict) -> dict:
     for p in parametros_crudos:
         if not isinstance(p, dict) or not isinstance(p.get("requerido"), bool):
             raise ProcesoInvalido("Un parámetro de una consulta no es válido.")
-        parametros.append({"nombre": _texto(p.get("nombre"), "El nombre de un parámetro de una consulta", 200), "requerido": p["requerido"]})
+        parametro = {"nombre": _texto(p.get("nombre"), "El nombre de un parámetro de una consulta", 200), "requerido": p["requerido"]}
+        # NEX-680: un parámetro que pide un ARCHIVO (el de una operación POST) lo dice: a su entrada se conecta el documento entero de un tipo
+        # documental, no un campo. Solo se guarda cuando lo es, así los procesos que ya existen quedan con la misma forma.
+        if p.get("archivo") is True:
+            parametro["archivo"] = True
+        parametros.append(parametro)
     if datos.get("familia", "texto") not in FAMILIAS:
         raise ProcesoInvalido("La clase del dato de una consulta no es válida.")
     limpio = {

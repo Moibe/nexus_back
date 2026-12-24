@@ -16,6 +16,8 @@ ESTADOS = ("borrador", "activo", "archivado")
 # El id lo usa el clasificador (`normalizar_nombre`, hasta 64 caracteres, [a-z0-9_-]) y Google nombra procesadores con él:
 # solo minúsculas, dígitos y guiones, y que empiece con `tipo-`. La tabla lo exige también, con su CHECK.
 RE_ID = re.compile(r"^tipo-[a-z0-9-]{6,58}$")
+#: El id de un proceso del motor de reglas (el mismo patrón que `procesos._RE_ID`): con uno se verifica un documento al cargarlo (NEX-678).
+RE_PROCESO = re.compile(r"^proceso-[a-z0-9-]{6,58}$")
 
 #: Tope del documento de un tipo, ya serializado. Un tipo normal pesa unos KB; con muchos ejemplos recortados, decenas.
 TOPE_BYTES = 1_000_000
@@ -241,6 +243,12 @@ def validar(tipo_id: str, datos: object) -> dict:
         raise TipoInvalido("El estado del tipo documental no es válido.")
     if not isinstance(datos.get("procesadorId", ""), str):
         raise TipoInvalido("El procesador del tipo documental debe ser texto.")
+    # NEX-678: con qué proceso se verifica un documento de este tipo al cargarlo (`tipos_documentales.verificacion_al_cargar`). Sin la llave, o nula, ninguno.
+    verificacion = datos.get("verificacionAlCargar")
+    if verificacion is not None and not (
+        isinstance(verificacion, dict) and set(verificacion) == {"procesoId"} and isinstance(verificacion["procesoId"], str) and RE_PROCESO.match(verificacion["procesoId"])
+    ):
+        raise TipoInvalido("La verificación al cargar del tipo documental no es válida: se espera el proceso con que se verifica.")
     limpio = {k: v for k, v in datos.items() if k not in RESERVADAS and k != "id"}
     if len(json.dumps(limpio, ensure_ascii=False).encode("utf-8")) > TOPE_BYTES:
         raise TipoInvalido("El tipo documental es demasiado grande para guardarse.")

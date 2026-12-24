@@ -102,7 +102,7 @@ WEBHOOKS_PERMITIR_LOCAL = (os.getenv("WEBHOOKS_PERMITIR_LOCAL") or "").strip().l
 # globales»). Los nombres de servidor de esta lista, separados por coma, pasan la guarda de los conectores aunque resuelvan a una dirección de red
 # interna (o de `WEBHOOKS_REDES_BLOQUEADAS`). Valen para TODAS las organizaciones y solo los cambia quien administra el servidor: nadie puede
 # agregarlos desde la pantalla. Solo nombres exactos (sin comodines, sin https://, sin puerto); una entrada que no lo sea se ignora. Lo demás no
-# cambia: solo https, solo GET, sin seguir redirecciones, y nunca loopback ni link-local. No aplica a los webhooks. Vacía = ninguno.
+# cambia: solo https, solo GET o un POST autorizado, sin seguir redirecciones, y nunca loopback ni link-local. No aplica a los webhooks. Vacía = ninguno.
 _RE_SERVIDOR = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}$")
 CONECTORES_INTERNOS_PERMITIDOS = frozenset(
     h for h in ((x.strip().lower().rstrip(".")) for x in (os.getenv("CONECTORES_INTERNOS_PERMITIDOS") or "").split(",")) if _RE_SERVIDOR.match(h)
