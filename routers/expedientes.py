@@ -531,6 +531,24 @@ async def _verificacion_al_cargar(tenant: str, clasificacion: dict | None, extra
     return {"procesoId": proceso} if proceso else None
 
 
+def _verificacion_al_agregar(tenant: str, documento_id: str) -> dict | None:
+    """Historia B (NEX-678): lo mismo cuando el documento ya venía procesado y entra al expediente desde «Archivos procesados». Aquí no hay una extracción
+    recién hecha que mirar, así que se mira lo guardado: su tipo documental y que su último intento no haya fallado (como al subirlo, uno que se extrajo sin
+    reconocer sus campos sí se verifica). Nunca levanta."""
+    try:
+        tipo_id = ((_con_tipo(tenant, [{"id": documento_id}])[0]).get("tipoDocumental") or {}).get("id")
+        proceso = tipos_documentales.verificacion_al_cargar(tipos_documentales.obtener(tenant, tipo_id)) if tipo_id else None
+        if not proceso:
+            return None
+        leido = datos_extraidos.verificaciones_de(tenant, [documento_id]).get(documento_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la verificación al cargar del documento %s", documento_id)
+        return None
+    if leido is None or (leido["estado"] == datos_extraidos.NO_SE_PUDO_LEER and leido["extraccion"] not in ("ok", "no_reconocido")):
+        return None
+    return {"procesoId": proceso}
+
+
 def _con_repetidos(docs: list[dict], admiten_varios: frozenset[str]) -> tuple[list[dict], list[dict]]:
     """Los documentos de UN expediente con `duplicado` (hay otro del mismo tipo), y los tipos repetidos."""
     repetidos = expedientes.duplicados(docs, admiten_varios)
@@ -600,7 +618,8 @@ def _clasificaciones(tenant: str, docs: list[dict]) -> dict[str, dict]:
     summary="Meter un documento a un expediente",
     description=(
         "Idempotente: si el documento ya estaba, responde `agregado: false` y no hace nada. Un documento puede estar en varios "
-        "expedientes a la vez. Devuelve `{agregado, expediente}`."
+        "expedientes a la vez. Devuelve `{agregado, expediente, verificacionAlCargar}`. `verificacionAlCargar` (historia B, NEX-678), como al subirlo: "
+        "`{procesoId}` si el documento entró ahora, ya tenía algo extraído y su tipo documental se verifica con ese proceso; si no, `null`."
     ),
 )
 def agregar_documento(
@@ -634,7 +653,7 @@ def agregar_documento(
             documentoId=documento_id,
             nombreOriginal=documento["nombreOriginal"],
         )
-    return {"agregado": agregado, "expediente": detalle}
+    return {"agregado": agregado, "expediente": detalle, "verificacionAlCargar": _verificacion_al_agregar(tenant, documento_id) if agregado else None}
 
 
 def _recibir_en_expediente(actor: aislamiento.Actor, tenant: str, expediente_id: str, archivo: UploadFile, sha256: str | None, mime: str) -> dict:

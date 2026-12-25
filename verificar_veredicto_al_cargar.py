@@ -9,8 +9,8 @@ un documento de ese tipo termina de extraerse al subirlo a un expediente. El bac
 ejecución sobre ESE documento y guarda lo que salió; quien corre las reglas es el servidor del front. Lo que se prueba aquí es la parte del back:
 
 - el ajuste del tipo documental (`datos.verificacionAlCargar: {procesoId}`): se pone y se quita con el tipo ACTIVO, y lo que no tiene esa forma se rechaza;
-- el aviso al cargar: subir, volver a procesar, reemplazar y elegir otro tipo devuelven `verificacionAlCargar: {procesoId}` solo cuando la extracción
-  dejó algo que verificar y el tipo tiene el ajuste;
+- el aviso al cargar: subir, volver a procesar, reemplazar, elegir otro tipo y meter al expediente uno ya procesado devuelven `verificacionAlCargar:
+  {procesoId}` solo cuando la extracción dejó algo que verificar y el tipo tiene el ajuste;
 - `GET /ejecuciones/preparar?documento=…`: prepara la verificación de ESE documento (otros de su tipo no cuentan como repetidos), con el proceso del
   tipo si no se dice otro, y cada cosa que lo impide con su código;
 - `POST /ejecuciones/` con `documentoId`: la corrida queda ligada al documento, se ve en el historial y deja rastro; uno que no es del expediente, 400;
@@ -290,12 +290,23 @@ try:
         and r.json()["verificacionAlCargar"] is None, r.text[:400])
     al_subir(td_pol, alerta=True)
     r = subir_a(adm, org, otro_exp, "poliza-borrosa.pdf", pdf(5))
+    doc_borroso = r.json()["documento"]["id"]
     rev("si se extrajo pero no se reconocieron los campos, sí se verifica: la regla dirá que faltan datos", r.json()["extraccion"]["estado"] == "no_reconocido"
         and r.json()["verificacionAlCargar"] == {"procesoId": pid}, r.text[:400])
     d = ver_exp(adm, org, exp)["documentos"]
     rev("el expediente dice de cada documento si se verifica al cargar: el de la póliza sí (todavía sin veredicto) y los demás no",
         {x["id"]: x.get("verificacionAlCargar", "falta") for x in d} == {doc: {"procesoId": pid, "ultima": None}, doc_rec: None, doc_sin_tipo: None}, [(x["nombre"] if "nombre" in x else x["id"], x.get("verificacionAlCargar", "falta")) for x in d])
 
+    # Un documento ya procesado que entra a un expediente (desde «Archivos procesados»): la misma regla, con lo que quedó guardado.
+    al_subir(None)
+    de_archivos = expediente(adm, org, "Desde Archivos procesados")
+    entradas = {que: meter(adm, org, de_archivos, d).json() for que, d in (("póliza", doc), ("recibo", doc_rec), ("sin tipo", doc_sin_tipo), ("falló", doc_falla), ("borroso", doc_borroso))}
+    rev("meter a un expediente un documento ya procesado también avisa que se verifica, con las mismas reglas que al subirlo", all(e["agregado"] is True for e in entradas.values())
+        and {que: e["verificacionAlCargar"] for que, e in entradas.items()} == {"póliza": {"procesoId": pid}, "recibo": None, "sin tipo": None, "falló": None, "borroso": {"procesoId": pid}},
+        {que: e.get("verificacionAlCargar", "falta") for que, e in entradas.items()})
+    r = meter(adm, org, de_archivos, doc)
+    rev("…y si ya estaba no hay nada nuevo que verificar", r.json()["agregado"] is False and r.json()["verificacionAlCargar"] is None, r.text[:300])
+    rev("…cada expediente tiene su propio veredicto: ahí todavía no se verifica", en_exp(adm, org, de_archivos, doc)["verificacionAlCargar"] == {"procesoId": pid, "ultima": None})
     al_subir(td_pol)
     r = c.post(f"/expedientes/{otro_exp}/documentos/{doc_falla}/reproceso", json={"tenant": org}, headers=cab(adm))
     rev("volver a procesar el que había fallado: ahora sí se extrae, y avisa que se verifica", r.status_code == 200 and r.json()["extraccion"]["estado"] == "extraido"

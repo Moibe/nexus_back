@@ -395,7 +395,7 @@ try:
     detalle_e1 = ver(a_admin, org_a, e1).json()
     rev("el detalle trae `duplicados` y NO trae `expedientesVirtuales` ni la marca vieja `duplicadoEn`", detalle_e1["duplicados"] == [] and "expedientesVirtuales" not in detalle_e1 and "duplicadoEn" not in json.dumps(detalle_e1), str(sorted(detalle_e1)))
     rev("cada documento trae `tipoDocumental` y `duplicado: false` (aquí ninguno está clasificado, así que ninguno es duplicado de nada)", bool(detalle_e1["documentos"]) and all(d["duplicado"] is False and d["tipoDocumental"] is None for d in detalle_e1["documentos"]), str(detalle_e1["documentos"][:1]))
-    rev("lo que devuelve meter un documento es `{agregado, expediente}`: ya sin `expedientesVirtuales`", sorted(meter(a_admin, org_a, e1, d1).json()) == ["agregado", "expediente"] and "expedientesVirtuales" not in meter(a_admin, org_a, e1, d1).json()["expediente"])
+    rev("lo que devuelve meter un documento es `{agregado, expediente, verificacionAlCargar}`: ya sin `expedientesVirtuales`", sorted(meter(a_admin, org_a, e1, d1).json()) == ["agregado", "expediente", "verificacionAlCargar"] and "expedientesVirtuales" not in meter(a_admin, org_a, e1, d1).json()["expediente"])
     creado_e1 = [x for x in auditoria("CASE_CREATED") if x.get("expedienteId") == e1]
     rev("`CASE_CREATED` ya no anota tipo", len(creado_e1) == 1 and "tipoId" not in creado_e1[0], str(creado_e1))
     rev("ni grupo (`grupoId`, `grupoNombre`)", len(creado_e1) == 1 and "grupoId" not in creado_e1[0] and "grupoNombre" not in creado_e1[0], str(creado_e1))
