@@ -18,7 +18,9 @@ from starlette.concurrency import run_in_threadpool
 
 from config import MAX_SUBIDA_BYTES, MAX_SUBIDA_MB
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad, tipos_documentales, verificar_formato
+from servicios import (
+    aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad, metadatos_archivo, tipos_documentales, verificar_formato,
+)
 from servicios.tipos_documentales import procesadores_con_dueno
 from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, normalizar_tipo, revisar_tamano, revisar_tipo
 
@@ -217,7 +219,11 @@ async def extraer_ine(imagen: UploadFile = File(...)):
         "sin procesar nada. "
         "FORMATO (NEX-677): si se guarda (`documento`), a la vez se compara su formato con los ejemplos de referencia del tipo documental y "
         "`_metadata.formato` dice cómo salió: `{estado: verificado | distinto | sin_verificar, causa, coincidencia, umbral, ejemplos, distintos}`. "
-        "Con `distinto` el documento queda «En duda»."
+        "Con `distinto` el documento queda «En duda». "
+        "METADATOS DEL ARCHIVO (NEX-681): `_metadata.archivo` trae lo que el archivo dice de sí mismo, `{creadoEn, modificadoEn, programa}`: cuándo se creó, "
+        "cuándo se modificó (ISO 8601, con su desfase solo si el archivo lo trae) y con qué programa o equipo. Cada uno es `null` si el archivo no lo trae: los "
+        "tres en `null` es un archivo sin metadatos, algo normal (WhatsApp los borra). El objeto entero es `null` si no se pudieron leer. Son informativos: no "
+        "cambian el estado del documento, y no se leen el autor ni la ubicación. Se guardan con la extracción."
     ),
 )
 async def extraer_generico(
@@ -283,6 +289,8 @@ async def extraer_generico(
             await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, None, str(error.detail))
         raise error from exc
 
+    # NEX-681: van en la respuesta y, si se guarda, con la corrida. Solo son un dato más: nada los juzga.
+    resultado.setdefault("_metadata", {})[metadatos_archivo.LLAVE] = await metadatos_archivo.revisar(contenido)
     if actor is not None:
         formato = await comparacion
         extraccion = await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, resultado, None, formato)
@@ -341,7 +349,9 @@ async def _guardar_extraccion(tenant, documento, tipo, procesador, version, inic
         "Desde el 2026-12-21, cuando el clasificador reconoce un tipo se comprueba que el archivo sea el documento y no una hoja que solo "
         "transcribe sus datos (por ejemplo, el PDF del «Registro de OT» de un pasaporte). Si es una hoja, la respuesta es `categoria: \"otro\"`, "
         "`confianza: null`, el tipo reconocido va primero en `alternativas` y `motivo` dice por qué (un texto que se puede mostrar). Si la "
-        "comprobación no se puede hacer, queda lo que dijo el clasificador."
+        "comprobación no se puede hacer, queda lo que dijo el clasificador. "
+        "`metadatosArchivo` (NEX-681): cuándo se creó y se modificó el archivo y con qué programa, según él mismo; lo mismo que `_metadata.archivo` en "
+        "`/ia/extraer`, aquí también para el documento que no es de ningún tipo."
     ),
 )
 async def clasificar(
@@ -400,4 +410,4 @@ async def clasificar(
             )
         except Exception:  # noqa: BLE001
             logger.exception("No se pudo guardar la clasificación del documento %s", documento)
-    return respuesta
+    return {**respuesta, "metadatosArchivo": await metadatos_archivo.revisar(contenido)}

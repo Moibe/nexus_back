@@ -199,7 +199,7 @@ try:
 
     titulo("1 · Antes de procesar: nada")
     r = datos(adm, org, d1)
-    rev("200 y vacío (con el archivo mismo, NEX-608)", r.status_code == 200 and {k: v for k, v in r.json().items() if k != "documento"} == {"clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": [], "verificacion": None, "historialRevision": []}
+    rev("200 y vacío (con el archivo mismo, NEX-608, y lo que dice de sí mismo, NEX-681)", r.status_code == 200 and {k: v for k, v in r.json().items() if k != "documento"} == {"clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": [], "metadatosArchivo": None, "verificacion": None, "historialRevision": []}
         and r.json()["documento"]["id"] == d1 and r.json()["documento"]["rutaRelativa"], r.text)
     rev("documento de otra organización: 404", datos(adm, org, db).status_code == 404)
     rev("con el tenant de otra: 403", datos(adm, otra, d1).status_code == 403)
@@ -207,7 +207,7 @@ try:
     titulo("2 · Clasificar guarda la clasificación")
     respuestas["clasif-alfa"] = {"document": {"entities": [{"type": normalizar_nombre(acta), "confidence": 0.93}, {"type": "otro", "confidence": 0.07}]}}
     r = clasificar(adm, org, d1)
-    rev("la respuesta: categoría, confianza y las alternativas (NEX-621)", r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(acta), "confianza": 93.0, "alternativas": [{"categoria": "otro", "confianza": 7.0}]}, r.text)
+    rev("la respuesta: categoría, confianza, las alternativas (NEX-621) y los metadatos del archivo (NEX-681)", r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(acta), "confianza": 93.0, "alternativas": [{"categoria": "otro", "confianza": 7.0}], "metadatosArchivo": None}, r.text)
     cl = datos(adm, org, d1).json()["clasificacion"]
     rev("guardada con su tipo documental y confianza", cl and cl["tipoDocumental"] == {"id": acta, "nombre": "Acta constitutiva"} and cl["confianza"] == 93.0, cl)
     respuestas["clasif-alfa"] = {"document": {"entities": [{"type": "otro", "confidence": 0.99}]}}

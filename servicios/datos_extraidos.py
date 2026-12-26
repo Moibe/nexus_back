@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from config import SQLSERVER_HOST
-from servicios import indice_semantico, transformaciones, validaciones
+from servicios import indice_semantico, metadatos_archivo, transformaciones, validaciones
 from servicios.bloques import es_campo
 from servicios.tipos_documentales_comun import momento
 
@@ -820,7 +820,7 @@ def de_documento(tenant: str, documento_id: object) -> dict:
     """Lo que se sabe hoy de un documento: su última clasificación, su última corrida (aunque haya fallado) y los campos VIGENTES.
 
     Sin base, o de un documento sin nada todavía, todo viene vacío. Un documento que no es de la organización: `DocumentoNoEncontrado`."""
-    vacio = {"documento": None, "clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": [], "verificacion": None, "historialRevision": []}
+    vacio = {"documento": None, "clasificacion": None, "extraccion": None, "campos": [], "correccionesSinTrasladar": [], "metadatosArchivo": None, "verificacion": None, "historialRevision": []}
     if not SQLSERVER_HOST:
         return vacio
     tablas = _tablas()
@@ -838,7 +838,7 @@ def de_documento(tenant: str, documento_id: object) -> dict:
         clasificacion = tablas.una(cur)
         cur.execute(
             "SELECT TOP (1) r.publicId, r.documentTypePublicId, COALESCE(t.name, r.documentTypeName) AS tipoNombre, r.documentTypeRevision, r.processorId, "
-            "r.processorVersion, r.status, r.errorDetail, r.confidenceAverage, r.confidenceMinimum, r.pageCount, r.startedAt, r.finishedAt, r.createdBy, "
+            "r.processorVersion, r.status, r.errorDetail, r.confidenceAverage, r.confidenceMinimum, r.pageCount, r.metadataJson, r.startedAt, r.finishedAt, r.createdBy, "
             "(SELECT count(*) FROM nexus.extractionRuns x WHERE x.documentId = r.documentId) AS corridas "
             "FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId WHERE r.documentId = ? ORDER BY r.runId DESC",
             documento,
@@ -969,6 +969,8 @@ def de_documento(tenant: str, documento_id: object) -> dict:
         ],
         # NEX-614: lo que alguien corrigió a mano en la extracción anterior y NO pasó a la vigente, con su motivo. Para avisarlo.
         "correccionesSinTrasladar": correcciones["sinTrasladar"],
+        # NEX-681: lo que el archivo dice de sí mismo, como quedó guardado con su última extracción (`None` si es de antes, si falló o si nunca se extrajo).
+        "metadatosArchivo": metadatos_archivo.guardados(corrida["metadataJson"]) if corrida else None,
         # HU 3 de HITL: el estado del documento (el mismo de las listas; null sin datos) y lo que ha pasado con su revisión.
         "verificacion": verificacion,
         "historialRevision": historial,

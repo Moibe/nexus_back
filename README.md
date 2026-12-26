@@ -2358,6 +2358,21 @@ una hoja con los datos de un pasaporte podía pasar por pasaporte. Ahora, al lee
 Por `/ia/extraer` con `documento` el resultado viene en `_metadata.formato`, y al cargar en un expediente, en `extraccion.formato`. Prueba:
 `verificar_formato_de_documentos.py`.
 
+**Los metadatos del archivo son parte de sus datos extraídos (NEX-681, 2026-12-26; sin migración).** De cada PDF, JPG, PNG o TIFF se lee lo que el archivo dice de
+sí mismo y se guarda con la extracción: `{"creadoEn": "2026-01-10T09:30:00-06:00", "modificadoEn": null, "programa": "Microsoft Word 2019"}`.
+
+- **Solo informan** (Moibe: «yo no quiero que los metadatos sirvan para marcar, solo quiero que se extraigan»): no cambian el estado del documento ni su confianza, y
+  no cuentan como campos. Modificado después de creado no quiere decir alterado: de 48 PDF que nadie tocó, 29 lo están (firmar o unir un archivo cambia la fecha).
+- **Dónde vienen**: `metadatosArchivo` en `GET /expedientes/documentos/{id}/datos` y en `/ia/clasificar` (también para lo que no es de ningún tipo), y
+  `_metadata.archivo` en `/ia/extraer`.
+- **`null` dice dos cosas distintas**: cada dato, si el archivo no lo trae (los tres: no trae metadatos, lo normal en lo que pasó por WhatsApp); el objeto entero, si no
+  se pudieron leer (dañado, con contraseña, o el almacén no contesta).
+- **También en lo de antes**: si la última extracción no los guardó, o el documento nunca se extrajo, se leen del archivo al pedirlos, sin guardar nada.
+- Las fechas llevan su desfase solo si el archivo lo trae. No se leen el autor, el título ni la ubicación de una foto: pueden ser datos personales.
+- **Las partes de «Separar por páginas» conservan los de su original.**
+
+Los lee `servicios/metadatos_archivo.py`, de las cabeceras y sin gastar nada; ahí está qué se lee en cada formato. Prueba: `verificar_metadatos_de_archivo.py`.
+
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.
 Los roles de solo consulta (Compliance, Auditor y Viewer) reciben 403 `sin_permiso` al intentar organizar (propuesta de producto, pendiente de confirmar con César).

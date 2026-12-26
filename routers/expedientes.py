@@ -108,7 +108,7 @@ from routers import ia as ia_router
 from routers.bandeja import MIME_BANDEJA
 from routers.errores import almacen_no_disponible
 from servicios import aislamiento, almacen, auditoria, clasificadores, datos_extraidos, documentos, ejecuciones, expedientes, ia, tipos_documentales
-from servicios import comprobar_documento, generico, separar, verificar_formato
+from servicios import comprobar_documento, generico, metadatos_archivo, separar, verificar_formato
 from servicios.almacen import ErrorAlmacen
 from servicios.ubicar_campos import ErrorUbicar
 from servicios.subidas import normalizar_tipo
@@ -298,15 +298,23 @@ class Correccion(BaseModel):
         "imposible, aunque alguien le haya dicho «Está bien»; corregirlo a un valor posible la quita. Qué regla le toca a cada campo lo dicen su nombre y su tipo de "
         "dato, o la `validacion` que se le ponga en el tipo documental (una regla, o `ninguna`). Solo se juzgan las extracciones hechas desde que existen estas "
         "reglas: un documento procesado antes no cambia de estado hasta que se vuelve a procesar. "
-        "Todo `null`/vacío si el documento no se ha procesado desde que se guardan (migración 0007)."
+        "NEX-681: `metadatosArchivo` es lo que el archivo dice de sí mismo, `{creadoEn, modificadoEn, programa}`: cuándo se creó, cuándo se modificó (ISO 8601, con "
+        "su desfase solo si el archivo lo trae) y con qué programa o equipo. Cada uno es `null` si el archivo no lo trae; los tres en `null`: no trae metadatos. El "
+        "objeto entero es `null` si no se pudieron leer (dañado, con contraseña, o el almacén no contesta). Son informativos: no cambian el estado del documento. "
+        "Salen de la última extracción o, si esa no los guardó (es anterior, falló, o el documento no es de ningún tipo), del archivo guardado, en el momento. "
+        "Lo demás, todo `null`/vacío si el documento no se ha procesado desde que se guardan (migración 0007)."
     ),
 )
-def datos_de_documento(documento_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
+async def datos_de_documento(documento_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
     aislamiento.exigir(authorization, tenant, "documento")
     try:
-        return datos_extraidos.de_documento(tenant, documento_id)
+        datos = await run_in_threadpool(datos_extraidos.de_documento, tenant, documento_id)
     except datos_extraidos.DocumentoNoEncontrado as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_DOCUMENTO_NO_EXISTE) from exc
+    if datos["metadatosArchivo"] is None and datos["documento"]:
+        # Leerlos no gasta nada (no va a Document AI), así que un documento de antes también los dice, sin volver a procesarlo.
+        datos["metadatosArchivo"] = await metadatos_archivo.revisar_guardado(datos["documento"]["rutaRelativa"])
+    return datos
 
 
 @router.post(
@@ -829,6 +837,8 @@ async def _extraer_al_subir(actor: aislamiento.Actor, tenant: str, documento: di
         await anotar_fallida(ia_router.motivo_de_lectura(exc, contenido, documento["mime"], "Falló la extracción."))
         return resultado("error")
     formato = await comparacion
+    # NEX-681: lo que el archivo dice de sí mismo se guarda con la corrida. Es un dato más: nada lo juzga.
+    extraido.setdefault("_metadata", {})[metadatos_archivo.LLAVE] = await metadatos_archivo.revisar(contenido)
     try:
         corrida = await run_in_threadpool(
             datos_extraidos.registrar_extraccion, tenant, documento["id"], tipo_id, procesador, version, iniciada, actor.guid, extraido, None, formato
@@ -1243,7 +1253,8 @@ class Separacion(BaseModel):
     summary="Separar un PDF por páginas en varios documentos",
     description=(
         "HU 4 de HITL (0032): parte el PDF del documento en uno por rango de `paginas` («1-2, 3-5»). Cada parte nace como un documento nuevo del "
-        "expediente, se clasifica y se extrae como al subirla (cuesta lo mismo que subir cada una); el original sale del expediente como `separado`, a "
+        "expediente, conserva las fechas y el programa del original (NEX-681), se clasifica y se extrae como al subirla (cuesta lo mismo que subir cada "
+        "una); el original sale del expediente como `separado`, a "
         "favor de la primera parte, y se puede devolver. Devuelve `{partes: [{documento, paginas, clasificacion, extraccion, verificacionAlCargar}], separado}`. 400 si no es "
         "un PDF de dos o más páginas o los rangos no sirven (el mensaje dice por qué); 503 si el servidor no puede partir PDF."
     ),

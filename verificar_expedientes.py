@@ -763,8 +763,8 @@ try:
         reconoce(td_ine, 91)
         r = clasificar_por_api(marta_ine, 190)
         tipo_marta = tipo_de(marta, marta_ine)
-        rev("la respuesta de `/ia/clasificar` es la misma de siempre y la clasificación queda guardada: el expediente enseña el documento con su tipo y su confianza",
-            r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(td_ine), "confianza": 91} and tipo_marta is not None and tipo_marta["id"] == td_ine and tipo_marta["confianza"] == 91.0, r.text[:200])
+        rev("la respuesta de `/ia/clasificar` es la de siempre, con los metadatos del archivo (NEX-681), y la clasificación queda guardada: el expediente enseña el documento con su tipo y su confianza",
+            r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(td_ine), "confianza": 91, "metadatosArchivo": None} and tipo_marta is not None and tipo_marta["id"] == td_ine and tipo_marta["confianza"] == 91.0, r.text[:200])
         reconoce(td_acta, 77)
         r = clasificar_por_api(marta_void, 192)
         rev("un documento que no está en ningún expediente se clasifica sin error, y su tipo queda guardado", r.status_code == 200
