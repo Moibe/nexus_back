@@ -45,6 +45,7 @@ os.environ["ALMACEN_RUTA"] = str(RAIZ)
 os.environ["NEXUS_API_KEY"] = SERVICIO
 os.environ["AUTH_JWT_SECRET"] = "secreto-de-prueba-de-al-menos-32-caracteres-xx"
 
+import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import app  # noqa: E402
@@ -456,11 +457,16 @@ try:
     verificar_formato._token = lambda: "token"
     verificar_formato.PAUSAS_REINTENTO_S = (0.01, 0.01)
     vistas: list[dict] = []
-    contesta: list[tuple[int, object]] = []
+    contesta: list[tuple[int, object] | Exception] = []
+    esperas: list[float] = []
 
     async def _llamar_falso(url, headers, cuerpo, timeout):
         vistas.append(cuerpo)
-        return contesta.pop(0)
+        esperas.append(timeout)
+        r = contesta.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
 
     gemini._llamar = _llamar_falso  # type: ignore[assignment]
     bien = lambda d: (200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(d, ensure_ascii=False)}]}}]})  # noqa: E731
@@ -484,6 +490,9 @@ try:
     rev("lo que el modelo dice que es cada uno no se guarda ni sale", f["estado"] == "verificado" and "LAURA" not in json.dumps(f) and set(f) == {"estado", "causa", "coincidencia", "umbral", "ejemplos", "distintos"}, f)
     rev("si Google pide esperar, lo intenta otras dos veces", comparar((429, {}), (429, {}), bien(igual))["estado"] == "verificado" and len(vistas) == 3, vistas and len(vistas))
     rev("…y si lo sigue pidiendo, queda sin verificar", comparar((429, {}), (429, {}), (429, {}))["causa"] == "no_disponible" and len(vistas) == 3)
+    rev("si no contesta a tiempo, lo intenta otra vez", comparar(httpx.ReadTimeout("sin respuesta"), bien(igual))["estado"] == "verificado" and len(vistas) == 2, len(vistas))
+    rev("…y si no contesta ninguna vez, queda sin verificar", comparar(*[httpx.ConnectError("sin red")] * 3)["causa"] == "no_disponible" and len(vistas) == 3, len(vistas))
+    rev("ningún intento se come toda la espera", 0 < max(esperas) <= verificar_formato.ESPERA_S / 2, esperas)
     rev("un error, una respuesta que no es JSON o con algo que no se pidió: sin verificar", all(comparar(x)["causa"] == "no_disponible" for x in (
         (500, {"error": {"message": "secreto de Google"}}), (200, {"candidates": [{"content": {"parts": [{"text": "no es json"}]}}]}), bien({**igual, "diseno": "quién sabe"}), bien({"plantilla": "misma plantilla"}))))
     rev("nada de lo que se guarda nombra al proveedor", not any(p in json.dumps([f, ver(adm, org, exp)], ensure_ascii=False).lower() for p in ("gemini", "google", "document ai")))

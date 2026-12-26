@@ -71,9 +71,11 @@ from servicios.ubicar_campos import _token
 
 logger = logging.getLogger(__name__)
 
-#: Cuánto se espera en total, con el reintento. La extracción que corre al lado suele tardar más.
+#: Cuánto se espera en total, con los reintentos. La extracción que corre al lado suele tardar más.
 ESPERA_S = 25
-#: Si Google pide esperar (429, muchas preguntas juntas) se intenta otras dos veces, después de estas pausas.
+#: Cuánto se espera cada intento. Contesta en 1 o 2 segundos; la que a los 10 no ha contestado ya no contesta (medido: 1 de cada 370 se quedaba colgada los 25).
+INTENTO_S = 10
+#: Si Google pide esperar (429, muchas preguntas juntas) o no contesta, se intenta otras dos veces, después de estas pausas.
 PAUSAS_REINTENTO_S = (2.0, 5.0)
 #: Tope de tokens de la respuesta (son ~130).
 MAX_TOKENS = 2000
@@ -212,11 +214,13 @@ async def preguntar(partes: list[tuple[bytes, str]], nombre: str) -> dict[str, A
     cabeceras = {"Authorization": f"Bearer {token}", "x-goog-user-project": DOCAI_PROJECT_ID}
     for pausa in (*PAUSAS_REINTENTO_S, None):
         try:
-            estado, respuesta = await gemini._llamar(gemini._url(), cabeceras, cuerpo, ESPERA_S)
+            estado, respuesta = await gemini._llamar(gemini._url(), cabeceras, cuerpo, INTENTO_S)
         except httpx.HTTPError as exc:
-            raise _SinRespuesta(f"red ({type(exc).__name__})") from exc
-        if estado != 429 or pausa is None:
-            break
+            if pausa is None:
+                raise _SinRespuesta(f"red ({type(exc).__name__})") from exc
+        else:
+            if estado != 429 or pausa is None:
+                break
         await asyncio.sleep(pausa)
     if estado != 200:
         raise _SinRespuesta(f"HTTP {estado} con {GEMINI_MODELO}")
