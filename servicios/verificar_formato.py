@@ -21,19 +21,21 @@ formato (`ASPECTOS`: igual, parecido o distinto) y al final si los dos salieron 
 mitad la dan los aspectos, según su peso, y la mitad la plantilla. Con el umbral de fábrica (60): «otra plantilla» nunca pasa (a lo más llega a 50) y «otra
 versión de la misma» pasa si sus aspectos se parecen.
 
-Medido el 2026-12-26 con documentos ficticios de 17 tipos (`gemini-3.1-flash-lite`), un ejemplo por tipo y varios nombres para cada tipo:
+Medido el 2026-12-26 con documentos ficticios de 17 tipos (`gemini-3.1-flash-lite`) y un ejemplo por tipo. Cada archivo se comparó varias veces, con nombres
+distintos para su tipo: 735 comparaciones.
 
-- 128 documentos con el mismo formato y otros datos, varios como fotocopia, foto chueca, de lado o de cabeza: de 64 a 100, casi todos de 95 para arriba. Los más
-  bajos son un pasaporte y una INE escaneados de lado (64 y 68), la foto de un pasaporte (75) y formularios con más o menos secciones que el ejemplo (67 a 75);
-- 415 hojas con los mismos datos (el informe que baja la app, con y sin su renglón de formato, una lista y una tabla): de 0 a 12;
-- 192 con otro documento (otras credenciales, otro documento de la misma empresa): de 0 a 36, salvo un acta constitutiva y un poder notarial de la misma notaría,
-  que según el nombre del tipo dan de 25 a 66. Es el límite conocido: para separarlos hay que subir la mínima de ese tipo;
+- 32 documentos con el mismo formato y otros datos (128 comparaciones), varios como fotocopia, foto chueca, de lado o de cabeza: de 64 a 100, casi siempre de 95
+  para arriba. Los más bajos son un pasaporte y una INE escaneados de lado (64 y 68), la foto de un pasaporte (75) y formularios con más o menos secciones que
+  el ejemplo (67 a 75);
+- 68 hojas con los mismos datos (415 comparaciones): el informe que baja la app, con y sin su renglón de formato, una lista y una tabla. De 0 a 12;
+- 29 documentos distintos (192 comparaciones): otras credenciales, otro documento de la misma empresa. De 0 a 36, salvo un acta constitutiva y un poder notarial
+  de la misma notaría, que según el nombre del tipo dan de 25 a 66. Es el límite conocido: para separarlos hay que subir la mínima de ese tipo;
 - con tres y once ejemplos distintos en un mismo tipo, igual: basta parecerse a uno. Mediana 1.2 s, 95 % en menos de 1.7 s.
 
 **Por qué los rótulos y por qué decir primero qué es cada uno.** La primera versión mandaba los archivos seguidos y la pregunta al último. Pasó su medición, pero
 al recorrer los pasos de QA dio por «misma plantilla» (100) el informe que la propia app baja de una INE: con archivos de dos páginas confundía cuál era cuál, y
-la respuesta saltaba de 0 a 100 con solo cambiar el nombre del tipo (15 de 208 hojas con los mismos datos pasaban). Con los rótulos quedaron 2; describiendo
-antes, ninguna. Al cambiar la pregunta hay que medir con archivos de varias páginas y con varios nombres de tipo, no solo con pares sueltos.
+la respuesta saltaba de 0 a 100 con solo cambiar el nombre del tipo (pasaban 15 de 208 comparaciones, de 8 hojas distintas). Con los rótulos quedaron 2;
+describiendo antes, ninguna. Al cambiar la pregunta hay que medir con archivos de varias páginas y con varios nombres de tipo, no solo con pares sueltos.
 
 Lo que se probó y no quedó: solo la nota de 0 a 100 (contestaba 0 o 100 y el umbral no servía de nada); solo los aspectos (dos documentos de la misma empresa
 daban 82); y sin preguntar el giro, o preguntándolo antes de describir (una INE escaneada de lado daba 58). Mandar una o dos páginas dio lo mismo.
