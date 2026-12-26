@@ -2328,6 +2328,34 @@ documento que se leyó con un tipo que el clasificador NO había dicho queda «E
 
 Prueba: `verificar_tipo_a_mano.py`.
 
+**El formato se compara con los ejemplos de referencia del tipo (NEX-677, 2026-12-25; sin migración).** El clasificador decide por lo que DICE el texto, así que
+una hoja con los datos de un pasaporte podía pasar por pasaporte. Ahora, al leer un documento de un tipo con **ejemplos de referencia activos** (el interruptor
+«Ejemplo documental» encendido y al menos un ejemplo PDF, JPG o PNG), Gemini compara su formato con ellos al mismo tiempo que se extraen los datos
+(`servicios/verificar_formato.py`: qué se pregunta, cómo sale la coincidencia y lo que se midió). `verificacion` trae `formato` (`null` si se leyó antes de esto):
+
+| Campo | Qué dice |
+|---|---|
+| `estado` | `verificado`, `distinto` (el documento queda «En duda» aunque no tenga campos por revisar) o `sin_verificar` (no pide nada) |
+| `causa` | por qué quedó sin verificar: `sin_ejemplos`, `ejemplos_apagados`, `no_comparable` (TIFF, o demasiado grande) o `no_disponible` (el servicio no contestó) |
+| `coincidencia`, `umbral`, `ejemplos` | de 0 a 100, contra cuál se comparó ese día, y con cuántos ejemplos |
+| `distintos` | en qué no se parece: `encabezado`, `distribucion`, `rotulos`, `graficos`, `diseno` |
+| `pendiente`, `confirmadoEn`, `confirmadoPor`, `confirmadoPorNombre` | si falta que alguien diga que sí es, y quién lo dijo |
+
+- **Se resuelve igual que un tipo elegido a mano**: confirmando que sí es de ese tipo o con «Marcar como verificado». Si pedía revisión por las dos cosas, una sola
+  confirmación resuelve ambas. Reabrirlo o volver a leerlo lo pide otra vez.
+- **El umbral es de cada tipo** (`umbralFormato`, entero de 1 a 100, 60 de fábrica) y se cambia al guardar el tipo, también activo. Aplica a lo que se lea desde
+  entonces: cada lectura guarda con cuál se comparó. `GET /tipos-documentales/{id}/formato` devuelve el umbral, los ejemplos y el **registro de cambios** (quién,
+  cuándo, de cuánto a cuánto; también encender o apagar «Ejemplo documental»), que sale de la bitácora: `DOCUMENT_TYPE_FORMAT_THRESHOLD_CHANGED` y
+  `DOCUMENT_TYPE_EXAMPLES_SWITCHED`.
+- **Con ejemplos activos ya no se hace la otra comprobación** (`comprobar_documento.revisar`, «¿es una hoja que transcribe?»): decide el formato, y la hoja conserva
+  su tipo y sus datos «En duda» en vez de quedarse sin tipo. En los tipos sin ejemplos, esa comprobación sigue igual.
+- **Un tipo que junta muchos formatos** (comprobantes de domicilio, facturas) necesita un ejemplo de cada uno: basta parecerse a uno, pero lo que no se parezca a
+  ninguno queda «En duda». Se comparan hasta 24 ejemplos, los más recientes.
+- **No es retroactivo, y nunca frena la carga**: si no se pudo comparar, el documento se procesa y dice «Formato sin verificar». `VERIFICAR_FORMATO=0` lo apaga.
+
+Por `/ia/extraer` con `documento` el resultado viene en `_metadata.formato`, y al cargar en un expediente, en `extraccion.formato`. Prueba:
+`verificar_formato_de_documentos.py`.
+
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.
 Los roles de solo consulta (Compliance, Auditor y Viewer) reciben 403 `sin_permiso` al intentar organizar (propuesta de producto, pendiente de confirmar con César).

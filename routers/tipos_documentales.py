@@ -7,7 +7,8 @@ llaves, webhooks y bandeja.
 ## Qué se anota (auditoría)
 
 Crear, borrar y cambiar de estado (borrador ↔ activo ↔ archivado) un tipo dejan su rastro en la bitácora, con quién
-lo hizo. Guardar a secas (editar un campo, subir un ejemplo) no: son muchos guardados y no cambian lo que el tipo ES. Hasta el 2026-11-06 también se
+lo hizo. También cambiar cómo se verifica el FORMATO de sus documentos (NEX-677): el umbral de coincidencia y el interruptor «Ejemplo documental», que se leen
+en `GET /{id}/formato`. Guardar a secas (editar un campo, subir un ejemplo) no: son muchos guardados y no cambian lo que el tipo ES. Hasta el 2026-11-06 también se
 anotaba CALIBRAR un tipo (`DOCUMENT_TYPE_CALIBRATED`); el paso «Calibrar» se quitó, así que ya no se escribe (lo que quedó en la bitácora se sigue leyendo).
 
 ## Sugerir una descripción (2026-11-05)
@@ -31,7 +32,7 @@ from starlette.concurrency import run_in_threadpool
 
 from routers.errores import almacen_no_disponible
 from routers.ia import _leer_subida
-from servicios import aislamiento, auditoria, gemini, tipos_documentales as registro_tipos
+from servicios import aislamiento, auditoria, gemini, registros_sql, verificar_formato, tipos_documentales as registro_tipos
 from servicios.almacen import ErrorAlmacen
 from servicios.subidas import normalizar_tipo
 
@@ -234,9 +235,60 @@ def guardar(tipo_id: str, entrada: Guardado, authorization: str | None = Header(
         antes = previo["datos"]
         if antes["estado"] != nuevo["estado"]:
             _anotar(auditoria.DOCUMENT_TYPE_STATE_CHANGED, actor, entrada.tenant, tipo_id, nombre=nuevo["nombre"], de=antes["estado"], a=nuevo["estado"])
+        # NEX-677, CA-4: el umbral nuevo aplica a lo que se lea desde ahora (cada lectura guarda con cuál se comparó) y el cambio queda registrado.
+        de, a = registro_tipos.umbral_de_formato(antes), registro_tipos.umbral_de_formato(nuevo)
+        if de != a:
+            _anotar(auditoria.DOCUMENT_TYPE_FORMAT_THRESHOLD_CHANGED, actor, entrada.tenant, tipo_id, nombre=nuevo["nombre"], de=de, a=a)
+        activos_antes, activos = antes.get("ejemploDocumental") is True, nuevo.get("ejemploDocumental") is True
+        if activos_antes != activos:
+            _anotar(auditoria.DOCUMENT_TYPE_EXAMPLES_SWITCHED, actor, entrada.tenant, tipo_id, nombre=nuevo["nombre"], de=activos_antes, a=activos)
         # Ya no se anota `DOCUMENT_TYPE_CALIBRATED` (2026-11-06): el paso «Calibrar» se quitó y un tipo activo con procesador extrae sin él. Si una caja
         # vieja todavía trae `calibradoEn` y cambia, es un guardado a secas.
     return tipo
+
+
+#: Cuántos cambios enseña `GET /{id}/formato`, del más reciente al más viejo.
+MAX_CAMBIOS_DE_FORMATO = 50
+
+
+@router.get(
+    "/{tipo_id}/formato",
+    tags=["Tipos documentales"],
+    summary="Cómo se verifica el formato de los documentos de un tipo",
+    description=(
+        "NEX-677: al leer un documento, su formato se compara con los ejemplos de referencia del tipo. Devuelve `{umbral, umbralDeFabrica, activos, ejemplos, "
+        "comparables, cambios}`: `umbral` (1 a 100) es la coincidencia mínima para darlo por verificado, `activos` si hoy se compara («Ejemplo documental» encendido "
+        "y al menos un ejemplo comparable), `ejemplos` cuántos documentos de ejemplo tiene y `comparables` cuántos son PDF, JPG o PNG. `cambios` es el registro: "
+        "`{que: umbral | activos, de, a, en, porNombre}`, del más reciente al más viejo (hasta 50). El umbral se cambia al guardar el tipo (`umbralFormato` en "
+        "sus datos; se puede con el tipo activo) y aplica a lo que se lea desde entonces. Lo ve quien puede editar tipos."
+    ),
+)
+def formato(tipo_id: str, tenant: str = Query(..., description="La organización"), authorization: str | None = Header(default=None)):
+    aislamiento.exigir_administrar(authorization, tenant, "tipo_documental")
+    try:
+        tipo = registro_tipos.obtener(tenant, tipo_id)
+        if tipo is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NO_EXISTE)
+        eventos = registros_sql.auditoria_de_tipo(
+            tenant, tipo_id, frozenset({auditoria.DOCUMENT_TYPE_FORMAT_THRESHOLD_CHANGED, auditoria.DOCUMENT_TYPE_EXAMPLES_SWITCHED}), MAX_CAMBIOS_DE_FORMATO
+        )
+    except ErrorAlmacen as exc:
+        raise almacen_no_disponible(exc) from exc
+    datos = tipo["datos"]
+    return {
+        "umbral": registro_tipos.umbral_de_formato(datos),
+        "umbralDeFabrica": registro_tipos.UMBRAL_FORMATO,
+        "activos": verificar_formato.hay_ejemplos_activos(tenant, datos),
+        "ejemplos": len([e for e in datos.get("documentosEjemplo") or [] if isinstance(e, dict)]),
+        "comparables": len(verificar_formato.ejemplos_comparables(tenant, datos)),
+        "cambios": [
+            {
+                "que": "umbral" if e["accion"] == auditoria.DOCUMENT_TYPE_FORMAT_THRESHOLD_CHANGED else "activos",
+                "de": e.get("de"), "a": e.get("a"), "en": e.get("en"), "porNombre": e.get("porNombre"),
+            }
+            for e in eventos
+        ],
+    }
 
 
 @router.delete(

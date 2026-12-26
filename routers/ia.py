@@ -8,6 +8,7 @@ Este archivo no sabe de Document AI: la autenticación, las URLs de procesador y
 el parseo de la respuesta viven en `servicios.ia`.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -17,9 +18,9 @@ from starlette.concurrency import run_in_threadpool
 
 from config import MAX_SUBIDA_BYTES, MAX_SUBIDA_MB
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad
+from servicios import aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad, tipos_documentales, verificar_formato
 from servicios.tipos_documentales import procesadores_con_dueno
-from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, revisar_tamano, revisar_tipo
+from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, normalizar_tipo, revisar_tamano, revisar_tipo
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,10 @@ async def extraer_ine(imagen: UploadFile = File(...)):
         "tiene la misma forma, con las páginas del documento entero, y "
         "`_metadata` agrega `paginas_totales`, `bloques` y `paginas_procesadas`. "
         "Por encima de `EXTRACCION_MAX_PAGINAS` (20 por default) se responde 422 "
-        "sin procesar nada."
+        "sin procesar nada. "
+        "FORMATO (NEX-677): si se guarda (`documento`), a la vez se compara su formato con los ejemplos de referencia del tipo documental y "
+        "`_metadata.formato` dice cómo salió: `{estado: verificado | distinto | sin_verificar, causa, coincidencia, umbral, ejemplos, distintos}`. "
+        "Con `distinto` el documento queda «En duda»."
     ),
 )
 async def extraer_generico(
@@ -262,11 +266,17 @@ async def extraer_generico(
 
     contenido = await _leer_subida(imagen)
     iniciada = datetime.now(timezone.utc).replace(tzinfo=None)
+    # NEX-677: al mismo tiempo que la extracción, para no sumarle espera. Nunca levanta.
+    comparacion = None
+    if actor is not None:
+        comparacion = asyncio.create_task(_comparar_formato(tenant, tipoDocumental.strip(), contenido, imagen.content_type or ""))
     try:
         resultado = await ia.extraer_con_procesador(
             procesador, contenido, imagen.content_type or "", version.strip()
         )
     except Exception as exc:  # noqa: BLE001
+        if comparacion is not None:
+            comparacion.cancel()
         logger.exception("Falló la extracción con el procesador %s", procesador)
         error = _fallar(exc, "No se pudo procesar el documento.")
         if actor is not None:
@@ -274,20 +284,33 @@ async def extraer_generico(
         raise error from exc
 
     if actor is not None:
-        extraccion = await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, resultado, None)
+        formato = await comparacion
+        extraccion = await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, resultado, None, formato)
         metadata = resultado.setdefault("_metadata", {})
         metadata["guardado"] = extraccion is not None
         if extraccion:
             metadata["extraccionId"] = extraccion
+        if formato:
+            metadata["formato"] = formato
     return resultado
 
 
-async def _guardar_extraccion(tenant, documento, tipo, procesador, version, iniciada, por, resultado, error) -> str | None:
+async def _comparar_formato(tenant: str, tipo_id: str, contenido: bytes, mime: str) -> dict | None:
+    """El formato del documento contra los ejemplos de referencia de su tipo (NEX-677), o `None` si no se compara. Nunca levanta."""
+    try:
+        tipo = await run_in_threadpool(tipos_documentales.obtener, tenant, tipo_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer el tipo documental %s para comparar el formato", tipo_id)
+        return None
+    return await verificar_formato.revisar(tenant, (tipo or {}).get("datos"), contenido, normalizar_tipo(mime))
+
+
+async def _guardar_extraccion(tenant, documento, tipo, procesador, version, iniciada, por, resultado, error, formato=None) -> str | None:
     """Guarda la corrida; si no se puede, lo dice el log y la respuesta (`_metadata.guardado: false`), pero la extracción —que ya se pagó—
     se entrega igual."""
     try:
         return await run_in_threadpool(
-            datos_extraidos.registrar_extraccion, tenant, documento, tipo, procesador, version, iniciada, por, resultado, error
+            datos_extraidos.registrar_extraccion, tenant, documento, tipo, procesador, version, iniciada, por, resultado, error, formato
         )
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo guardar la extracción del documento %s", documento)

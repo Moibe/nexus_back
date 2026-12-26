@@ -35,6 +35,12 @@ necesitan revisión y una persona puede elegirle el tipo si de verdad lo era.
 - El `motivo` lo escribimos nosotros, nunca el texto de Gemini: no puede traer datos de la persona ni nombrar proveedores.
 - `COMPROBAR_DOCUMENTO=0` en el `.env` lo apaga (las pruebas del back lo apagan en `pruebas_sql.preparar`; la suya lo enciende).
 
+## Si el tipo tiene ejemplos de referencia activos, no se pregunta (NEX-677, 2026-12-25)
+
+Con ejemplos activos el formato del documento se COMPARA contra ellos al leerlo (`servicios/verificar_formato.py`), que es mejor evidencia que preguntar sin haber
+visto uno bueno. Y la historia pide otra salida: un documento con los mismos datos y otro formato queda «En duda» con su tipo y su motivo, no sin tipo. Los
+tipos sin ejemplos activos siguen como arriba.
+
 ## También cuando el tipo lo elige una persona (NEX-676, 2026-12-25)
 
 Elegir el tipo a mano no se salta la comprobación: `motivo_a_mano` hace la MISMA pregunta antes de leer el documento con el tipo elegido. Aquí nunca le
@@ -162,6 +168,17 @@ async def motivo_a_mano(contenido: bytes, mime: str, nombre: str, descripcion: s
     return MOTIVOS_A_MANO[clase].format(tipo=nombre)
 
 
+def _se_compara(tenant: str, tipo_id: str) -> bool:
+    """¿El formato de los documentos de este tipo se compara contra sus ejemplos (NEX-677)? Entonces no hace falta preguntar aquí. Nunca levanta."""
+    from servicios import verificar_formato  # aquí y no arriba: ese módulo usa a éste
+
+    try:
+        return verificar_formato.hay_ejemplos_activos(tenant, (tipos_documentales.obtener(tenant, tipo_id) or {}).get("datos"))
+    except Exception:  # noqa: BLE001
+        logger.exception("Comprobar documento: no se pudo leer si el tipo %s tiene ejemplos activos; se pregunta.", tipo_id)
+        return False
+
+
 async def revisar(respuesta: dict[str, Any], contenido: bytes, mime: str, tenant: str) -> dict[str, Any]:
     """Lo que devolvió `ia.clasificar_documento`, comprobado. Si el archivo resulta ser una hoja con los datos del tipo reconocido, devuelve
     `{"categoria": "otro", "confianza": None, "alternativas": [el tipo que se había reconocido, y las que ya traía], "motivo": …}`; en cualquier
@@ -176,6 +193,8 @@ async def revisar(respuesta: dict[str, Any], contenido: bytes, mime: str, tenant
         return respuesta
     tipo = next((t for t in tipos if normalizar_nombre(t["id"]) == categoria), None)
     if tipo is None:
+        return respuesta
+    if await run_in_threadpool(_se_compara, tenant, tipo["id"]):
         return respuesta
     clase = await clase_de_pagina(contenido, mime, tipo["nombre"], tipo.get("descripcion") or "")
     if clase not in MOTIVOS:

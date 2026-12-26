@@ -32,7 +32,7 @@ la regla se siguen pudiendo guardar sin tocar su nombre (activar, editar la desc
 Guardar un tipo que está `activo` y dejarlo `activo` con otra DEFINICIÓN (nombre, descripción, campos, procesador o
 versión) se rechaza con `TipoActivo` (el router contesta 409 `tipo_activo`), igual que la pantalla, que no deja «Editar» un tipo activo.
 Para cambiarlo se guarda en `borrador` (desactivarlo o crear versión nueva), se edita y se vuelve a activar con `/procesadores/activar`.
-Lo demás de un tipo activo se sigue guardando: ejemplos, recortes, «ejemplo documental» y el cambio de estado. Detalle y razones en
+Lo demás de un tipo activo se sigue guardando: ejemplos, recortes, «ejemplo documental», el umbral de formato y el cambio de estado. Detalle y razones en
 `tipos_documentales_comun.exigir_definicion_intacta`.
 
 ## Ids
@@ -56,12 +56,14 @@ from servicios import tipos_documentales_sql
 from servicios.tipos_documentales_comun import (  # noqa: F401
     ESTADOS,
     TOPE_BYTES,
+    UMBRAL_FORMATO,
     Conflicto,
     NoEncontrado,
     NombreRepetido,
     TipoActivo,
     TipoInvalido,
     texto_de_tipo_activo,
+    umbral_de_formato,
 )
 
 

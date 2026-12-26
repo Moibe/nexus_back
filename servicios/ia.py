@@ -13,6 +13,7 @@ import asyncio
 import base64
 import logging
 import re
+import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -48,13 +49,19 @@ SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 _credenciales = None
 
 
+#: Renovar la credencial no aguanta dos hilos a la vez: el segundo se llevaba un token vacío y Google contestaba 401 (visto el 2026-12-25 al comparar
+#: formatos, que la pide desde un hilo).
+_candado_del_token = threading.Lock()
+
+
 def _token() -> str:
     global _credenciales
-    if _credenciales is None:
-        _credenciales, _ = default(scopes=SCOPES)
-    if not _credenciales.valid:
-        _credenciales.refresh(Request())
-    return _credenciales.token
+    with _candado_del_token:
+        if _credenciales is None:
+            _credenciales, _ = default(scopes=SCOPES)
+        if not _credenciales.valid:
+            _credenciales.refresh(Request())
+        return _credenciales.token
 
 
 def _motivo_de(status_code: int, detalle: str, reason: str = "") -> str:

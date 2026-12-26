@@ -237,6 +237,9 @@ def _evaluar(tenant: str, documento_id: object) -> dict[str, Any]:
         if (verificacion.get("tipoAMano") or {}).get("pendiente"):
             # NEX-676: el tipo se eligió a mano y nadie ha confirmado que sí es: puede no ser un ejemplo de ese tipo.
             faltan.append(f"falta confirmar que es «{nombre}» (el tipo se eligió a mano)")
+        elif (verificacion.get("formato") or {}).get("pendiente"):
+            # NEX-677: no se parece a los ejemplos que el tipo ya tiene: antes de volverlo uno, alguien confirma que sí es.
+            faltan.append(f"falta confirmar que es «{nombre}» (su formato no coincide con los ejemplos)")
         resultado["bloqueo"] = _bloqueo("pendientes", f"Todavía {' y '.join(faltan)}.")
     elif archivo["mime"] not in etiquetado.MIMES:
         resultado["bloqueo"] = _bloqueo("formato", "Su formato no sirve como documento de ejemplo.")

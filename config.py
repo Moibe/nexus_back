@@ -220,6 +220,9 @@ GEMINI_TIMEOUT = _numero("GEMINI_TIMEOUT", 30)
 # Después de clasificar, ¿el archivo es el documento o una hoja que solo transcribe sus datos? (2026-12-21, `servicios/comprobar_documento.py`). Se
 # apaga con COMPROBAR_DOCUMENTO=0; las pruebas del back lo apagan en `pruebas_sql.preparar` porque fingen el clasificador con bytes que no son documentos.
 COMPROBAR_DOCUMENTO = (os.getenv("COMPROBAR_DOCUMENTO") or "1").strip().lower() not in {"0", "false", "no"}
+# Al leer un documento, ¿tiene la forma de su tipo? Se compara contra los ejemplos de referencia activos del tipo (NEX-677,
+# `servicios/verificar_formato.py`). Se apaga con VERIFICAR_FORMATO=0; las pruebas del back también lo apagan en `pruebas_sql.preparar`.
+VERIFICAR_FORMATO = (os.getenv("VERIFICAR_FORMATO") or "1").strip().lower() not in {"0", "false", "no"}
 
 # ── Documentos largos (más de 15 páginas) ─────────────────────────────────────
 # El procesamiento EN LÍNEA de Document AI rechaza un documento de más de 15 páginas ("Document pages exceed the limit: 15 got
