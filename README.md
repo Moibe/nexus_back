@@ -2352,6 +2352,8 @@ una hoja con los datos de un pasaporte podía pasar por pasaporte. Ahora, al lee
 - **Un tipo que junta muchos formatos** (comprobantes de domicilio, facturas) necesita un ejemplo de cada uno: basta parecerse a uno, pero lo que no se parezca a
   ninguno queda «En duda». Se comparan hasta 24 ejemplos, los más recientes.
 - **No es retroactivo, y nunca frena la carga**: si no se pudo comparar, el documento se procesa y dice «Formato sin verificar». `VERIFICAR_FORMATO=0` lo apaga.
+- **Si se cambia la pregunta, hay que volver a medirla** con archivos de varias páginas y con varios nombres para el mismo tipo: la primera versión solo fallaba
+  ahí, y dejaba pasar la hoja con datos que baja la propia aplicación. Las cifras están en la cabecera del módulo.
 
 Por `/ia/extraer` con `documento` el resultado viene en `_metadata.formato`, y al cargar en un expediente, en `extraccion.formato`. Prueba:
 `verificar_formato_de_documentos.py`.
