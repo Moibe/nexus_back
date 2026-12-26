@@ -454,7 +454,7 @@ try:
     verificar_formato.preguntar = _preguntar_de_verdad  # type: ignore[assignment]
     verificar_formato.DOCAI_PROJECT_ID = "proyecto"
     verificar_formato._token = lambda: "token"
-    verificar_formato.PAUSA_REINTENTO_S = 0.01
+    verificar_formato.PAUSAS_REINTENTO_S = (0.01, 0.01)
     vistas: list[dict] = []
     contesta: list[tuple[int, object]] = []
 
@@ -473,10 +473,17 @@ try:
 
     f = comparar(bien(igual))
     partes = vistas[0]["contents"][0]["parts"]
-    rev("manda los ejemplos, el documento y al final la pregunta", f["estado"] == "verificado" and len(partes) == 3 and "inlineData" in partes[0] and "inlineData" in partes[1] and "«INE»" in partes[2]["text"], f)
-    rev("…pide el giro primero y la plantilla al último", vistas[0]["generationConfig"]["responseSchema"]["propertyOrdering"][0] == "giro" and vistas[0]["generationConfig"]["responseSchema"]["propertyOrdering"][-1] == "plantilla")
-    rev("si Google pide esperar, lo intenta otra vez", comparar((429, {}), bien(igual))["estado"] == "verificado" and len(vistas) == 2, vistas and len(vistas))
-    rev("…y si vuelve a pedirlo, queda sin verificar", comparar((429, {}), (429, {}))["causa"] == "no_disponible" and len(vistas) == 2)
+    rev("cada archivo va con su rótulo antes, y la pregunta al final", f["estado"] == "verificado" and ["inlineData" in p for p in partes] == [False, True, False, True, False]
+        and "«INE»" in partes[0]["text"] and "EJEMPLO DE REFERENCIA" in partes[0]["text"] and "DOCUMENTO NUEVO" in partes[2]["text"] and "SOLO EL FORMATO" in partes[4]["text"], f)
+    orden = vistas[0]["generationConfig"]["responseSchema"]["propertyOrdering"]
+    rev("…pide primero qué es cada uno, luego el giro, y la plantilla al último", orden[:3] == ["ejemplo_es", "nuevo_es", "giro"] and orden[-1] == "plantilla", orden)
+    varios = verificar_formato._partes([(b"a", "image/png"), (b"b", "image/png"), (b"c", "image/png")], "INE «falsa»")
+    rev("con varios ejemplos los numera, y el nombre del tipo no puede cerrar sus comillas", ["inlineData" in p for p in varios] == [False, False, True, False, True, False, True, False]
+        and varios[1]["text"] == "EJEMPLO 1:" and varios[3]["text"] == "EJEMPLO 2:" and "«INE falsa»" in varios[0]["text"], [p.get("text", "")[:60] for p in varios])
+    f = comparar(bien({**igual, "ejemplo_es": "tarjeta de LAURA MONTES", "nuevo_es": "tarjeta de LAURA MONTES"}))
+    rev("lo que el modelo dice que es cada uno no se guarda ni sale", f["estado"] == "verificado" and "LAURA" not in json.dumps(f) and set(f) == {"estado", "causa", "coincidencia", "umbral", "ejemplos", "distintos"}, f)
+    rev("si Google pide esperar, lo intenta otras dos veces", comparar((429, {}), (429, {}), bien(igual))["estado"] == "verificado" and len(vistas) == 3, vistas and len(vistas))
+    rev("…y si lo sigue pidiendo, queda sin verificar", comparar((429, {}), (429, {}), (429, {}))["causa"] == "no_disponible" and len(vistas) == 3)
     rev("un error, una respuesta que no es JSON o con algo que no se pidió: sin verificar", all(comparar(x)["causa"] == "no_disponible" for x in (
         (500, {"error": {"message": "secreto de Google"}}), (200, {"candidates": [{"content": {"parts": [{"text": "no es json"}]}}]}), bien({**igual, "diseno": "quién sabe"}), bien({"plantilla": "misma plantilla"}))))
     rev("nada de lo que se guarda nombra al proveedor", not any(p in json.dumps([f, ver(adm, org, exp)], ensure_ascii=False).lower() for p in ("gemini", "google", "document ai")))
