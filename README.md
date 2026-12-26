@@ -2304,6 +2304,30 @@ de hoy (corregido el subtotal mal leído, el total deja de pedir revisión). Tre
 **«Está bien» resuelve el campo pero su `alerta` sigue** mientras el valor sea imposible (corregirlo a uno posible la quita), y **no dice que un
 documento sea falso**: pide que una persona lo mire. Pruebas: `verificar_validaciones.py` (las reglas) y `verificar_datos_invalidos.py` (de punta a punta).
 
+**Un tipo elegido a mano también pide revisión (NEX-676, 2026-12-25; sin migración).** Si el clasificador no reconocía un documento y una persona le ponía el
+tipo en «Detalle», el documento quedaba como bueno en cuanto sus campos traían valor: nadie decía que el tipo no lo había dicho el clasificador. Ahora un
+documento que se leyó con un tipo que el clasificador NO había dicho queda «En duda» aunque no le quede ningún campo por revisar, y `verificacion` trae
+`tipoAMano` (`null` en los demás):
+
+| Campo | Qué dice |
+|---|---|
+| `pendiente` | nadie ha confirmado que sí es de ese tipo. Con el documento ya marcado como verificado se queda en `true`: manda `estado` |
+| `elegidoEn`, `elegidoPor`, `elegidoPorNombre` | quién lo eligió y cuándo |
+| `clasificador` | lo que se había reconocido: `{tipoNombre, confianza, tipoBorrado}`, con `tipoNombre` nulo si ninguno; `null` si nunca se pudo clasificar |
+| `motivo` | por qué dudar, si la comprobación del documento encontró algo («Parece una hoja que solo transcribe los datos de un «X»…», «No parece un «X».») |
+| `confirmadoEn`, `confirmadoPor`, `confirmadoPorNombre` | quién confirmó que sí es, y cuándo |
+
+- **Se resuelve** diciendo otra vez que es de ese tipo (`POST …/documentos/{id}/tipo` con el que ya tiene, sin costo) o con «Marcar como verificado».
+  Elegirlo dos veces antes de que se lea no lo confirma; reabrir el documento o volver a leerlo lo pide otra vez. Puede confirmarlo la misma persona que lo
+  eligió: quedan las dos cosas, con quién y cuándo, en `historialRevision` (`tipo_elegido`, `tipo_confirmado`) y en la bitácora.
+- **Las validaciones corren igual** con el tipo puesto a mano: los datos que no pueden ser (NEX-675) y la comprobación del documento
+  (`comprobar_documento.motivo_a_mano`, antes de leerlo), que aquí nunca le quita el tipo a quien lo eligió: solo queda como motivo.
+- **No es retroactivo**: la extracción lleva el sello `tipoAMano` en su `metadataJson` (la última clasificación que había al leerla) y solo a las selladas
+  se les aplica. Lo que ya estaba cargado no cambia de estado hasta que se vuelve a procesar.
+- **Confirmar no desactualiza nada**: una ejecución o una verificación que usó el documento sigue vigente (es el mismo tipo, con los mismos datos).
+
+Prueba: `verificar_tipo_a_mano.py`.
+
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.
 Los roles de solo consulta (Compliance, Auditor y Viewer) reciben 403 `sin_permiso` al intentar organizar (propuesta de producto, pendiente de confirmar con César).

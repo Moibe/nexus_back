@@ -590,7 +590,10 @@ _CAMBIOS = ("descartado", "corregido", "procesado", "clasificado")
 def _desactualizadas(cur, filas: list[dict]) -> dict[int, dict]:
     """HU 6 de HITL: de cada ejecución, los documentos que usó y que cambiaron DESPUÉS de correrse, con su cambio más reciente: `corregido` (alguien
     corrigió un campo), `procesado` (se volvió a extraer), `clasificado` (se volvió a clasificar) o `descartado` (salió de ESE expediente y no ha
-    vuelto). Las que no tienen nada no aparecen."""
+    vuelto). Las que no tienen nada no aparecen.
+
+    Que una persona CONFIRME el tipo que el documento ya tenía no es un cambio (NEX-676), como no lo es un «Está bien»: la ejecución usó ese mismo tipo y esos
+    mismos datos."""
     ids = [int(f["processRunId"]) for f in filas]
     if not ids:
         return {}
@@ -605,7 +608,10 @@ def _desactualizadas(cur, filas: list[dict]) -> dict[int, dict]:
         "    JOIN nexus.extractionRuns er ON er.runId = f.runId WHERE er.documentId = u.documentId AND fc.correctedAt > r.executedAt "
         "  UNION ALL SELECT 'procesado', er.finishedAt FROM nexus.extractionRuns er "
         "    WHERE er.documentId = u.documentId AND er.status IN ('ok', 'no_reconocido') AND er.finishedAt > r.executedAt "
-        "  UNION ALL SELECT 'clasificado', cl.classifiedAt FROM nexus.documentClassifications cl WHERE cl.documentId = u.documentId AND cl.classifiedAt > r.executedAt"
+        "  UNION ALL SELECT 'clasificado', cl.classifiedAt FROM nexus.documentClassifications cl WHERE cl.documentId = u.documentId AND cl.classifiedAt > r.executedAt "
+        # Una persona que repite el tipo de la clasificación anterior solo lo está confirmando.
+        "    AND NOT EXISTS (SELECT 1 FROM nexus.documentClassifications pr WHERE cl.source = 'persona' AND pr.category = cl.category AND pr.classificationId = "
+        "      (SELECT MAX(q.classificationId) FROM nexus.documentClassifications q WHERE q.documentId = cl.documentId AND q.classificationId < cl.classificationId))"
         f") ev WHERE u.processRunId IN ({', '.join('?' * len(ids))})",
         *ids,
     )

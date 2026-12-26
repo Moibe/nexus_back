@@ -72,6 +72,12 @@ documento que no se pudo leer se puede volver a procesar («reproceso», desde e
 Cada documento del detalle trae `clasificacion` (la última: tipo, confianza, `porPersona`, los tipos `alternativas` cercanos y `dudosa`, que es del
 modelo con menos de 75 %). «tipo» la resuelve una persona: confirma el tipo que tiene o elige otro, y con otro se vuelve a extraer.
 
+## Tipo elegido a mano (NEX-676)
+
+Un documento que se leyó con un tipo que el clasificador NO había dicho no se da por válido solo: queda «En duda» (`verificacion.tipoAMano`, con quién lo
+eligió, cuándo, qué había dicho el clasificador y, si la comprobación del documento encontró algo, el motivo) hasta que alguien confirme que sí es, con la
+misma ruta «tipo», o marque el documento como verificado. Aplica a lo que se extrae desde entonces; lo de antes no cambia de estado.
+
 ## Documento sin tipo y archivo con varios documentos (HU 4 de HITL, entrega 3, migración 0032)
 
 Un documento sin tipo trae `generico`: lo que «deteccion» le leyó con Gemini (pares campo: valor), y si alguien lo aceptó («generico»), quedó
@@ -212,7 +218,8 @@ def crear(entrada: NuevoExpediente, authorization: str | None = Header(default=N
         "Con `sin_expediente=true`, solo los que no están en ninguno (el void); con `false`, solo los que están en al menos uno. "
         "Cada documento trae su `tipoDocumental` y su `verificacion`, la misma que al ver un expediente (`null` si nunca se ha intentado extraer), "
         "con `sinValor`, `datoInvalido` y `confianzaBaja`: de los campos que siguen pidiendo revisión, cuántos vinieron sin valor, cuántos con un dato que no "
-        "puede ser (NEX-675: un RFC, CURP, folio fiscal, clave de elector o fecha imposibles, o un total que no cuadra) y cuántos con confianza menor a su umbral."
+        "puede ser (NEX-675: un RFC, CURP, folio fiscal, clave de elector o fecha imposibles, o un total que no cuadra) y cuántos con confianza menor a su umbral, "
+        "y `tipoAMano` (NEX-676, como al ver un expediente)."
     ),
 )
 def listar_documentos(
@@ -277,8 +284,9 @@ class Correccion(BaseModel):
         "`motivo`: `campo_ausente`, `fila_distinta` u `otro_tipo`, `deExtraccion`, `corregidoPor`), para avisarlo. "
         "HU 3 de HITL (0029): cada campo trae `pideRevision` (`sin_valor`, `dato_invalido`, `confianza_baja` o null, según lo que LEYÓ la extracción) y `revision` "
         "(`como`: `corregido` o `esta_bien`, `en`, `porNombre`; null si nadie lo ha revisado desde la última reapertura): pendiente es lo primero sin "
-        "lo segundo. `verificacion`: el estado del documento, el mismo de las listas. `historialRevision`: verificar, reabrir, correcciones y «Está "
-        "bien», de lo más reciente a lo más viejo (`accion`, `en`, `porNombre`, `campo`, `valor`, `motivo`, `pedia`). "
+        "lo segundo. `verificacion`: el estado del documento, el mismo de las listas. `historialRevision`: verificar, reabrir, correcciones, «Está "
+        "bien» y quién eligió (`tipo_elegido`) o confirmó (`tipo_confirmado`) su tipo documental, de lo más reciente a lo más viejo (`accion`, `en`, "
+        "`porNombre`, `campo`, `valor`, `motivo`, `pedia`). "
         "NEX-675: `alerta` (`{regla, detalle}` o null) dice qué tiene de imposible el dato, con una frase que cita el valor: aparte de la confianza con que se "
         "leyó, que puede ser del 100 %. `regla`: `rfc`, `curp`, `curp_digito`, `folio_fiscal`, `clave_elector`, `fecha` o `total`. Sigue ahí mientras el valor de hoy sea "
         "imposible, aunque alguien le haya dicho «Está bien»; corregirlo a un valor posible la quita. Qué regla le toca a cada campo lo dicen su nombre y su tipo de "
@@ -336,7 +344,8 @@ class Confirmacion(BaseModel):
     summary="Dar por verificado un documento",
     description=(
         "Da por verificados los datos de la extracción VIGENTE del documento, se hayan corregido campos o no (0027). Queda quién y cuándo, si la extracción "
-        "pedía verificación (algún campo sin valor o con confianza menor a su umbral, 75 si no tiene; corregido o no) y cuántos campos la pidieron. Si el "
+        "pedía verificación (algún campo sin valor o con confianza menor a su umbral, 75 si no tiene, corregido o no; o su tipo documental, si se eligió a mano: "
+        "NEX-676) y cuántos campos la pidieron. Si el "
         "documento se vuelve a extraer, lo nuevo ya no está verificado. Devuelve el estado como queda (`estado`: `verificado` o `verificado_sin_solicitud`, "
         "`pendientes`, `solicitados`, `verificadoEn`, `verificadoPor`, `verificadoPorNombre`). Sin datos extraídos: 409. Solo vive en SQL: sin base responde 503."
     ),
@@ -389,7 +398,7 @@ def confirmar_dato(documento_id: str, entrada: Confirmacion, authorization: str 
     summary="Reabrir un documento revisado",
     description=(
         "HU 3 de HITL (NEX-620, 0029). Un documento «Revisado» vuelve a lo que digan sus campos: «En duda» (`requiere_verificacion`) si alguno pedía "
-        "revisión, o «Procesado» si ninguno. Nada se borra: la verificación, las correcciones y los «Está bien» de antes se quedan en el historial, "
+        "revisión (o si su tipo documental se eligió a mano: NEX-676), o «Procesado» si nada. Nada se borra: la verificación, las correcciones y los «Está bien» de antes se quedan en el historial, "
         "pero dejan de contar; los valores corregidos se conservan. Queda quién y cuándo. Devuelve el estado como queda, con `reabiertoEn` y "
         "`reabiertoPorNombre`. Un documento que no está «Revisado»: 409. Solo vive en SQL: sin base responde 503."
     ),
@@ -454,7 +463,11 @@ def registrar_documento_manual(
         "`estado` (`requiere_verificacion`, `verificado`, `verificado_sin_solicitud`, `sin_pendientes` o `no_se_pudo_leer`: se intentó extraer y no quedó ningún "
         "dato; trae `extraccion`, el estado de ese intento, y `motivo` si falló), `pendientes`, `solicitados`, `sinValor`, `datoInvalido` y `confianzaBaja` (el motivo de "
         "los pendientes), `verificadoEn`, "
-        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer. Un tipo documental que admite varios "
+        "`verificadoPor`, `verificadoPorNombre` y `porCorrecciones`; `null` si nunca se ha intentado extraer. `verificacion.tipoAMano` (NEX-676): `null`, o que se "
+        "leyó con un tipo documental que el clasificador no había dicho, lo que también pide revisión aunque no quede ningún campo pendiente: `pendiente` (nadie "
+        "ha confirmado que sí es), `elegidoEn`, `elegidoPor`, `elegidoPorNombre`, `clasificador` (`{tipoNombre, confianza, tipoBorrado}`: lo que había dicho, con "
+        "`tipoNombre` nulo si no lo reconoció; `null` si nunca se pudo clasificar), `motivo` (por qué dudar, si la comprobación del documento encontró algo) y "
+        "`confirmadoEn`, `confirmadoPor`, `confirmadoPorNombre`. Un tipo documental que admite varios "
         "documentos por expediente (`admiteVarios`) no se marca repetido. HU 4 de HITL (0030): `descartados` son los documentos que salieron del "
         "expediente y siguen a la vista, cada uno con su `descarte` (`tipo`: `manual`, `otro_elegido` o `reemplazado`; `motivo`, `descartadoEn`, "
         "`descartadoPor`, `descartadoPorNombre` y `aFavorDe` `{id, nombre}`), del más reciente al más viejo. `revision` (NEX-668): el `estado` del "
@@ -596,7 +609,7 @@ def _verificacion_generica(g: dict | None) -> dict | None:
     return {
         "estado": datos_extraidos.VERIFICADO_SIN_SOLICITUD, "pendientes": 0, "solicitados": 0, "sinValor": 0, "datoInvalido": 0, "confianzaBaja": 0,
         "verificadoEn": g["aceptadoEn"], "verificadoPor": g["aceptadoPor"], "verificadoPorNombre": g["aceptadoPorNombre"], "porCorrecciones": False,
-        "generico": True,
+        "tipoAMano": None, "generico": True,
     }
 
 
@@ -1276,8 +1289,11 @@ class EleccionDeTipo(BaseModel):
     description=(
         "HU 4 de HITL (0031): una persona decide de qué tipo es el documento. Si `tipo` es el que ya tiene, lo CONFIRMA (queda anotado quién y cuándo, y "
         "la clasificación deja de ser dudosa; no se gasta nada). Si es otro, lo anota y vuelve a EXTRAER el archivo guardado con ese tipo, igual que al "
-        "subirlo (cuesta lo mismo, Document AI). Devuelve `{confirmado, tipo, extraccion, verificacionAlCargar}` (`extraccion` es `null` al confirmar). 404 si el documento no "
-        "está en el expediente o el tipo no es de la organización; 409 `tipo_no_activo` si se elige otro tipo que no está activo con su procesador."
+        "subirlo (cuesta lo mismo, Document AI). Devuelve `{confirmado, tipo, extraccion, verificacionAlCargar, tipoPorRevisar}` (`extraccion` es `null` al confirmar). 404 si el documento no "
+        "está en el expediente o el tipo no es de la organización; 409 `tipo_no_activo` si se elige otro tipo que no está activo con su procesador. "
+        "NEX-676: elegir a mano no se salta las validaciones. Antes de leerlo se comprueba si el archivo parece ese documento (la misma comprobación que al "
+        "clasificar; no cambia lo que eligió la persona, queda como motivo) y, si el tipo elegido no es el que había dicho el clasificador, el documento queda "
+        "«En duda» (`tipoPorRevisar: true`; ver `verificacion.tipoAMano`) hasta que alguien confirme que sí es, con esta misma ruta."
     ),
 )
 async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDeTipo, authorization: str | None = Header(default=None)):
@@ -1300,6 +1316,7 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
         logger.exception("No se pudo leer el tipo documental del documento %s", documento_id)
         vigente = {}
     confirmar = vigente.get("id") == entrada.tipo
+    contenido, motivo = b"", None
     if not confirmar:
         tipo = await run_in_threadpool(tipos_documentales.obtener, tenant, entrada.tipo)
         datos_tipo = (tipo or {}).get("datos") or {}
@@ -1310,17 +1327,18 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"codigo": "tipo_no_activo", "mensaje": "Ese tipo documental no está activo: actívalo en Configuración para poder usarlo."},
             )
+        try:
+            contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
+        except ErrorAlmacen as exc:
+            raise almacen_no_disponible(exc) from exc
+        motivo = await _motivo_de_la_eleccion(tenant, documento, entrada.tipo, datos_tipo, contenido)
     try:
-        anotado = await run_in_threadpool(datos_extraidos.clasificar_a_mano, tenant, documento_id, entrada.tipo, actor.guid)
+        anotado = await run_in_threadpool(datos_extraidos.clasificar_a_mano, tenant, documento_id, entrada.tipo, actor.guid, motivo)
     except datos_extraidos.TipoNoEncontrado as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ese tipo documental no existe en tu organización.") from exc
     extraccion = None
     por_verificar = None
     if not confirmar:
-        try:
-            contenido = await run_in_threadpool(almacen.leer, documento["rutaRelativa"])
-        except ErrorAlmacen as exc:
-            raise almacen_no_disponible(exc) from exc
         clasificacion = {"estado": "clasificado", "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "confianza": None}
         extraccion = await _extraer_al_subir(actor, tenant, documento, contenido, clasificacion)
         por_verificar = await _verificacion_al_cargar(tenant, clasificacion, extraccion)
@@ -1335,11 +1353,36 @@ async def elegir_tipo(expediente_id: str, documento_id: str, entrada: EleccionDe
         tipoAnterior=vigente.get("id"),
         tipo=anotado["tipoId"],
         **({"extraccion": extraccion["estado"]} if extraccion else {}),
+        **({"motivo": motivo} if motivo else {}),
     )
     return {
         "confirmado": confirmar, "tipo": {"id": anotado["tipoId"], "nombre": anotado["tipoNombre"]}, "extraccion": extraccion,
-        "verificacionAlCargar": por_verificar,
+        "verificacionAlCargar": por_verificar, "tipoPorRevisar": await run_in_threadpool(_tipo_por_revisar, tenant, documento_id),
     }
+
+
+async def _motivo_de_la_eleccion(tenant: str, documento: dict, tipo_id: str, datos_tipo: dict, contenido: bytes) -> str | None:
+    """NEX-676: elegir el tipo a mano no se salta la comprobación que corre al clasificar («¿es el documento, o una hoja con sus datos?»). No cambia lo que
+    eligió la persona: se anota con su elección, como motivo para quien revise. Si la clasificación ya la había hecho con ese mismo tipo, no se repite (su
+    motivo se lee de ahí). Nunca levanta."""
+    try:
+        previa = (await run_in_threadpool(datos_extraidos.clasificaciones_de, tenant, [documento["id"]])).get(documento["id"]) or {}
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer la clasificación del documento %s", documento["id"])
+        previa = {}
+    if previa.get("motivo") and (previa.get("alternativas") or [{}])[0].get("id") == tipo_id:
+        return None
+    return await comprobar_documento.motivo_a_mano(contenido, documento["mime"], str(datos_tipo.get("nombre") or ""), str(datos_tipo.get("descripcion") or ""))
+
+
+def _tipo_por_revisar(tenant: str, documento_id: str) -> bool:
+    """NEX-676: ¿el documento queda por revisar porque su tipo se eligió a mano? Para que la pantalla lo diga en cuanto se elige. Nunca levanta."""
+    try:
+        verificacion = datos_extraidos.verificaciones_de(tenant, [documento_id]).get(documento_id) or {}
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer si el tipo del documento %s queda por revisar", documento_id)
+        return False
+    return verificacion.get("estado") == datos_extraidos.REQUIERE and bool((verificacion.get("tipoAMano") or {}).get("pendiente"))
 
 
 @router.post(

@@ -34,6 +34,16 @@ necesitan revisión y una persona puede elegirle el tipo si de verdad lo era.
 - De un PDF se mandan solo sus primeras `PAGINAS` páginas, las mismas que mira el clasificador (`ia.PAGINAS_PARA_CLASIFICAR`).
 - El `motivo` lo escribimos nosotros, nunca el texto de Gemini: no puede traer datos de la persona ni nombrar proveedores.
 - `COMPROBAR_DOCUMENTO=0` en el `.env` lo apaga (las pruebas del back lo apagan en `pruebas_sql.preparar`; la suya lo enciende).
+
+## También cuando el tipo lo elige una persona (NEX-676, 2026-12-25)
+
+Elegir el tipo a mano no se salta la comprobación: `motivo_a_mano` hace la MISMA pregunta antes de leer el documento con el tipo elegido. Aquí nunca le
+quita el tipo —decide la persona—; lo que encuentre queda como motivo para quien revise (`datos_extraidos`, `verificacion.tipoAMano`), y se dice también «No
+parece un X». Medido ese día con 50 pares de archivo y tipo, dos veces cada uno: 0 avisos en 30 documentos legítimos con su tipo, 7 de 7 hojas con datos y 6 de
+10 documentos con el tipo equivocado. Dos preguntas hechas para este caso («una persona dijo que es un X…») atrapaban más tipos equivocados (10 y 8 de
+10), pero contradecían a una persona que tenía razón (la tarjeta de pasaporte, la copia de un INE junto a su pasaporte), y por eso se quedó la de siempre. Si
+la descripción del tipo no dice nada útil («Identificación cliente»), una hoja con sus datos se le puede ir: por eso todo tipo elegido a mano pasa a
+revisión, haya motivo o no.
 """
 
 from __future__ import annotations
@@ -68,6 +78,9 @@ CLASES = [EL_DOCUMENTO, TRANSCRIPCION, OTRA_COSA]
 #: La única clase que quita el tipo, con el motivo que ve la persona. «otra cosa» NO lo quita a propósito: decidir que un archivo es de OTRO tipo es
 #: trabajo del clasificador, no de esta comprobación.
 MOTIVOS = {TRANSCRIPCION: "Parece una hoja que solo transcribe los datos de un «{tipo}», no el documento mismo."}
+
+#: Cuando el tipo lo eligió una persona (`motivo_a_mano`), lo que se le dice a quien revisa. Aquí «otra cosa» sí se dice: no decide nada, solo avisa.
+MOTIVOS_A_MANO = {**MOTIVOS, OTRA_COSA: "No parece un «{tipo}»."}
 
 _ESQUEMA = {
     "type": "OBJECT",
@@ -136,6 +149,17 @@ async def clase_de_pagina(contenido: bytes, mime: str, nombre: str, descripcion:
         logger.exception("Comprobar documento: falla inesperada; se queda lo que dijo el clasificador.")
         return None
     return clase if clase in CLASES else None
+
+
+async def motivo_a_mano(contenido: bytes, mime: str, nombre: str, descripcion: str) -> str | None:
+    """Por qué dudar del tipo que ELIGIÓ una persona (NEX-676), o `None` si parece el documento, no se pudo saber o está apagada. NUNCA levanta."""
+    if not COMPROBAR_DOCUMENTO:
+        return None
+    clase = await clase_de_pagina(contenido, mime, nombre, descripcion)
+    if clase not in MOTIVOS_A_MANO:
+        return None
+    logger.info("Comprobar documento: una persona eligió «%s», pero parece «%s»; se anota para la revisión.", nombre, clase)
+    return MOTIVOS_A_MANO[clase].format(tipo=nombre)
 
 
 async def revisar(respuesta: dict[str, Any], contenido: bytes, mime: str, tenant: str) -> dict[str, Any]:

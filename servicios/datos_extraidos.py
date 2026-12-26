@@ -245,12 +245,16 @@ _MAX_MOTIVO_CLASIFICACION = 300
 UMBRAL_CLASIFICACION = 75.0
 
 
-def clasificar_a_mano(tenant: str, documento_id: object, tipo_id: str, por: str) -> dict[str, Any]:
+def clasificar_a_mano(tenant: str, documento_id: object, tipo_id: str, por: str, motivo: str | None = None) -> dict[str, Any]:
     """Una persona dice de qué tipo es el documento (HU 4 de HITL, 0031): confirma el que propuso el modelo o elige otro. Queda como una
     clasificación más, `source = 'persona'`, sin confianza: es la última palabra y la clasificación deja de ser dudosa. El tipo tiene que ser de la
-    organización. Devuelve `{"tipoId", "tipoNombre"}`; levanta `TipoNoEncontrado` si no existe."""
+    organización. Devuelve `{"tipoId", "tipoNombre"}`; levanta `TipoNoEncontrado` si no existe.
+
+    `motivo` (NEX-676): lo que la comprobación del documento encontró en contra del tipo elegido (`comprobar_documento.motivo_a_mano`). No cambia lo que
+    decidió la persona: lo lee quien revisa (`verificacion.tipoAMano`)."""
     from servicios.esquema import normalizar_nombre
 
+    motivo = motivo.strip()[:_MAX_MOTIVO_CLASIFICACION] or None if isinstance(motivo, str) else None
     tablas = _tablas()
     with tablas.transaccion() as cur:
         documento = _documento(cur, tenant, documento_id)
@@ -259,9 +263,9 @@ def clasificar_a_mano(tenant: str, documento_id: object, tipo_id: str, por: str)
         if tipo is None:
             raise TipoNoEncontrado(tipo_id)
         cur.execute(
-            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy, source) "
-            "VALUES (?, ?, ?, NULL, '', ?, 'persona')",
-            documento, normalizar_nombre(tipo[1])[:120], tipo[0], por,
+            "INSERT INTO nexus.documentClassifications (documentId, category, documentTypeId, confidence, processorId, classifiedBy, source, reason) "
+            "VALUES (?, ?, ?, NULL, '', ?, 'persona', ?)",
+            documento, normalizar_nombre(tipo[1])[:120], tipo[0], por, motivo,
         )
     return {"tipoId": tipo[1], "tipoNombre": tipo[2]}
 
@@ -269,8 +273,8 @@ def clasificar_a_mano(tenant: str, documento_id: object, tipo_id: str, por: str)
 def clasificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
     """La ÚLTIMA clasificación de varios documentos (HU 4 de HITL, 0031): `{tipoId, tipoNombre, confianza, porPersona, alternativas, dudosa, motivo}`.
     `alternativas` con el nombre VIGENTE de cada tipo (los borrados se omiten). `dudosa`: es del modelo, reconoció un tipo y su confianza es menor a
-    `UMBRAL_CLASIFICACION`. `motivo` (0041): por qué quedó sin tipo aunque el clasificador reconoció uno, o `None`. Un documento sin clasificar no
-    aparece. Sin base: `{}`."""
+    `UMBRAL_CLASIFICACION`. `motivo` (0041): por qué quedó sin tipo aunque el clasificador reconoció uno, o `None` (el de un tipo elegido a mano es otra
+    cosa: va en `verificacion.tipoAMano`, NEX-676). Un documento sin clasificar no aparece. Sin base: `{}`."""
     ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]
     if not SQLSERVER_HOST or not ids:
         return {}
@@ -308,7 +312,7 @@ def clasificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]
                     "porPersona": por_persona,
                     "alternativas": alternativas,
                     "dudosa": (not por_persona) and bool(f["tipoId"]) and confianza is not None and confianza < UMBRAL_CLASIFICACION,
-                    "motivo": f["motivo"] or None,
+                    "motivo": None if por_persona else f["motivo"] or None,
                 }
     return resultado
 
@@ -379,6 +383,10 @@ def registrar_extraccion(
         if estado != "error":
             # NEX-675: esta extracción ya se hizo con las reglas de «datos que no pueden ser»: se le aplican (a las de antes, no).
             metadata = {**metadata, _SELLO_DE_VALIDACIONES: VERSION_DE_VALIDACIONES}
+            # NEX-676: se leyó con un tipo que el clasificador no había dicho (lo eligió una persona): alguien tiene que confirmar que sí es.
+            a_mano = _eligieron_el_tipo(cur, documento, tipo["documentTypeId"])
+            if a_mano is not None:
+                metadata = {**metadata, _SELLO_DE_TIPO_A_MANO: a_mano}
         cur.execute(
             "INSERT INTO nexus.extractionRuns (publicId, documentId, documentTypeId, documentTypePublicId, documentTypeName, documentTypeRevision, engine, "
             "processorId, processorVersion, status, errorDetail, confidenceAverage, confidenceMinimum, pageCount, metadataJson, startedAt, finishedAt, createdBy) "
@@ -620,6 +628,86 @@ def _sello_de_validaciones(metadata_json: str | None) -> int:
 def _alertas_de(metadata_json: str | None, tipo_json: str | None, hechos: list[dict]) -> dict[str, dict]:
     """Lo que los datos de un documento traen de imposible (`validaciones.revisar`), si su extracción está sellada; si es de antes, nada."""
     return validaciones.revisar(_plan_de_validacion(tipo_json), hechos) if _sello_de_validaciones(metadata_json) else {}
+
+
+#: NEX-676: el sello (en `metadataJson`) de una extracción hecha con un tipo documental que el clasificador NO había dicho: lo eligió una persona. Vale la
+#: `classificationId` de la última clasificación que había al extraer, así que lo de antes es cómo se llegó a ese tipo y lo de después, si alguien lo
+#: confirmó. Como el de las validaciones, solo lo llevan las extracciones hechas desde que existe: lo de antes no cambia de estado solo.
+_SELLO_DE_TIPO_A_MANO = "tipoAMano"
+
+
+def _eligieron_el_tipo(cur, documento: int, tipo: int) -> int | None:
+    """El sello que le toca a una extracción con ese tipo: la última clasificación del documento, si lo último que dijo el CLASIFICADOR no es ese tipo (dijo
+    otro, dijo que ninguno, o nunca se pudo clasificar). `None` si sí lo dijo, aunque con poca confianza (eso ya es una «clasificación dudosa»), o si
+    el documento no tiene ninguna clasificación (se extrajo por la API sin clasificar: no se sabe de dónde salió el tipo)."""
+    cur.execute(
+        "SELECT TOP (1) c.classificationId, (SELECT TOP (1) m.documentTypeId FROM nexus.documentClassifications m "
+        "WHERE m.documentId = c.documentId AND m.source = 'modelo' ORDER BY m.classificationId DESC) "
+        "FROM nexus.documentClassifications c WHERE c.documentId = ? ORDER BY c.classificationId DESC",
+        documento,
+    )
+    fila = cur.fetchone()
+    return int(fila[0]) if fila is not None and fila[1] != tipo else None
+
+
+def _sello_de_tipo_a_mano(metadata_json: str | None) -> int | None:
+    """El sello de `_eligieron_el_tipo` de una corrida, o `None` si no lo trae (o no se entiende)."""
+    try:
+        sello = (json.loads(metadata_json) if metadata_json else {}).get(_SELLO_DE_TIPO_A_MANO)
+    except (ValueError, AttributeError):
+        return None
+    return sello if isinstance(sello, int) and not isinstance(sello, bool) and sello > 0 else None
+
+
+def _tipos_a_mano(tablas, cur, tenant: str, selladas: dict[str, dict]) -> dict[str, dict]:
+    """NEX-676: de los documentos cuya extracción vigente lleva el sello (`selladas`: id del documento → `{sello, tipoId, por, en, corte}`), quién le puso
+    ese tipo a mano, qué había dicho el clasificador y si alguien ya confirmó que sí es.
+
+    Confirmar es decir otra vez que es de ESE tipo, DESPUÉS de haberlo leído con él (y de la última reapertura, `corte`): quien lo eligió no lo confirma
+    con el mismo acto de elegirlo. Se compara por la categoría y no por la llave del tipo, que se vacía si el tipo se borra."""
+    from servicios.esquema import CATEGORIA_OTRO, normalizar_nombre
+
+    if not selladas:
+        return {}
+    ids = sorted(selladas)
+    cur.execute(
+        "SELECT d.publicId, c.classificationId, c.source, c.category, c.confidence, c.reason, c.classifiedAt, c.classifiedBy, t.name AS tipoNombre, "
+        + _nombre_sql("u") + " AS nombre "
+        "FROM nexus.documentClassifications c JOIN nexus.documents d ON d.documentId = c.documentId "
+        "LEFT JOIN nexus.documentTypes t ON t.documentTypeId = c.documentTypeId LEFT JOIN nexus.users u ON u.guid = c.classifiedBy "
+        f"WHERE d.tenant = ? AND d.publicId IN ({', '.join('?' * len(ids))}) ORDER BY c.classificationId DESC",
+        tenant, *ids,
+    )
+    de_documento: dict[str, list[dict]] = {}
+    for f in tablas.filas(cur):
+        de_documento.setdefault(f["publicId"], []).append(f)
+    salida: dict[str, dict] = {}
+    for doc, s in selladas.items():
+        filas, categoria = de_documento.get(doc, []), normalizar_nombre(s["tipoId"])[:120]
+        suyas = [f for f in filas if f["source"] == "persona" and f["category"] == categoria]
+        eleccion = next((f for f in suyas if f["classificationId"] <= s["sello"]), None)
+        confirmacion = next((f for f in suyas if f["classificationId"] > s["sello"] and (s["corte"] is None or f["classifiedAt"] > s["corte"])), None)
+        modelo = next((f for f in filas if f["source"] == "modelo" and f["classificationId"] <= s["sello"]), None)
+        salida[doc] = {
+            "pendiente": confirmacion is None,
+            # Sin elección anotada, el tipo lo mandó quien pidió la extracción (`/ia/extraer` con otro tipo que el del clasificador).
+            "elegidoEn": momento(eleccion["classifiedAt"] if eleccion else s["en"]),
+            "elegidoPor": eleccion["classifiedBy"] if eleccion else s["por"],
+            "elegidoPorNombre": eleccion["nombre"] if eleccion else None,
+            # Lo que había dicho el clasificador: `None` si nunca se pudo clasificar; con `tipoNombre` nulo, que no era de ninguno de los tipos (o de uno
+            # que ya se borró, `tipoBorrado`).
+            "clasificador": modelo and {
+                "tipoNombre": modelo["tipoNombre"], "confianza": _numero(modelo["confidence"]),
+                "tipoBorrado": modelo["tipoNombre"] is None and modelo["category"] not in (None, CATEGORIA_OTRO),
+            },
+            # Por qué dudar, si algo lo dice: que la hoja no parece el documento (al elegirlo o, antes, al clasificarla).
+            "motivo": (eleccion or {}).get("reason") or (modelo or {}).get("reason") or None,
+            "confirmadoEn": momento(confirmacion["classifiedAt"]) if confirmacion else None,
+            "confirmadoPor": confirmacion["classifiedBy"] if confirmacion else None,
+            "confirmadoPorNombre": confirmacion["nombre"] if confirmacion else None,
+            "_confirmadoEn": confirmacion["classifiedAt"] if confirmacion else None,
+        }
+    return salida
 
 
 def umbrales_de(data_json: str | None) -> dict[str, float]:
@@ -887,6 +975,9 @@ CONFIANZA_BAJA = "confianza_baja"
 #: Cómo quedó revisado un campo (HU 3 de HITL): corregido a mano o con «Está bien».
 CORREGIDO = "corregido"
 ESTA_BIEN = "esta_bien"
+#: Lo que dice el historial cuando una persona decidió el tipo documental (NEX-676): eligió uno, o confirmó el que el documento ya tenía.
+TIPO_ELEGIDO = "tipo_elegido"
+TIPO_CONFIRMADO = "tipo_confirmado"
 #: Los dos renglones de `documentVerifications` desde la 0029.
 _VERIFICA = "verifica"
 _REABRE = "reabre"
@@ -934,7 +1025,10 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
 
     HU 3 de HITL (NEX-620, 0029): un campo que pide revisión queda resuelto si se CORRIGIÓ o se le dijo «Está bien» después de la última reapertura
     de su extracción (`_resolucion`); resolverlos todos deja el documento «Revisado» (`porCorrecciones`, aunque alguno fuera «Está bien»). El último
-    renglón `verifica` de la extracción vigente lo deja revisado; uno `reabre` posterior lo devuelve a lo que digan sus campos."""
+    renglón `verifica` de la extracción vigente lo deja revisado; uno `reabre` posterior lo devuelve a lo que digan sus campos.
+
+    NEX-676: el TIPO documental también puede pedir revisión, aparte de los campos: si se leyó con uno que el clasificador no había dicho, el documento está
+    «En duda» hasta que alguien confirme que sí es (`tipoAMano`), aunque todos sus datos vengan bien. `pendientes` sigue siendo cuántos CAMPOS."""
     if not ids:
         return {}
     marcas = ", ".join("?" * len(ids))
@@ -951,11 +1045,15 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         return _sin_leer(tablas, cur, tenant, ids)
     corridas = sorted({c["runId"] for c in campos})
     cur.execute(
-        "SELECT r.runId, t.dataJson, r.metadataJson FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId "
+        "SELECT r.runId, t.dataJson, r.metadataJson, r.documentTypePublicId, r.createdBy, r.finishedAt "
+        "FROM nexus.extractionRuns r LEFT JOIN nexus.documentTypes t ON t.documentTypeId = r.documentTypeId "
         f"WHERE r.runId IN ({', '.join('?' * len(corridas))})",
         *corridas,
     )
-    de_corrida = {fila[0]: (fila[1], fila[2]) for fila in cur.fetchall()}
+    crudas = cur.fetchall()
+    de_corrida = {fila[0]: (fila[1], fila[2]) for fila in crudas}
+    # NEX-676: las que se leyeron con un tipo que el clasificador no había dicho.
+    selladas = {fila[0]: {"sello": sello, "tipoId": fila[3], "por": fila[4], "en": fila[5]} for fila in crudas if (sello := _sello_de_tipo_a_mano(fila[2])) is not None}
     umbrales = {corrida: umbrales_de(tipo_json) for corrida, (tipo_json, _) in de_corrida.items()}
     # El último renglón de la línea de tiempo (verificar o reabrir) y, aparte, la última reapertura: tras reabrir y volver a verificar, lo abierto se
     # sigue contando desde la reapertura.
@@ -975,13 +1073,22 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
     por_documento: dict[str, list[dict]] = {}
     for c in campos:
         por_documento.setdefault(c["publicId"], []).append(c)
+
+    def reabierto_de(doc: str, corrida: int) -> dict | None:
+        v = verificaciones.get(doc)
+        return v if v and v["reabreRun"] == corrida else None
+
+    a_mano = _tipos_a_mano(
+        tablas, cur, tenant,
+        {doc: {**selladas[s[0]["runId"]], "corte": (reabierto_de(doc, s[0]["runId"]) or {}).get("reabiertoEn")} for doc, s in por_documento.items() if s[0]["runId"] in selladas},
+    )
     resultado: dict[str, dict] = {}
     revisores: set[str] = set()
     for doc, suyos in por_documento.items():
         corrida = suyos[0]["runId"]
         u = umbrales.get(corrida, {})
         v = verificaciones.get(doc)
-        reabierto = v if v and v["reabreRun"] == corrida else None
+        reabierto = reabierto_de(doc, corrida)
         corte = reabierto["reabiertoEn"] if reabierto else None
         abiertos: list[tuple[dict, str]] = []
         resueltos: list[dict] = []
@@ -1004,6 +1111,11 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
         sin_valor = sum(1 for _, m in abiertos if m == SIN_VALOR)
         invalidos = sum(1 for _, m in abiertos if m == DATO_INVALIDO)
         motivo = {"sinValor": sin_valor, "datoInvalido": invalidos, "confianzaBaja": len(abiertos) - sin_valor - invalidos}
+        # NEX-676: si el tipo lo eligió una persona, eso también pidió revisión; y confirmar que sí es, resuelve esa parte.
+        tipo = a_mano.get(doc)
+        if tipo is not None and not tipo["pendiente"]:
+            resueltos.append({"en": tipo["_confirmadoEn"], "por": tipo["confirmadoPor"]})
+        motivo["tipoAMano"] = tipo and {k: valor for k, valor in tipo.items() if not k.startswith("_")}
         # HU 3 de HITL: si se reabrió en esta extracción, cuándo y quién (la pantalla lo dice en «En duda»).
         reapertura = {
             "reabiertoEn": momento(reabierto["reabiertoEn"]) if reabierto else None,
@@ -1011,15 +1123,15 @@ def _leer_verificacion(tablas, cur, tenant: str, ids: list[str]) -> dict[str, di
             "reabiertoPorNombre": reabierto["reabiertoPorNombre"] if reabierto else None,
         }
         if v and v["runId"] == corrida and v["eventKind"] == _VERIFICA:
-            resultado[doc] = {"estado": VERIFICADO if v["requested"] else VERIFICADO_SIN_SOLICITUD, "pendientes": len(abiertos),
+            resultado[doc] = {"estado": VERIFICADO if v["requested"] or tipo is not None else VERIFICADO_SIN_SOLICITUD, "pendientes": len(abiertos),
                               "verificadoEn": momento(v["verifiedAt"]), "verificadoPor": v["verifiedBy"], "verificadoPorNombre": v["nombre"], "porCorrecciones": False,
                               "solicitados": solicitados, **motivo, **reapertura}
-        elif abiertos:
+        elif abiertos or (tipo is not None and tipo["pendiente"]):
             resultado[doc] = {"estado": REQUIERE, "pendientes": len(abiertos), "verificadoEn": None, "verificadoPor": None, "verificadoPorNombre": None, "porCorrecciones": False,
                               "solicitados": solicitados, **motivo, **reapertura}
         elif resueltos:
-            # Pedía revisión y alguien resolvió TODO lo que la pedía, corrigiendo o con «Está bien»: también está revisado (HU 3: «resolví todos los
-            # campos en duda → Revisado»). Quién y cuándo: lo último que se resolvió.
+            # Pedía revisión y alguien resolvió TODO lo que la pedía, corrigiendo, con «Está bien» o confirmando el tipo: también está revisado (HU 3:
+            # «resolví todos los campos en duda → Revisado»). Quién y cuándo: lo último que se resolvió.
             ultimo = max(resueltos, key=lambda r: r["en"])
             revisores.add(ultimo["por"])
             resultado[doc] = {"estado": VERIFICADO, "pendientes": 0, "verificadoEn": momento(ultimo["en"]), "verificadoPor": ultimo["por"],
@@ -1068,7 +1180,7 @@ def _no_leido(motivo: str | None, extraccion: str | None) -> dict:
     """La `verificacion` de un documento que se intentó procesar y no dejó datos. `extraccion`: el estado de su corrida, o `None` si ni se clasificó."""
     return {"estado": NO_SE_PUDO_LEER, "pendientes": 0, "solicitados": 0, "sinValor": 0, "datoInvalido": 0, "confianzaBaja": 0, "verificadoEn": None, "verificadoPor": None,
             "verificadoPorNombre": None, "porCorrecciones": False, "reabiertoEn": None, "reabiertoPor": None, "reabiertoPorNombre": None,
-            "motivo": motivo, "extraccion": extraccion}
+            "tipoAMano": None, "motivo": motivo, "extraccion": extraccion}
 
 
 def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
@@ -1076,7 +1188,9 @@ def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
     o `sin_pendientes`), cuántos campos siguen pidiendo revisión (`pendientes`), cuántos la pidieron en esta extracción (`solicitados`, abiertos
     o ya corregidos), el motivo de los que siguen pidiéndola (`sinValor`, `datoInvalido`, `confianzaBaja`; HU 2 de HITL) y, si está verificado, cuándo y quién (`verificadoEn`,
     `verificadoPor`, `verificadoPorNombre`; `porCorrecciones` si quedó verificado porque se corrigió todo lo que pedía revisión, sin «Marcar como
-    verificado»). Un documento sin datos extraídos no aparece. Sin base: `{}`."""
+    verificado»). `tipoAMano` (NEX-676): `None`, o que se leyó con un tipo que el clasificador no había dicho: quién lo eligió y cuándo, qué había dicho el
+    clasificador, el `motivo` para dudar si lo hay, y quién confirmó que sí es (`pendiente` mientras nadie). Un documento sin datos extraídos no aparece.
+    Sin base: `{}`."""
     ids = [d for d in documento_ids if isinstance(d, str) and _RE_DOCUMENTO.match(d)]
     if not SQLSERVER_HOST or not ids:
         return {}
@@ -1090,7 +1204,8 @@ def verificaciones_de(tenant: str, documento_ids: list[str]) -> dict[str, dict]:
 
 def verificar(tenant: str, documento_id: object, por: str) -> dict:
     """Da por verificado el documento en su extracción VIGENTE: un renglón nuevo en `documentVerifications` con si se pedía verificación y cuántos
-    campos la pedían. Devuelve el estado como queda. Sin extracción vigente: `SinExtraccion`."""
+    campos la pedían. También cuando lo que pedía revisión era su tipo, elegido a mano (NEX-676; el renglón solo cuenta campos). Devuelve el estado como
+    queda. Sin extracción vigente: `SinExtraccion`."""
     tablas = _tablas()
     with tablas.transaccion() as cur:
         documento = _documento(cur, tenant, documento_id)
@@ -1148,7 +1263,8 @@ def confirmar(tenant: str, documento_id: object, ruta: object, por: str) -> dict
 
 
 def reabrir(tenant: str, documento_id: object, por: str) -> dict:
-    """«Reabrir» (HU 3 de HITL, NEX-620, 0029): un documento «Revisado» vuelve a lo que digan sus campos —«En duda» si alguno pedía revisión—. Un
+    """«Reabrir» (HU 3 de HITL, NEX-620, 0029): un documento «Revisado» vuelve a lo que digan sus campos —«En duda» si alguno pedía revisión, o si su tipo
+    se eligió a mano (NEX-676: el «sí es» de antes también deja de contar)—. Un
     renglón `reabre` en `documentVerifications`, de quien reabre; nada se borra: la verificación, las correcciones y los «Está bien» de antes siguen
     en la base y en el historial, pero dejan de contar como revisados. Los valores corregidos se quedan (son datos). Devuelve el estado como queda.
 
@@ -1173,7 +1289,10 @@ def reabrir(tenant: str, documento_id: object, por: str) -> dict:
 def _historial_revision(tablas, cur, documento: int) -> list[dict]:
     """Lo que ha pasado con la revisión del documento, de lo más reciente a lo más viejo (HU 3 de HITL: «conserva el historial de lo anterior»), de
     todas sus extracciones: verificar, reabrir, cada corrección y cada «Está bien», con quién y cuándo. Una corrección que se conservó al volver a
-    extraer (NEX-614) es la misma (misma fecha, persona y valor): sale una vez. Las 100 más recientes."""
+    extraer (NEX-614) es la misma (misma fecha, persona y valor): sale una vez. Las 100 más recientes.
+
+    NEX-676: también quién le puso el tipo documental a mano (`tipo_elegido`, con el `motivo` para dudar si lo hubo) y quién confirmó el que ya tenía
+    (`tipo_confirmado`); `valor` es el nombre del tipo, `None` si ya se borró."""
     eventos: list[dict] = []
     cur.execute(
         "SELECT dv.eventKind, dv.requested, dv.pendingFields, dv.verifiedAt AS en, dv.verifiedBy AS por, " + _nombre_sql("u") + " AS nombre "
@@ -1205,5 +1324,33 @@ def _historial_revision(tablas, cur, documento: int) -> list[dict]:
     )
     for f in tablas.filas(cur):
         eventos.append({"accion": ESTA_BIEN, "en": f["en"], "porNombre": f["nombre"], "campo": f["fieldPath"], "valor": f["valor"], "motivo": None, "pedia": None})
+    eventos.extend(_tipos_dichos_a_mano(tablas, cur, documento))
     eventos.sort(key=lambda e: e["en"], reverse=True)
     return [{**e, "en": momento(e["en"])} for e in eventos[:100]]
+
+
+def _tipos_dichos_a_mano(tablas, cur, documento: int) -> list[dict]:
+    """Para el historial (NEX-676): cada vez que una persona dijo de qué tipo es el documento. Lo CONFIRMÓ si es el que el documento ya tenía en ese momento (el
+    de su última extracción que terminó o, sin ella, el de su clasificación anterior: la misma regla de `tipos_de`); si no, lo ELIGIÓ."""
+    from servicios.esquema import normalizar_nombre
+
+    cur.execute(
+        "SELECT c.source, c.category, c.reason, c.classifiedAt AS en, t.name AS tipoNombre, " + _nombre_sql("u") + " AS nombre "
+        "FROM nexus.documentClassifications c LEFT JOIN nexus.documentTypes t ON t.documentTypeId = c.documentTypeId "
+        "LEFT JOIN nexus.users u ON u.guid = c.classifiedBy WHERE c.documentId = ? ORDER BY c.classificationId",
+        documento,
+    )
+    dichos = tablas.filas(cur)
+    if not any(d["source"] == "persona" for d in dichos):
+        return []
+    cur.execute("SELECT documentTypePublicId, finishedAt FROM nexus.extractionRuns WHERE documentId = ? AND status <> 'error' ORDER BY runId", documento)
+    lecturas = [(normalizar_nombre(f[0])[:120], f[1]) for f in cur.fetchall()]
+    eventos = []
+    for i, d in enumerate(dichos):
+        if d["source"] != "persona":
+            continue
+        leido = next((categoria for categoria, en in reversed(lecturas) if en is not None and en <= d["en"]), None)
+        tenia = leido or (dichos[i - 1]["category"] if i else None)
+        eventos.append({"accion": TIPO_CONFIRMADO if d["category"] == tenia else TIPO_ELEGIDO, "en": d["en"], "porNombre": d["nombre"], "campo": None,
+                        "valor": d["tipoNombre"], "motivo": d["reason"], "pedia": None})
+    return eventos

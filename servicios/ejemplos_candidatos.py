@@ -24,7 +24,7 @@ con el que están extraídos sus datos vigentes: el elegido, una vez que se volv
 ## Cuándo NO se puede (HU-074 CA-5), con su motivo
 
 `generico` (se aceptó como genérico), `sin_tipo` (el clasificador no reconoció tipo), `no_se_pudo_leer`, `sin_datos` (aún no se extrae),
-`tipo_borrado`, `otro_tipo` (se le cambió el tipo y aún no se lee con el nuevo), `pendientes` (le quedan campos por revisar), `formato` y
+`tipo_borrado`, `otro_tipo` (se le cambió el tipo y aún no se lee con el nuevo), `pendientes` (le quedan campos, o su tipo elegido a mano, por revisar), `formato` y
 `sin_campos` (nada de lo extraído es hoy un campo del tipo). Y dos que no son bloqueos sino estados: `registrado` (ya es candidato) y
 `ya_es_ejemplo` (ya se activó).
 """
@@ -233,7 +233,11 @@ def _evaluar(tenant: str, documento_id: object) -> dict[str, Any]:
         resultado["bloqueo"] = _bloqueo("otro_tipo", f"Se le cambió el tipo documental a «{elegido['nombre']}» y todavía no se ha leído con ese tipo.")
     elif verificacion.get("estado") == datos_extraidos.REQUIERE:
         n = int(verificacion.get("pendientes") or 0)
-        resultado["bloqueo"] = _bloqueo("pendientes", f"Todavía tiene {n} {'campo' if n == 1 else 'campos'} por revisar.")
+        faltan = [f"tiene {n} {'campo' if n == 1 else 'campos'} por revisar"] if n else []
+        if (verificacion.get("tipoAMano") or {}).get("pendiente"):
+            # NEX-676: el tipo se eligió a mano y nadie ha confirmado que sí es: puede no ser un ejemplo de ese tipo.
+            faltan.append(f"falta confirmar que es «{nombre}» (el tipo se eligió a mano)")
+        resultado["bloqueo"] = _bloqueo("pendientes", f"Todavía {' y '.join(faltan)}.")
     elif archivo["mime"] not in etiquetado.MIMES:
         resultado["bloqueo"] = _bloqueo("formato", "Su formato no sirve como documento de ejemplo.")
     elif not foto:

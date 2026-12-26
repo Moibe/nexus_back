@@ -310,6 +310,11 @@ try:
     r = c.post(f"/expedientes/{exp}/documentos/{d_reclas}/tipo", json={"tenant": org, "tipo": poder}, headers=cab(adm))
     rev("(una persona le cambia el tipo: se vuelve a leer con el elegido)", r.status_code == 200 and r.json()["confirmado"] is False, r.text)
     j = situacion(adm, org, d_reclas).json()
+    rev("todavía no se puede: el tipo se eligió a mano y falta confirmar que sí es (NEX-676)", j["puede"] is False and j["bloqueo"]["codigo"] == "pendientes"
+        and "Poder notarial" in j["bloqueo"]["mensaje"] and registrar(adm, org, d_reclas).status_code == 409, j)
+    r = c.post(f"/expedientes/{exp}/documentos/{d_reclas}/tipo", json={"tenant": org, "tipo": poder}, headers=cab(adm))
+    rev("(una persona confirma, ya leído, que sí es de ese tipo)", r.status_code == 200 and r.json()["confirmado"] is True, r.text)
+    j = situacion(adm, org, d_reclas).json()
     rev("se puede, es del tipo ELEGIDO y dice que se reclasificó y de cuál venía", j["puede"] is True and j["tipoDocumental"]["id"] == poder
         and j["resumen"]["reclasificado"] is True and j["resumen"]["antes"] == "Acta constitutiva", j)
     r = registrar(adm, org, d_reclas)
