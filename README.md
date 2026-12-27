@@ -2267,7 +2267,7 @@ nada**: se calcula al leer, así que sacar uno de los dos quita la marca sola.
 | `POST /expedientes/` `{tenant, nombre}` | crea un expediente vacío (201). No tiene tipo (desde el 2026-10-29) ni grupo (desde el 2026-11-06: si el cuerpo trae `grupoId`, se ignora) | `roles.PUEDEN_ORGANIZAR` |
 | `PUT /expedientes/{id}/documentos/{documento_id}?tenant=` | mete un documento; idempotente (`agregado: false` si ya estaba) | ídem |
 | `DELETE /expedientes/{id}/documentos/{documento_id}?tenant=` | lo saca; el documento NO se borra y, si era su último expediente, vuelve al void | ídem |
-| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo`, `sin_clasificador` o `no_clasificado`, este último con su `motivo`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
+| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo` (con `motivo` si el clasificador sí reconoció un tipo y la comprobación del documento se lo quitó), `sin_clasificador` o `no_clasificado`, este último con su `motivo`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
 
 **«No se pudo leer» también al clasificar (NEX-664 y NEX-665, 2026-12-16; migración `0039`).** Cada documento del expediente trae `verificacion`, y
 `no_se_pudo_leer` quiere decir que se intentó procesar y no quedó ningún dato. Hasta ese día solo lo decía una EXTRACCIÓN fallida: si fallaba la
@@ -2304,6 +2304,20 @@ de hoy (corregido el subtotal mal leído, el total deja de pedir revisión). Tre
 **«Está bien» resuelve el campo pero su `alerta` sigue** mientras el valor sea imposible (corregirlo a uno posible la quita), y **no dice que un
 documento sea falso**: pide que una persona lo mire. Pruebas: `verificar_validaciones.py` (las reglas) y `verificar_datos_invalidos.py` (de punta a punta).
 
+**Un archivo que dice que es una muestra o una prueba queda sin tipo (2026-12-27; sin migración).** Una hoja con los renglones de un INE, un retrato dibujado y el
+letrero «DOCUMENTO DE PRUEBA - SIN VALIDEZ OFICIAL» se clasificaba como INE. Ahora, cuando el clasificador reconoce un tipo, además de comprobar que el archivo no sea una
+hoja que transcribe sus datos (0041) se busca si él mismo avisa que es una muestra, un ejemplo, un espécimen o una prueba, o que no tiene validez, en un letrero, un sello, una
+marca de agua o una nota. Si lo dice, queda sin tipo, con el que se había reconocido como el más cercano y el motivo «El propio archivo dice que es una muestra o una
+prueba, o que no tiene validez.» (`clasificacion.motivo`; en `/ia/clasificar`, `motivo`).
+
+- **No cuentan** los avisos normales de un documento o de su copia: «copia sin valor», «solo para trámite de…», «no es válido sin firma», «no es una factura», «sin validez
+  fiscal», «cancelado», «borrador»; ni los nombres propios («Municipio Ejemplo»), ni lo que el documento dice de otras cosas (una muestra de laboratorio, un periodo de prueba).
+- **También en los tipos con ejemplos de referencia activos**: un ejemplar de muestra tiene el formato del documento. Y si el tipo lo elige una persona, no se lo quita: queda
+  como motivo para quien revise (`verificacion.tipoAMano.motivo`).
+- **No es retroactivo, y nunca frena la carga**: si no se puede saber, queda lo que dijo el clasificador. El texto del aviso no se guarda. `COMPROBAR_DOCUMENTO=0` lo apaga.
+- **Si se cambia la pregunta, hay que volver a medirla.** Cómo se midió y qué confundía están en la cabecera de `servicios/comprobar_documento.py`. Prueba:
+  `verificar_comprobar_documento.py`.
+
 **Un tipo elegido a mano también pide revisión (NEX-676, 2026-12-25; sin migración).** Si el clasificador no reconocía un documento y una persona le ponía el
 tipo en «Detalle», el documento quedaba como bueno en cuanto sus campos traían valor: nadie decía que el tipo no lo había dicho el clasificador. Ahora un
 documento que se leyó con un tipo que el clasificador NO había dicho queda «En duda» aunque no le quede ningún campo por revisar, y `verificacion` trae
@@ -2314,7 +2328,7 @@ documento que se leyó con un tipo que el clasificador NO había dicho queda «E
 | `pendiente` | nadie ha confirmado que sí es de ese tipo. Con el documento ya marcado como verificado se queda en `true`: manda `estado` |
 | `elegidoEn`, `elegidoPor`, `elegidoPorNombre` | quién lo eligió y cuándo |
 | `clasificador` | lo que se había reconocido: `{tipoNombre, confianza, tipoBorrado}`, con `tipoNombre` nulo si ninguno; `null` si nunca se pudo clasificar |
-| `motivo` | por qué dudar, si la comprobación del documento encontró algo («Parece una hoja que solo transcribe los datos de un «X»…», «No parece un «X».») |
+| `motivo` | por qué dudar, si la comprobación del documento encontró algo («Parece una hoja que solo transcribe los datos de un «X»…», «El propio archivo dice que es una muestra o una prueba…», «No parece un «X».») |
 | `confirmadoEn`, `confirmadoPor`, `confirmadoPorNombre` | quién confirmó que sí es, y cuándo |
 
 - **Se resuelve** diciendo otra vez que es de ese tipo (`POST …/documentos/{id}/tipo` con el que ya tiene, sin costo) o con «Marcar como verificado».
@@ -2347,8 +2361,8 @@ una hoja con los datos de un pasaporte podía pasar por pasaporte. Ahora, al lee
   entonces: cada lectura guarda con cuál se comparó. `GET /tipos-documentales/{id}/formato` devuelve el umbral, los ejemplos y el **registro de cambios** (quién,
   cuándo, de cuánto a cuánto; también encender o apagar «Ejemplo documental»), que sale de la bitácora: `DOCUMENT_TYPE_FORMAT_THRESHOLD_CHANGED` y
   `DOCUMENT_TYPE_EXAMPLES_SWITCHED`.
-- **Con ejemplos activos ya no se hace la otra comprobación** (`comprobar_documento.revisar`, «¿es una hoja que transcribe?»): decide el formato, y la hoja conserva
-  su tipo y sus datos «En duda» en vez de quedarse sin tipo. En los tipos sin ejemplos, esa comprobación sigue igual.
+- **Con ejemplos activos ya no se pregunta si es una hoja que transcribe** (`comprobar_documento.revisar`): decide el formato, y la hoja conserva su tipo y sus datos
+  «En duda» en vez de quedarse sin tipo. Los letreros de muestra o prueba sí se buscan. En los tipos sin ejemplos, esa comprobación sigue igual.
 - **Un tipo que junta muchos formatos** (comprobantes de domicilio, facturas) necesita un ejemplo de cada uno: basta parecerse a uno, pero lo que no se parezca a
   ninguno queda «En duda». Se comparan hasta 24 ejemplos, los más recientes.
 - **No es retroactivo, y nunca frena la carga**: si no se pudo comparar, el documento se procesa y dice «Formato sin verificar». `VERIFICAR_FORMATO=0` lo apaga.

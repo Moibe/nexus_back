@@ -104,7 +104,7 @@ _n = 0
 
 
 def archivo(**marcas) -> bytes:
-    """Un archivo distinto cada vez, con marcas `#TIPO=`, `#CONF=`, `#LEIDO=`, `#CLASE=` y `#FORMA=`."""
+    """Un archivo distinto cada vez, con marcas `#TIPO=`, `#CONF=`, `#LEIDO=`, `#CLASE=`, `#AVISO=` y `#FORMA=`."""
     global _n
     _n += 1
     return PDF + f"%{_n}\n".encode() + b"".join(f"#{k.upper()}={v}\n".encode() for k, v in marcas.items() if v is not None)
@@ -136,7 +136,7 @@ def cambiar(bearer: str, tenant: str, tid: str, datos: dict, revision: int | Non
 
 
 # ── El clasificador, la extracción y Gemini, de mentiras. Se cuentan las llamadas.
-llamadas = {"extraer": 0, "clasificar": 0, "transcribe": 0, "formato": 0}
+llamadas = {"extraer": 0, "clasificar": 0, "transcribe": 0, "letrero": 0, "formato": 0}
 FALLA: dict[str, object] = {"extraer": False, "formato": None}
 ultima: dict = {}
 
@@ -166,6 +166,10 @@ async def _clasificar_falso(contenido: bytes, mime_type: str, tenant: str) -> di
 
 
 async def _transcribe_falso(contenido, mime, prompt, esquema, que, fallo, no_disponible, max_tokens=0):
+    if "avisos" in esquema["properties"]:
+        llamadas["letrero"] += 1
+        texto = _marca(contenido, b"#AVISO=")
+        return json.dumps({"avisos": [{"texto": texto, "clase": comprobar_documento.ES_MUESTRA}] if texto else []}, ensure_ascii=False), "STOP"
     llamadas["transcribe"] += 1
     return json.dumps({"clase": _marca(contenido, b"#CLASE=") or comprobar_documento.EL_DOCUMENTO}, ensure_ascii=False), "STOP"
 
@@ -272,7 +276,7 @@ try:
     rev("el documento queda «Procesado» y con el formato verificado", v["estado"] == "sin_pendientes" and {k: v["formato"][k] for k in esperado} == esperado and v["formato"]["pendiente"] is False, v)
     rev("no se cuela nada interno", set(v["formato"]) == {*esperado, "pendiente", "confirmadoEn", "confirmadoPor", "confirmadoPorNombre"}, v["formato"])
     rev("se comparó una vez, con el ejemplo primero y el documento al último", llamadas["formato"] == 1 and ultima["formas"] == ["credencial", "credencial"] and ultima["nombre"] == "INE", (llamadas, ultima))
-    rev("con ejemplos activos ya no se pregunta si es una hoja que transcribe", llamadas["transcribe"] == 0, llamadas)
+    rev("con ejemplos activos ya no se pregunta si es una hoja que transcribe, solo si trae letreros", llamadas["transcribe"] == 0 and llamadas["letrero"] == 1, llamadas)
 
     titulo("2 · CA-2: los mismos campos con otro formato")
     h = subir(ana, org, exp, "hoja-con-datos.pdf", tipo=ine, forma="hoja", clase=comprobar_documento.TRANSCRIPCION)
@@ -339,6 +343,14 @@ try:
     rev("no se gastó en comparar, y sí se preguntó si era una hoja que transcribe", llamadas["formato"] == antes["formato"] and llamadas["transcribe"] == antes["transcribe"] + 2, llamadas)
     s = subir(ana, org, exp, "hoja-de-recibo.pdf", tipo=sin, clase=comprobar_documento.TRANSCRIPCION)
     rev("una hoja con los datos de un tipo sin ejemplos sigue quedando sin tipo", s["clasificacion"]["estado"] == "sin_tipo" and "transcribe" in s["clasificacion"]["motivo"], s)
+
+    # Un ejemplar de muestra tiene el formato del documento: la comparación no lo detiene, lo que dice el propio archivo sí.
+    aparte = c.post("/expedientes/", json={"tenant": org, "nombre": "Muestras"}, headers=cab(adm)).json()["id"]
+    antes = dict(llamadas)
+    s = subir(ana, org, aparte, "ine-muestra.pdf", tipo=ine, forma="credencial", aviso="MUESTRA")
+    rev("con ejemplos activos y el mismo formato, si dice que es una muestra queda sin tipo, sin leer ni comparar", s["clasificacion"]["estado"] == "sin_tipo"
+        and s["clasificacion"]["motivo"] == "El propio archivo dice que es una muestra o una prueba, o que no tiene validez." and s["extraccion"]["estado"] == "sin_tipo"
+        and llamadas["extraer"] == antes["extraer"] and llamadas["formato"] == antes["formato"] and llamadas["transcribe"] == antes["transcribe"], (s, llamadas))
 
     titulo("6 · CA-4: el umbral")
     r = registro(adm, org, ine)

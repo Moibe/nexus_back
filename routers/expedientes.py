@@ -734,9 +734,9 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
     """Clasifica el archivo recién subido y anota lo que dijo el clasificador: esa clasificación es lo que dice de qué tipo es el documento. Devuelve
     `clasificacion`; NUNCA levanta: el archivo ya está subido y esto es una consecuencia, así que cualquier falla (sin clasificador, Document AI caído
     o lento, la base) solo deja el documento sin tipo y se dice en `estado`: `clasificado`, `sin_tipo` (el clasificador dijo que no es ninguno de los
-    tipos), `sin_clasificador` (la organización todavía no tiene ningún tipo documental activo) o `no_clasificado` (se intentó y no se pudo, o esta
-    instalación no tiene base; si se intentó trae `motivo`, que además queda guardado: NEX-664, 0039). Desde el 2026-11-05 no mete el documento a
-    ningún lado (ya no hay expedientes virtuales)."""
+    tipos o, si trae `motivo`, la comprobación del documento le quitó el que había reconocido), `sin_clasificador` (la organización todavía no tiene
+    ningún tipo documental activo) o `no_clasificado` (se intentó y no se pudo, o esta instalación no tiene base; si se intentó trae `motivo`, que además
+    queda guardado: NEX-664, 0039). Desde el 2026-11-05 no mete el documento a ningún lado (ya no hay expedientes virtuales)."""
     def resultado(estado: str, tipo: dict | None = None, confianza: float | None = None) -> dict:
         return {"estado": estado, "tipo": tipo, "confianza": confianza}
 
@@ -761,7 +761,8 @@ async def _clasificar_al_subir(actor: aislamiento.Actor, tenant: str, documento:
     except Exception as exc:  # noqa: BLE001
         logger.exception("No se pudo clasificar al subir el documento %s", documento["id"])
         return await no_clasificado(ia_router.motivo_de_lectura(exc, contenido, documento["mime"]))
-    # ¿Es el documento, o una hoja que solo transcribe sus datos? (2026-12-21). Nunca levanta: si no se puede saber, queda lo que dijo el clasificador.
+    # ¿Es el documento, una hoja que solo transcribe sus datos (2026-12-21) o algo que dice ser una muestra o una prueba (2026-12-27)? Nunca levanta: si no
+    # se puede saber, queda lo que dijo el clasificador.
     respuesta = await comprobar_documento.revisar(respuesta, contenido, documento["mime"], tenant)
     try:
         anotado = await run_in_threadpool(

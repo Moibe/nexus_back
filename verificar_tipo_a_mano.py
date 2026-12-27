@@ -118,7 +118,7 @@ def tipo_documental(bearer: str, tenant: str, nombre: str, procesador: str, desc
 
 
 # ── El clasificador, la extracción y Gemini, de mentiras: leen las marcas del archivo. Se cuentan las llamadas.
-llamadas = {"extraer": 0, "clasificar": 0, "gemini": 0}
+llamadas = {"extraer": 0, "clasificar": 0, "gemini": 0, "letrero": 0}
 FALLA: dict[str, bool] = {"clasificar": False, "extraer": False, "gemini": False}
 PDF = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
 
@@ -150,9 +150,13 @@ async def _clasificar_falso(contenido: bytes, mime_type: str, tenant: str) -> di
 
 
 async def _preguntar_falso(contenido, mime, prompt, esquema, que, fallo, no_disponible, max_tokens=0):
-    llamadas["gemini"] += 1
+    letrero = "avisos" in esquema["properties"]
+    llamadas["letrero" if letrero else "gemini"] += 1
     if FALLA["gemini"]:
         raise ErrorUbicar("no contesta", 502)
+    if letrero:
+        texto = _marca(contenido, b"#AVISO=")
+        return json.dumps({"avisos": [{"texto": texto, "clase": comprobar_documento.ES_MUESTRA}] if texto else []}, ensure_ascii=False), "STOP"
     return json.dumps({"clase": _marca(contenido, b"#CLASE=") or comprobar_documento.EL_DOCUMENTO}, ensure_ascii=False), "STOP"
 
 
@@ -160,15 +164,16 @@ ia._procesar = _procesar_falso  # type: ignore[assignment]
 ia._estructura_de = _estructura_falsa  # type: ignore[assignment]
 ia.clasificar_documento = _clasificar_falso  # type: ignore[assignment]
 comprobar_documento._preguntar = _preguntar_falso  # type: ignore[assignment]
+comprobar_documento.PAUSAS_REINTENTO_S = (0.0, 0.0)
 
 T, OTRA = comprobar_documento.TRANSCRIPCION, comprobar_documento.OTRA_COSA
 _n = 0
 
 
-def archivo(tipo: str | None = None, conf: float | None = None, clase: str | None = None, leido: float | None = None) -> bytes:
+def archivo(tipo: str | None = None, conf: float | None = None, clase: str | None = None, leido: float | None = None, aviso: str | None = None) -> bytes:
     global _n
     _n += 1
-    marcas = {"TIPO": tipo, "CONF": conf, "CLASE": clase, "LEIDO": leido}
+    marcas = {"TIPO": tipo, "CONF": conf, "CLASE": clase, "LEIDO": leido, "AVISO": aviso}
     return PDF + f"%{_n}\n".encode() + b"".join(f"#{k}={v}\n".encode() for k, v in marcas.items() if v is not None)
 
 
@@ -356,6 +361,11 @@ try:
     ajeno = subir(adm, org, exp, "recibo.pdf", clase=OTRA)["documento"]["id"]
     elegir(adm, org, exp, ajeno, ine)
     rev("otra cosa: «No parece un «INE2».»", de(adm, org, exp, ajeno)["verificacion"]["tipoAMano"]["motivo"] == "No parece un «INE2».", de(adm, org, exp, ajeno)["verificacion"])
+    prueba = subir(adm, org, exp, "de-prueba.pdf", aviso="DOCUMENTO DE PRUEBA - SIN VALIDEZ OFICIAL")["documento"]["id"]
+    j = elegir(adm, org, exp, prueba, ine).json()
+    v = de(adm, org, exp, prueba)["verificacion"]
+    rev("si el propio archivo dice que es una prueba: tampoco le quita el tipo, y lo dice", j["extraccion"]["estado"] == "extraido" and v["estado"] == "requiere_verificacion"
+        and v["tipoAMano"]["motivo"] == "El propio archivo dice que es una muestra o una prueba, o que no tiene validez.", v)
     # La clasificación ya había dicho que era una hoja con los datos de un Pasaporte: al elegir ese tipo no se pregunta dos veces y se dice lo mismo.
     transcrita = subir(adm, org, exp, "ot.pdf", tipo=pas, clase=T)
     tr = transcrita["documento"]["id"]

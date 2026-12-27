@@ -347,7 +347,8 @@ async def _guardar_extraccion(tenant, documento, tipo, procesador, version, inic
         "(«No se pudo leer»). Ya no mete el documento a ningún lado: "
         "desde el 2026-11-05 no hay expedientes virtuales. "
         "Desde el 2026-12-21, cuando el clasificador reconoce un tipo se comprueba que el archivo sea el documento y no una hoja que solo "
-        "transcribe sus datos (por ejemplo, el PDF del «Registro de OT» de un pasaporte). Si es una hoja, la respuesta es `categoria: \"otro\"`, "
+        "transcribe sus datos (por ejemplo, el PDF del «Registro de OT» de un pasaporte); desde el 2026-12-27, tampoco un archivo que dice de sí mismo que es "
+        "una muestra o una prueba, o que no tiene validez. Si es una de las dos cosas, la respuesta es `categoria: \"otro\"`, "
         "`confianza: null`, el tipo reconocido va primero en `alternativas` y `motivo` dice por qué (un texto que se puede mostrar). Si la "
         "comprobación no se puede hacer, queda lo que dijo el clasificador. "
         "`metadatosArchivo` (NEX-681): cuándo se creó y se modificó el archivo y con qué programa, según él mismo; lo mismo que `_metadata.archivo` en "
@@ -399,7 +400,8 @@ async def clasificar(
                 logger.exception("No se pudo anotar que el documento %s no se pudo leer", documento)
         raise _fallar(exc, "No se pudo clasificar el documento.") from exc
 
-    # ¿Es el documento, o una hoja que solo transcribe sus datos? (2026-12-21). Nunca levanta: si no se puede saber, queda lo que dijo el clasificador.
+    # ¿Es el documento, una hoja que solo transcribe sus datos (2026-12-21) o algo que dice ser una muestra o una prueba (2026-12-27)? Nunca levanta: si no
+    # se puede saber, queda lo que dijo el clasificador.
     respuesta = await comprobar_documento.revisar(respuesta, contenido, archivo.content_type or "", tenant)
 
     if documento.strip():
