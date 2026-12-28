@@ -395,7 +395,7 @@ try:
     detalle_e1 = ver(a_admin, org_a, e1).json()
     rev("el detalle trae `duplicados` y NO trae `expedientesVirtuales` ni la marca vieja `duplicadoEn`", detalle_e1["duplicados"] == [] and "expedientesVirtuales" not in detalle_e1 and "duplicadoEn" not in json.dumps(detalle_e1), str(sorted(detalle_e1)))
     rev("cada documento trae `tipoDocumental` y `duplicado: false` (aquí ninguno está clasificado, así que ninguno es duplicado de nada)", bool(detalle_e1["documentos"]) and all(d["duplicado"] is False and d["tipoDocumental"] is None for d in detalle_e1["documentos"]), str(detalle_e1["documentos"][:1]))
-    rev("lo que devuelve meter un documento es `{agregado, expediente}`: ya sin `expedientesVirtuales`", sorted(meter(a_admin, org_a, e1, d1).json()) == ["agregado", "expediente"] and "expedientesVirtuales" not in meter(a_admin, org_a, e1, d1).json()["expediente"])
+    rev("lo que devuelve meter un documento es `{agregado, expediente, verificacionAlCargar}`: ya sin `expedientesVirtuales`", sorted(meter(a_admin, org_a, e1, d1).json()) == ["agregado", "expediente", "verificacionAlCargar"] and "expedientesVirtuales" not in meter(a_admin, org_a, e1, d1).json()["expediente"])
     creado_e1 = [x for x in auditoria("CASE_CREATED") if x.get("expedienteId") == e1]
     rev("`CASE_CREATED` ya no anota tipo", len(creado_e1) == 1 and "tipoId" not in creado_e1[0], str(creado_e1))
     rev("ni grupo (`grupoId`, `grupoNombre`)", len(creado_e1) == 1 and "grupoId" not in creado_e1[0] and "grupoNombre" not in creado_e1[0], str(creado_e1))
@@ -540,8 +540,8 @@ try:
     # y la respuesta lo dice. El clasificador de verdad (con tipo y confianza, Document AI falseado) se prueba más abajo, en la sección 21 (solo con `--sql`).
     clasificacion = r.json().get("clasificacion") if r.status_code == 201 else None
     esperado = {"estado": "sin_clasificador", "tipo": None, "confianza": None}
-    rev(f"la respuesta dice que no se clasificó (`{esperado['estado']}`) y trae solo lo del contrato: `{{agregado, documento, clasificacion, extraccion}}`, sin virtuales",
-        clasificacion == esperado and sorted(r.json()) == ["agregado", "clasificacion", "documento", "extraccion"], str(sorted(r.json())))
+    rev(f"la respuesta dice que no se clasificó (`{esperado['estado']}`) y trae solo lo del contrato: `{{agregado, documento, clasificacion, extraccion, verificacionAlCargar}}`, sin virtuales",
+        clasificacion == esperado and sorted(r.json()) == ["agregado", "clasificacion", "documento", "extraccion", "verificacionAlCargar"], str(sorted(r.json())))
     rev("sin tipo reconocido no hay con qué extraer: `extraccion.estado` es `sin_tipo`", r.json().get("extraccion") == {"estado": "sin_tipo"}, str(r.json().get("extraccion")))
     rev("queda EN ese expediente y en ningún otro, en la misma llamada", ids_docs_de(a_admin, org_a, destino) == [nuevo.get("id")] and ids_docs_de(a_admin, org_a, vecino) == [])
     en_lista = [d for d in docs(a_admin, org_a).json()["documentos"] if d["id"] == nuevo.get("id")]
@@ -701,7 +701,7 @@ try:
         j = r.json() if r.status_code == 201 else {}
         rev("un archivo que el clasificador reconoce como INE con 92.5 %: 201 y `clasificacion` dice el estado, el tipo y la confianza",
             r.status_code == 201 and j["clasificacion"] == {"estado": "clasificado", "tipo": {"id": td_ine, "nombre": "INE"}, "confianza": 92.5}, r.text[:300])
-        rev("la respuesta es solo `{agregado, documento, clasificacion, extraccion}`: ya no trae `expedientesVirtuales`", sorted(j) == ["agregado", "clasificacion", "documento", "extraccion"], str(sorted(j)))
+        rev("la respuesta es solo `{agregado, documento, clasificacion, extraccion, verificacionAlCargar}`: ya no trae `expedientesVirtuales`", sorted(j) == ["agregado", "clasificacion", "documento", "extraccion", "verificacionAlCargar"], str(sorted(j)))
         tipo_pia = tipo_de(pia, j["documento"]["id"])
         rev("el expediente ya enseña el documento CON su tipo documental (el que dijo el clasificador) y la confianza", tipo_pia is not None and tipo_pia["id"] == td_ine and tipo_pia["confianza"] == 92.5, str(tipo_pia))
         rev("al clasificador solo se le mandaron los bytes del archivo, una vez", LLAMADAS == [len(pdf(170))], str(LLAMADAS))
@@ -763,8 +763,8 @@ try:
         reconoce(td_ine, 91)
         r = clasificar_por_api(marta_ine, 190)
         tipo_marta = tipo_de(marta, marta_ine)
-        rev("la respuesta de `/ia/clasificar` es la misma de siempre y la clasificación queda guardada: el expediente enseña el documento con su tipo y su confianza",
-            r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(td_ine), "confianza": 91} and tipo_marta is not None and tipo_marta["id"] == td_ine and tipo_marta["confianza"] == 91.0, r.text[:200])
+        rev("la respuesta de `/ia/clasificar` es la de siempre, con los metadatos del archivo (NEX-681), y la clasificación queda guardada: el expediente enseña el documento con su tipo y su confianza",
+            r.status_code == 200 and r.json() == {"categoria": normalizar_nombre(td_ine), "confianza": 91, "metadatosArchivo": None} and tipo_marta is not None and tipo_marta["id"] == td_ine and tipo_marta["confianza"] == 91.0, r.text[:200])
         reconoce(td_acta, 77)
         r = clasificar_por_api(marta_void, 192)
         rev("un documento que no está en ningún expediente se clasifica sin error, y su tipo queda guardado", r.status_code == 200

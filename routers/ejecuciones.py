@@ -46,6 +46,7 @@ _MENSAJES_NO_EXISTE = {
     "expediente": "Ese expediente no existe.",
     "proceso": "Ese proceso no existe.",
     "ejecucion": "Esa ejecución no existe.",
+    "documento": "Ese documento no está en el expediente.",
 }
 
 
@@ -57,6 +58,9 @@ class NuevaEjecucion(BaseModel):
     resultado: dict = Field(..., description="Con qué palabra terminó: `{caso: si|no|sin|alerta, texto}`; el texto tiene que ser el que el proceso tiene para ese caso")
     valoresFinales: list[dict] = Field(default_factory=list, description="La lista de valores finales que entregó, uno por cada nodo «Valor final» del proceso")
     detalle: dict = Field(..., description="La foto de cómo salió cada regla y de qué documentos y campos se tomó cada dato")
+    documentoId: str | None = Field(
+        None, description="Historia B (NEX-678): el documento del expediente que esta ejecución VERIFICA (la que corre sola al cargarlo, o su reintento). Sin él, es una ejecución de las de siempre"
+    )
 
 
 class NuevaDecision(BaseModel):
@@ -93,18 +97,25 @@ def _sin_base(exc: ejecuciones.SinBase) -> HTTPException:
         "con sus campos), `documentos` (por cada tipo: los documentos del EXPEDIENTE completo que lo cubren y, si es uno solo, sus valores VIGENTES por el "
         "nombre del campo en la biblioteca) y `duplicados` (los tipos que el proceso usa y el expediente trae repetidos: con alguno, la ejecución no debe "
         "seguir). Un proceso corre sobre cualquier expediente de la organización. 404 con `codigo` si no existe el expediente (`expediente_no_existe`) o el "
-        "proceso (`proceso_no_existe`); 409 con `codigo` si el proceso no se puede ejecutar: `proceso_inactivo`, `sin_resultado`, `resultado_sin_regla`, `sin_tipos` o `tipos_no_activos`."
+        "proceso (`proceso_no_existe`); 409 con `codigo` si el proceso no se puede ejecutar: `proceso_inactivo`, `sin_resultado`, `resultado_sin_regla`, `sin_tipos` o `tipos_no_activos`. "
+        "Con `documento` (historia B, NEX-678) se prepara la VERIFICACIÓN de ese documento del expediente: de su tipo documental se usa ESE documento (otros del "
+        "mismo tipo no cuentan como repetidos) y la respuesta lo trae en `documento` (`{id, nombre, tipoId}`). Entonces `proceso` es opcional: sin él se usa el "
+        "que el tipo documental del documento tiene como verificación al cargar. 404 `documento_no_existe` si no está en el expediente; 409 `sin_verificacion` "
+        "(su tipo no tiene una), `verificacion_sin_proceso` (el proceso configurado ya no existe) o `documento_fuera` (el proceso no usa el tipo del documento)."
     ),
 )
 def preparar(
     tenant: str = Query(..., description="La organización"),
     expediente: str = Query(..., description="El expediente sobre el que se va a correr (el completo)"),
-    proceso: str = Query(..., description="El proceso que se va a correr"),
+    proceso: str | None = Query(None, description="El proceso que se va a correr. Solo se puede omitir cuando viene `documento`"),
+    documento: str | None = Query(None, description="El documento del expediente que se va a verificar (historia B)"),
     authorization: str | None = Header(default=None),
 ):
     aislamiento.exigir_organizar(authorization, tenant, "ejecucion")
+    if proceso is None and documento is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Falta el proceso que se va a ejecutar.")
     try:
-        return ejecuciones.preparar(tenant, expediente, proceso)
+        return ejecuciones.preparar(tenant, expediente, proceso, documento)
     except ejecuciones.NoEncontrado as exc:
         raise _no_existe(exc) from exc
     except ejecuciones.NoSePuedeEjecutar as exc:
@@ -122,7 +133,8 @@ def preparar(
     summary="Guardar una ejecución en el historial",
     description=(
         "Guarda lo que salió de correr la lógica del lienzo con los datos que entregó `/ejecuciones/preparar`: `{tenant, expedienteId, procesoId, procesoRevision, "
-        "resultado, valoresFinales, detalle}`. Los nombres y el dibujo del proceso los toma el servidor, no la petición. 400 si algo no cuadra con el proceso "
+        "resultado, valoresFinales, detalle}` y, si es la verificación de un documento (historia B), su `documentoId` (tiene que estar en ese expediente). "
+        "Los nombres y el dibujo del proceso los toma el servidor, no la petición. 400 si algo no cuadra con el proceso "
         "(una palabra del resultado que no es la suya, un valor final que no es de él); 404 `expediente_no_existe` o `proceso_no_existe`; 409 `proceso_cambio` si "
         "el proceso se guardó otra vez desde que se preparó (hay que volver a ejecutar). Es historial: una vez guardada no se edita ni se borra."
     ),
@@ -155,6 +167,7 @@ def guardar(entrada: NuevaEjecucion, authorization: str | None = Header(default=
         expedienteId=ejecucion["expediente"]["id"],
         caso=ejecucion["resultado"]["caso"],
         resultado=ejecucion["resultado"]["texto"],
+        **({"documentoId": ejecucion["documento"]["id"]} if ejecucion.get("documento") else {}),
     )
     return ejecucion
 

@@ -37,6 +37,7 @@ class Credencial(BaseModel):
     secreto: str | None = Field(None, description="La credencial; al editar, vacía o ausente conserva la que había, salvo que `urlBase` cambie de servidor")
     urlToken: str | None = Field(None, description="Solo oauth2: a dónde se le pide el token (https://…/oauth/token)")
     permisos: str | None = Field(None, description="Solo oauth2: los permisos (scopes) que se piden, separados por espacios")
+    vence: str | None = Field(None, description="Hasta qué día sirve la credencial (AAAA-MM-DD; NEX-679). Al editar, no mandarla conserva la guardada; vacía, la quita")
 
 
 class Alta(BaseModel):
@@ -45,7 +46,8 @@ class Alta(BaseModel):
     descripcion: str | None = None
     urlBase: str | None = Field(None, description="Vacía: la que declara la especificación")
     spec: str
-    operaciones: list[str] = Field(..., description="Los id de las operaciones GET que se exponen")
+    operaciones: list[str] = Field(..., description="Los id de las operaciones que se exponen")
+    postAutorizadas: list[str] = Field(default_factory=list, description="De ellas, las POST que quien administra autoriza como operación de consulta (NEX-680): sin eso, una POST no se expone")
     auth: Credencial = Field(default_factory=Credencial)
 
 
@@ -56,6 +58,7 @@ class Edicion(BaseModel):
     urlBase: str | None = None
     spec: str | None = None
     operaciones: list[str] | None = None
+    postAutorizadas: list[str] | None = Field(None, description="Las operaciones POST que se autorizan en este cambio; las que el conector ya exponía no hay que repetirlas")
     auth: Credencial | None = None
 
 
@@ -114,14 +117,26 @@ def listar(tenant: str = Query(...), authorization: str | None = Header(default=
 
 @router.post("/analizar", summary="Analizar una especificación OpenAPI sin guardar nada")
 def analizar(datos: Analisis, authorization: str | None = Header(default=None)):
-    """Devuelve las operaciones GET con sus parámetros y la URL base que declara. Con `url`, el servidor la descarga (detrás de la guarda contra
-    SSRF) y además devuelve el texto en `spec`, para guardarlo con el conector."""
+    """Devuelve las operaciones GET y POST con sus parámetros (cada una dice su `metodo`; las POST, además, la forma de su `cuerpo`) y la URL base que
+    declara. Con `url`, el servidor la descarga (detrás de la guarda contra SSRF) y además devuelve el texto en `spec`, para guardarlo con el conector."""
     aislamiento.exigir_administrar(authorization, datos.tenant, "conector")
     try:
         if (datos.url or "").strip():
             texto = servicio.descargar_spec(datos.tenant, datos.url)
             return {**servicio.analizar_spec(texto), "spec": texto}
         return servicio.analizar_spec(datos.spec or "")
+    except Exception as exc:  # noqa: BLE001
+        raise _error(exc) from exc
+
+
+# `/avisos` va ANTES de `/{identificador}`: si no, «avisos» se tomaría por el id de un conector.
+@router.get("/avisos", summary="Los conectores cuya credencial está por vencer o ya venció")
+def avisos(tenant: str = Query(...), authorization: str | None = Header(default=None)):
+    """NEX-679: `{porVencer: [{id, nombre, fecha, dias, estado}], diasDeAviso}`. Solo los conectores con fecha de vencimiento a la que le faltan
+    `diasDeAviso` días o menos (`por_vencer`) o que ya pasó (`vencida`), primero el que vence antes. Es de quien administra, como todo lo del conector."""
+    aislamiento.exigir_administrar(authorization, tenant, "conector")
+    try:
+        return {"porVencer": servicio.por_vencer(tenant), "diasDeAviso": servicio.DIAS_DE_AVISO}
     except Exception as exc:  # noqa: BLE001
         raise _error(exc) from exc
 
@@ -144,8 +159,9 @@ def crear(datos: Alta, response: Response, authorization: str | None = Header(de
         conector = servicio.crear(datos.tenant, actor.guid, datos.model_dump())
     except Exception as exc:  # noqa: BLE001
         raise _error(exc) from exc
+    autorizadas = [o["id"] for o in conector["operaciones"] if o.get("metodo") == "POST"]
     _anotar(auditoria.CONNECTOR_CREATED, actor, datos.tenant, conector=conector["id"], nombre=conector["nombre"],
-            operaciones=len(conector["operaciones"]), autenticacion=conector["auth"]["tipo"])
+            operaciones=len(conector["operaciones"]), autenticacion=conector["auth"]["tipo"], **({"postAutorizadas": autorizadas} if autorizadas else {}))
     response.headers["Cache-Control"] = "no-store"
     return conector
 
@@ -155,13 +171,15 @@ def editar(identificador: str, datos: Edicion, authorization: str | None = Heade
     actor = aislamiento.exigir_administrar(authorization, datos.tenant, "conector")
     cambios = {k: v for k, v in datos.model_dump(exclude_unset=True).items() if k != "tenant"}
     try:
-        conector, campos = servicio.actualizar(datos.tenant, actor.guid, identificador, cambios)
+        conector, campos, autorizadas = servicio.actualizar(datos.tenant, actor.guid, identificador, cambios)
     except servicio.NoEncontrado as exc:
         raise _no_existe(actor, datos.tenant, identificador) from exc
     except Exception as exc:  # noqa: BLE001
         raise _error(exc) from exc
     if campos:
-        _anotar(auditoria.CONNECTOR_UPDATED, actor, datos.tenant, conector=identificador, nombre=conector["nombre"], campos=campos)
+        # NEX-680: autorizar una operación POST como consulta queda dicho en la bitácora, con quién y cuáles.
+        _anotar(auditoria.CONNECTOR_UPDATED, actor, datos.tenant, conector=identificador, nombre=conector["nombre"], campos=campos,
+                **({"postAutorizadas": autorizadas} if autorizadas else {}))
     return conector
 
 
@@ -224,8 +242,9 @@ def consultar(identificador: str, datos: Prueba, authorization: str | None = Hea
 
 @router.post("/{identificador}/probar", summary="Llamar a una operación del conector y ver la respuesta")
 def probar(identificador: str, datos: Prueba, authorization: str | None = Header(default=None)):
-    """Hace el GET con los parámetros dados y la credencial guardada. Contesta 200 aunque la API haya fallado: `ok`, `estatus` y `error` lo
-    dicen (solo es error de esta ruta lo que no deja llamar: el conector no existe, la operación no está expuesta, demasiadas llamadas)."""
+    """Hace la llamada (GET, o POST con su cuerpo) con los parámetros dados y la credencial guardada. Contesta 200 aunque la API haya fallado: `ok`,
+    `estatus` y `error` lo dicen (solo es error de esta ruta lo que no deja llamar: el conector no existe, la operación no está expuesta, demasiadas
+    llamadas). El valor de un parámetro que es un archivo (NEX-680) es `{nombre, tipo, base64}`."""
     actor = aislamiento.exigir_administrar(authorization, datos.tenant, "conector")
     try:
         resultado, conector = servicio.probar(datos.tenant, identificador, datos.operacion, datos.parametros)

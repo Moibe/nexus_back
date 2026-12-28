@@ -215,6 +215,20 @@ def auditoria_registrar(evento: dict) -> None:
         )
 
 
+def auditoria_de_tipo(tenant: str, tipo_id: str, acciones: frozenset[str], tope: int) -> list[dict]:
+    """Los eventos de UN tipo documental de una organización, del más reciente al más viejo, cada uno con `porNombre`: cómo se llama hoy quien lo hizo."""
+    importacion_json.asegurar("auditoria")
+    lista = sorted(acciones)
+    with tablas.lectura() as cur:
+        cur.execute(
+            "SELECT TOP (?) e.dataJson, COALESCE(NULLIF(CONCAT_WS(N' ', NULLIF(u.firstName, N''), NULLIF(u.lastName, N''), NULLIF(u.secondLastName, N'')), N''), u.email) "
+            "FROM nexus.auditEvents e LEFT JOIN nexus.users u ON u.guid = e.userGuid "
+            f"WHERE e.tenant = ? AND e.action IN ({', '.join('?' * len(lista))}) AND JSON_VALUE(e.dataJson, '$.tipoId') = ? ORDER BY e.eventId DESC",
+            tope, tenant, *lista, tipo_id,
+        )
+        return [{**json.loads(f[0]), "porNombre": f[1]} for f in cur.fetchall()]
+
+
 def auditoria_eventos(acciones: frozenset[str] | set[str] | None = None, desde: datetime | None = None) -> list[dict]:
     """Los eventos en el orden en que se escribieron; con `acciones`, solo esas; con `desde` (UTC), solo los posteriores."""
     importacion_json.asegurar("auditoria")

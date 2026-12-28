@@ -1,17 +1,21 @@
-"""¿Una hoja que solo transcribe los datos de un documento deja de pasar por ese documento? (2026-12-21; `servicios/comprobar_documento.py`, migración 0041)
+"""¿Una hoja que solo transcribe los datos de un documento, o un archivo que dice que es una muestra o una prueba, dejan de pasar por ese documento?
+(2026-12-21 y 2026-12-27; `servicios/comprobar_documento.py`, migración 0041)
 
     .venv/Scripts/python verificar_comprobar_documento.py
     .venv/Scripts/python verificar_comprobar_documento.py --dejar     (deja vivo el contenedor para investigar)
 
 El caso: el PDF del «Registro de OT» de un pasaporte se clasificaba como Pasaporte. Corre contra el SQL Server desechable de `pruebas_sql.py`; Document AI
-y Gemini son de mentiras (el clasificador lee la marca `#TIPO=` del archivo y Gemini la marca `#CLASE=`).
+y Gemini son de mentiras (el clasificador lee la marca `#TIPO=` del archivo; Gemini, la marca `#CLASE=` y, para los letreros, las marcas `#AVISO=`).
 
 Lo que se prueba:
 
 - subir una hoja a un expediente: queda SIN tipo, con el motivo, el tipo reconocido como el más cercano, sin extraer y contando entre los que necesitan
   revisión; el motivo lo escribimos nosotros y nombra el tipo;
 - subir el documento de verdad: se clasifica y se extrae igual que siempre; «otra cosa» tampoco quita el tipo;
-- NUNCA tumba la subida: Gemini que falla, que tarda, que contesta algo que no se entiende o una clase desconocida dejan lo que dijo el clasificador;
+- NUNCA tumba la subida: Gemini que falla, que tarda, que contesta algo que no se entiende o una clase desconocida dejan lo que dijo el clasificador; si
+  Google pide esperar o un intento se queda colgado, se insiste;
+- si el propio archivo dice que es una muestra, una prueba o que no tiene validez: queda SIN tipo con ese motivo, aunque parezca el documento. No cuentan los
+  nombres propios, las copias ni las notas normales de un documento. El texto del letrero no se guarda, no se contesta ni se registra;
 - cuándo NO se pregunta: si el clasificador dijo «otro», con un formato que Gemini no lee (TIFF), con la comprobación apagada, o si la categoría no
   corresponde a ningún tipo activo;
 - la pregunta lleva el nombre y la descripción del tipo; de un PDF largo solo van sus primeras páginas;
@@ -24,6 +28,7 @@ Lo que se prueba:
 import asyncio
 import io
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -102,7 +107,7 @@ def tipo_documental(bearer: str, tenant: str, nombre: str, procesador: str, desc
 
 
 # ── Document AI de mentiras: el clasificador lee `#TIPO=<id>` (sin marca, «otro»); la extracción contesta un campo. Se cuentan las llamadas.
-llamadas = {"extraer": 0, "clasificar": 0, "gemini": 0}
+llamadas = {"extraer": 0, "clasificar": 0, "gemini": 0, "letrero": 0}
 
 
 async def _procesar_falso(procesador_id, contenido, mime_type, version="", opciones=None):
@@ -133,38 +138,53 @@ ia._procesar = _procesar_falso  # type: ignore[assignment]
 ia._estructura_de = _estructura_falsa  # type: ignore[assignment]
 ia.clasificar_documento = _clasificar_falso  # type: ignore[assignment]
 
-# ── Gemini de mentiras: contesta la clase de la marca `#CLASE=` (sin marca, «el documento»); `CONDUCTA` lo hace fallar, tardar o contestar raro.
+# ── Gemini de mentiras: contesta la clase de la marca `#CLASE=` (sin marca, «el documento») y, a la pregunta de los letreros, las marcas `#AVISO=clase::texto`.
+# `CONDUCTA` lo hace fallar, tardar o contestar raro, según la clase o con la llave «letrero»; una lista se gasta de una en una (y luego contesta bien).
 preguntas: list[dict] = []
+letreros: list[dict] = []
 CONDUCTA: dict[str, object] = {}
 
 
 async def _preguntar_falso(contenido, mime, prompt, esquema, que, fallo, no_disponible, max_tokens=0):
-    llamadas["gemini"] += 1
-    preguntas.append({"contenido": contenido, "mime": mime, "prompt": prompt, "esquema": esquema})
+    letrero = "avisos" in esquema["properties"]
+    llamadas["letrero" if letrero else "gemini"] += 1
+    (letreros if letrero else preguntas).append({"contenido": contenido, "mime": mime, "prompt": prompt, "esquema": esquema})
     clase = _marca(contenido, b"#CLASE=") or comprobar_documento.EL_DOCUMENTO
-    que_hacer = CONDUCTA.get(clase)
+    que_hacer = CONDUCTA.get("letrero" if letrero else clase)
+    if isinstance(que_hacer, list):
+        que_hacer = que_hacer.pop(0) if que_hacer else None
     if isinstance(que_hacer, Exception):
         raise que_hacer
     if isinstance(que_hacer, (int, float)):
         await asyncio.sleep(que_hacer)
     if que_hacer == "texto":
         return "esto no es JSON", "STOP"
+    if letrero:
+        avisos = [dict(zip(("clase", "texto"), m.decode().split("=", 1)[1].split("::", 1))) for m in contenido.split(b"\n") if m.startswith(b"#AVISO=")]
+        return json.dumps({"avisos": "ninguno" if que_hacer == "raro" else avisos}, ensure_ascii=False), "STOP"
     return json.dumps({"clase": clase}, ensure_ascii=False), "STOP"
 
 
 comprobar_documento._preguntar = _preguntar_falso  # type: ignore[assignment]
+comprobar_documento.PAUSAS_REINTENTO_S = (0.0, 0.0)
+
+# Lo que el módulo escribe en el registro: el texto de un letrero no debe salir ahí.
+registro = io.StringIO()
+logging.getLogger("servicios.comprobar_documento").addHandler(logging.StreamHandler(registro))
+logging.getLogger("servicios.comprobar_documento").setLevel(logging.INFO)
 
 PDF_MINIMO = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
 
 
-def archivo(n: int, tipo: str | None, clase: str | None = None) -> bytes:
-    return PDF_MINIMO + f"%{n}\n".encode() + (f"#TIPO={tipo}\n".encode() if tipo else b"") + (f"#CLASE={clase}\n".encode() if clase else b"")
+def archivo(n: int, tipo: str | None, clase: str | None = None, avisos: tuple | list = ()) -> bytes:
+    marcas = ([f"#TIPO={tipo}"] if tipo else []) + ([f"#CLASE={clase}"] if clase else []) + [f"#AVISO={de_clase}::{texto}" for de_clase, texto in avisos]
+    return PDF_MINIMO + f"%{n}\n".encode() + b"".join(m.encode() + b"\n" for m in marcas)
 
 
-def subir(bearer: str, tenant: str, exp: str, n: int, tipo: str | None, clase: str | None = None, mime: str = "application/pdf", nombre: str = "") -> dict:
+def subir(bearer: str, tenant: str, exp: str, n: int, tipo: str | None, clase: str | None = None, mime: str = "application/pdf", nombre: str = "", avisos: tuple | list = ()) -> dict:
     r = c.post(
         f"/expedientes/{exp}/documentos",
-        files={"archivo": (nombre or f"doc{n}.pdf", archivo(n, tipo, clase), mime)},
+        files={"archivo": (nombre or f"doc{n}.pdf", archivo(n, tipo, clase, avisos), mime)},
         data={"tenant": tenant},
         headers=cab(bearer),
     )
@@ -223,7 +243,7 @@ try:
     rev("…con el motivo, que nombra el tipo", hoja["clasificacion"].get("motivo") == esperado, hoja["clasificacion"])
     rev("…sin tipo y sin confianza", hoja["clasificacion"]["tipo"] is None and hoja["clasificacion"]["confianza"] is None, hoja["clasificacion"])
     rev("no se extrae", hoja["extraccion"]["estado"] == "sin_tipo" and llamadas["extraer"] == antes["extraer"], (hoja["extraccion"], llamadas))
-    rev("se le preguntó una vez a Gemini", llamadas["gemini"] == antes["gemini"] + 1, llamadas)
+    rev("se le preguntó una vez a Gemini por el tipo y otra por los letreros", llamadas["gemini"] == antes["gemini"] + 1 and llamadas["letrero"] == antes["letrero"] + 1, llamadas)
     p = preguntas[-1]
     rev("la pregunta lleva el nombre y la descripción del tipo", "«Pasaporte»" in p["prompt"] and DESCRIPCION in p["prompt"], p["prompt"][:300])
     rev("y pide una de las tres clases", p["esquema"]["properties"]["clase"]["enum"] == comprobar_documento.CLASES, p["esquema"])
@@ -259,10 +279,27 @@ try:
         ("una falla inesperada", RuntimeError("se cayó")),
         ("contesta algo que no es JSON", "texto"),
     ]
+    veces = []
     for n, (que, conducta) in enumerate(casos, start=10):
         CONDUCTA[T] = conducta
+        antes = llamadas["gemini"]
         r = subir(adm, org, exp, n, pasaporte, T)
+        veces.append(llamadas["gemini"] - antes)
         rev(f"{que}: 201, queda lo que dijo el clasificador y se extrae", r["clasificacion"]["estado"] == "clasificado" and r["extraccion"]["estado"] == "extraido", (r["clasificacion"], r["extraccion"]))
+    rev("solo se insiste con lo que puede cambiar: tres veces si falló, una si no hay servicio", veces == [3, 1, 1, 1], veces)
+    CONDUCTA[T] = ErrorUbicar("no se pudo abrir", 502, rechazado=True)
+    antes = llamadas["gemini"]
+    subir(adm, org, exp, 14, pasaporte, T)
+    rev("…y una si no pudo abrir el archivo", llamadas["gemini"] == antes + 1, llamadas["gemini"] - antes)
+    CONDUCTA[T] = [ErrorUbicar("espera", 429), ErrorUbicar("espera", 429)]
+    r = subir(adm, org, exp, 15, pasaporte, T)
+    rev("si Google pide esperar, se insiste: a la tercera contesta", r["clasificacion"].get("motivo") == esperado, r["clasificacion"])
+    intento_antes = comprobar_documento.INTENTO_S
+    comprobar_documento.INTENTO_S = 0.2
+    CONDUCTA[T] = [1.0]
+    r = subir(adm, org, exp, 16, pasaporte, T)
+    rev("un intento que se queda colgado se repite", r["clasificacion"].get("motivo") == esperado, r["clasificacion"])
+    comprobar_documento.INTENTO_S = intento_antes
     CONDUCTA.clear()
     espera_antes = comprobar_documento.ESPERA_S
     comprobar_documento.ESPERA_S = 0.2
@@ -275,17 +312,19 @@ try:
     rev("una clase desconocida: queda lo que dijo el clasificador", r["clasificacion"]["estado"] == "clasificado", r["clasificacion"])
 
     titulo("4 · Cuándo NO se pregunta")
-    antes = llamadas["gemini"]
-    r = subir(adm, org, exp, 30, None, T)
-    rev("si el clasificador dijo «otro»: no se pregunta", r["clasificacion"]["estado"] == "sin_tipo" and llamadas["gemini"] == antes and "motivo" not in r["clasificacion"], (r["clasificacion"], llamadas))
-    r = subir(adm, org, exp, 31, pasaporte, T, mime="image/tiff", nombre="hoja.tif")
-    rev("un TIFF (Gemini no lo lee): no se pregunta y queda como dijo el clasificador", r["clasificacion"]["estado"] == "clasificado" and llamadas["gemini"] == antes, (r["clasificacion"], llamadas))
+    dice = [(comprobar_documento.ES_MUESTRA, "MUESTRA")]
+    preguntado = lambda: (llamadas["gemini"], llamadas["letrero"])  # noqa: E731
+    antes = preguntado()
+    r = subir(adm, org, exp, 30, None, T, avisos=dice)
+    rev("si el clasificador dijo «otro»: no se pregunta", r["clasificacion"]["estado"] == "sin_tipo" and preguntado() == antes and "motivo" not in r["clasificacion"], (r["clasificacion"], llamadas))
+    r = subir(adm, org, exp, 31, pasaporte, T, mime="image/tiff", nombre="hoja.tif", avisos=dice)
+    rev("un TIFF (Gemini no lo lee): no se pregunta y queda como dijo el clasificador", r["clasificacion"]["estado"] == "clasificado" and preguntado() == antes, (r["clasificacion"], llamadas))
     categoria_forzada["fantasma"] = "tipo_que_ya_no_existe"
-    r = subir(adm, org, exp, 32, "fantasma", T)
-    rev("una categoría que no es de ningún tipo activo: no se pregunta", llamadas["gemini"] == antes, llamadas)
+    r = subir(adm, org, exp, 32, "fantasma", T, avisos=dice)
+    rev("una categoría que no es de ningún tipo activo: no se pregunta", preguntado() == antes, llamadas)
     comprobar_documento.COMPROBAR_DOCUMENTO = False
-    r = subir(adm, org, exp, 33, pasaporte, T)
-    rev("con COMPROBAR_DOCUMENTO apagado: no se pregunta y queda Pasaporte", r["clasificacion"]["estado"] == "clasificado" and llamadas["gemini"] == antes, (r["clasificacion"], llamadas))
+    r = subir(adm, org, exp, 33, pasaporte, T, avisos=dice)
+    rev("con COMPROBAR_DOCUMENTO apagado: no se pregunta y queda Pasaporte", r["clasificacion"]["estado"] == "clasificado" and preguntado() == antes, (r["clasificacion"], llamadas))
     comprobar_documento.COMPROBAR_DOCUMENTO = True
 
     titulo("5 · De un PDF largo solo van sus primeras páginas")
@@ -299,7 +338,7 @@ try:
     rev("primeras_paginas: de 5 a 2", len(pypdf.PdfReader(io.BytesIO(corto)).pages) == 2)
     rev("un PDF de 1 página va tal cual", comprobar_documento.primeras_paginas(PDF_MINIMO) == PDF_MINIMO)
     asyncio.run(comprobar_documento.clase_de_pagina(cinco, "application/pdf", "Pasaporte", ""))
-    rev("lo que llega a Gemini es el PDF ya cortado", len(pypdf.PdfReader(io.BytesIO(preguntas[-1]["contenido"])).pages) == 2)
+    rev("lo que llega a Gemini es el PDF ya cortado, en las dos preguntas", [len(pypdf.PdfReader(io.BytesIO(x[-1]["contenido"])).pages) for x in (preguntas, letreros)] == [2, 2])
     rev("un archivo más grande que el tope no se manda",
         asyncio.run(comprobar_documento.clase_de_pagina(b"x" * (comprobar_documento.gemini.MAX_BYTES_DOCUMENTOS + 1), "image/png", "Pasaporte", "")) is None)
 
@@ -318,7 +357,54 @@ try:
     r = c.post("/ia/clasificar", params={"tenant": org}, files={"archivo": ("pas.pdf", archivo(42, pasaporte), "application/pdf")}, headers=cab(adm))
     rev("el documento de verdad por la bandeja: Pasaporte y sin `motivo`", r.json().get("categoria") == normalizar_nombre(pasaporte) and "motivo" not in r.json(), r.json())
 
-    titulo("7 · Una persona le elige el tipo, o se vuelve a clasificar")
+    titulo("7 · El propio archivo dice que es una muestra o una prueba")
+    MUESTRA, SIN_VALIDEZ = comprobar_documento.ES_MUESTRA, comprobar_documento.SIN_VALIDEZ
+    DICE = "El propio archivo dice que es una muestra o una prueba, o que no tiene validez."
+    LETRERO = "DOCUMENTO DE PRUEBA de Laura Montes - SIN VALIDEZ OFICIAL"
+    antes = dict(llamadas)
+    m1 = subir(adm, org, exp, 70, pasaporte, nombre="con-letrero.pdf", avisos=[(MUESTRA, LETRERO)])
+    rev("parece un Pasaporte, pero dice que es de prueba: `sin_tipo`, con su motivo", m1["clasificacion"]["estado"] == "sin_tipo" and m1["clasificacion"].get("motivo") == DICE, m1["clasificacion"])
+    rev("…sin extraer", m1["extraccion"]["estado"] == "sin_tipo" and llamadas["extraer"] == antes["extraer"], m1["extraccion"])
+    d = de(ver(adm, org, exp), m1["documento"]["id"])
+    rev("…el Pasaporte queda como el más cercano, y el documento por revisar", [a["id"] for a in d["clasificacion"]["alternativas"]] == [pasaporte] and d["clasificacion"]["motivo"] == DICE and not d.get("tipoDocumental"), d)
+    rev("…guardado así en la base", motivos_guardados(m1["documento"]["id"]) == [DICE])
+    rev("el texto del letrero no se contesta ni queda en el registro", "Laura Montes" not in json.dumps([m1, d], ensure_ascii=False) and "Laura Montes" not in registro.getvalue() and "queda sin tipo" in registro.getvalue(), registro.getvalue()[-300:])
+    p = letreros[-1]
+    rev("se pregunta una vez, aparte, sin nombrar el tipo", llamadas["letrero"] == antes["letrero"] + 1 and "Pasaporte" not in p["prompt"] and DESCRIPCION not in p["prompt"], p["prompt"][:200])
+    rev("y ofrece todas las clases de aviso, también las que no cuentan", p["esquema"]["properties"]["avisos"]["items"]["properties"]["clase"]["enum"] == comprobar_documento.AVISOS and all(f"«{x}»" in p["prompt"] for x in comprobar_documento.AVISOS), p["esquema"])
+    r = subir(adm, org, exp, 71, pasaporte, T, avisos=[(SIN_VALIDEZ, "SIN VALIDEZ OFICIAL")])
+    rev("si además es una hoja con sus datos, se dice lo del letrero", r["clasificacion"].get("motivo") == DICE, r["clasificacion"])
+    r = subir(adm, org, exp, 72, pasaporte, avisos=[("parte de un nombre", "Municipio Ejemplo"), ("es una copia", "COPIA SIN VALOR"), (MUESTRA, "MUESTRA")])
+    rev("basta un aviso que cuente entre varios que no", r["clasificacion"].get("motivo") == DICE, r["clasificacion"])
+    r = subir(adm, org, exp, 73, pasaporte, avisos=[(x, "COPIA SIN VALOR") for x in comprobar_documento.AVISOS if x not in (MUESTRA, SIN_VALIDEZ)])
+    rev("las copias, los nombres, los trámites y las notas normales no le quitan el tipo", r["clasificacion"]["estado"] == "clasificado" and r["extraccion"]["estado"] == "extraido", r["clasificacion"])
+    r = subir(adm, org, exp, 74, pasaporte, avisos=[(MUESTRA, "Clínica Médica del Sureste Ejemplo"), (SIN_VALIDEZ, "COPIA SIN VALIDEZ OFICIAL"), (MUESTRA, "  "), ("una clase que no existe", "MUESTRA")])
+    rev("ni un nombre propio o una copia que Gemini tomó por letrero, ni un aviso sin texto", r["clasificacion"]["estado"] == "clasificado", r["clasificacion"])
+    nombres = ["Clínica Médica del Sureste Ejemplo", "Suministro Eléctrico Ejemplo, S.A. de C.V.", "Entidad Ejemplo", "Banco Ficticio del Centro", "Laboratorios Prueba Plus"]
+    avisan = ["MUESTRA", "Ejemplo", "Documento de Prueba", "Datos Ficticios", "Sin Validez Oficial", "PRUEBA FICTICIA DOCUMENTO", "EJEMPLO DE CONSTANCIA", "Documento simulado con fines didácticos.", "Specimen Only", "Not Valid", "VOID - SAMPLE ONLY",
+              "Factura de Prueba", "Póliza de Ejemplo", "Ejemplo de Constancia", "Prueba Interna", "Uso Exclusivo Para Pruebas"]
+    rev("cómo se distingue un nombre propio de un letrero", all(map(comprobar_documento.es_un_nombre, nombres)) and not any(map(comprobar_documento.es_un_nombre, avisan)),
+        [x for x in nombres if not comprobar_documento.es_un_nombre(x)] + [x for x in avisan if comprobar_documento.es_un_nombre(x)])
+    for n, conducta in enumerate((ErrorUbicar("falló", 502), "texto", "raro"), start=75):
+        CONDUCTA["letrero"] = conducta
+        r = subir(adm, org, exp, n, pasaporte, avisos=[(MUESTRA, "MUESTRA")])
+        rev(f"si no se sabe si trae letrero ({conducta!r}): queda lo demás", r["clasificacion"]["estado"] == "clasificado", r["clasificacion"])
+    r = subir(adm, org, exp, 78, pasaporte, T, avisos=[(MUESTRA, "MUESTRA")])
+    rev("…y la hoja con sus datos se detiene igual, por su propio motivo", r["clasificacion"].get("motivo") == esperado, r["clasificacion"])
+    CONDUCTA.clear()
+    CONDUCTA[comprobar_documento.EL_DOCUMENTO] = ErrorUbicar("no disponible", 503)
+    r = subir(adm, org, exp, 79, pasaporte, avisos=[(MUESTRA, "MUESTRA")])
+    rev("y al revés: el letrero basta aunque no se sepa lo otro", r["clasificacion"].get("motivo") == DICE, r["clasificacion"])
+    CONDUCTA.clear()
+    j = c.post("/ia/clasificar", params={"tenant": org}, files={"archivo": ("m.pdf", archivo(80, pasaporte, avisos=[(MUESTRA, "MUESTRA")]), "application/pdf")}, headers=cab(adm)).json()
+    rev("por la bandeja: `otro`, el Pasaporte primero en alternativas y el mismo motivo", j["categoria"] == "otro" and j["confianza"] is None and j["alternativas"][0]["categoria"] == normalizar_nombre(pasaporte) and j["motivo"] == DICE, j)
+    antes = dict(llamadas)
+    r = c.post(f"/expedientes/{exp}/documentos/{m1['documento']['id']}/tipo", json={"tenant": org, "tipo": pasaporte}, headers=cab(adm))
+    v = de(ver(adm, org, exp), m1["documento"]["id"])["verificacion"]
+    rev("una persona puede decir que sí es: se extrae, queda «En duda» y el motivo se conserva", r.json()["extraccion"]["estado"] == "extraido" and v["estado"] == "requiere_verificacion" and v["tipoAMano"]["motivo"] == DICE
+        and (llamadas["gemini"], llamadas["letrero"]) == (antes["gemini"], antes["letrero"]), (r.text, v))
+
+    titulo("8 · Una persona le elige el tipo, o se vuelve a clasificar")
     hoja_id = hoja["documento"]["id"]
     antes = dict(llamadas)
     r = c.post(f"/expedientes/{exp}/documentos/{hoja_id}/tipo", json={"tenant": org, "tipo": pasaporte}, headers=cab(adm))
@@ -331,7 +417,7 @@ try:
     rev("«Volver a clasificar» la hoja del recibo: vuelve a preguntar y sigue sin tipo, con su motivo",
         r.status_code == 200 and llamadas["gemini"] == antes["gemini"] + 1 and r.json()["clasificacion"]["estado"] == "sin_tipo" and r.json()["clasificacion"].get("motivo", "").startswith("Parece una hoja"), r.text)
 
-    titulo("8 · La base y el aislamiento")
+    titulo("9 · La base y el aislamiento")
     k = base().cursor()
     try:
         k.execute("UPDATE TOP (1) nexus.documentClassifications SET reason = N'   '")

@@ -75,14 +75,20 @@ def leer_rangos(texto: str, total: int) -> list[tuple[int, int]]:
 
 
 def partir(contenido: bytes, partes: list[tuple[int, int]]) -> list[bytes]:
-    """Un PDF por rango, con esas páginas tal cual (sin volver a rasterizar)."""
+    """Un PDF por rango, con esas páginas tal cual (sin volver a rasterizar). Cada parte conserva cuándo y con qué se hizo su ORIGINAL (NEX-681): es el mismo
+    documento, y sin esto diría «pypdf», sin fechas."""
+    from servicios.metadatos_archivo import info_de_pdf
+
     pypdf = _pypdf()
     lector = pypdf.PdfReader(io.BytesIO(contenido))
+    # El `/Producer` vacío quita el que `pypdf` pone solo cuando el original no dice con qué se hizo.
+    info = {"/Producer": "", **info_de_pdf(lector)}
     salida: list[bytes] = []
     for desde, hasta in partes:
         escritor = pypdf.PdfWriter()
         for i in range(desde - 1, hasta):
             escritor.add_page(lector.pages[i])
+        escritor.add_metadata(info)
         buf = io.BytesIO()
         escritor.write(buf)
         salida.append(buf.getvalue())

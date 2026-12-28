@@ -403,7 +403,8 @@ try:
         and j["tipo"] == {"id": edc, "nombre": "Estado de cuenta"} and j["extraccion"]["estado"] == "extraido"
         and llamadas["extraer"] == antes["extraer"] + 1 and llamadas["clasificar"] == antes["clasificar"], (r.text, llamadas, antes))
     d2 = next(d for d in ver(adm, org, exp)["documentos"] if d["id"] == du2)
-    rev("…y el documento ya es de ese tipo, sin duda", d2["tipoDocumental"]["id"] == edc and d2["clasificacion"]["dudosa"] is False, d2)
+    rev("…y el documento ya es de ese tipo; su clasificación deja de ser dudosa, y falta que alguien confirme el tipo elegido (NEX-676)", d2["tipoDocumental"]["id"] == edc
+        and d2["clasificacion"]["dudosa"] is False and d2["verificacion"]["tipoAMano"]["pendiente"] is True and j["tipoPorRevisar"] is True, d2)
     ev = [x for x in bitacora.eventos({"DOCUMENT_TYPE_CONFIRMED", "DOCUMENT_RECLASSIFIED"})]
     rev("bitácora: DOCUMENT_TYPE_CONFIRMED y DOCUMENT_RECLASSIFIED con el tipo de antes y el nuevo",
         len(ev) == 2 and ev[0].get("tipo") == ine and ev[-1].get("tipoAnterior") == ine and ev[-1].get("tipo") == edc, ev)
