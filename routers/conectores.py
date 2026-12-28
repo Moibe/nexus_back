@@ -32,9 +32,10 @@ class Analisis(BaseModel):
 
 
 class Credencial(BaseModel):
-    tipo: str = Field("none", description="none, header, query, basic u oauth2 (client credentials)")
-    nombre: str | None = Field(None, description="La cabecera, el parámetro o el usuario; en oauth2, el client id (que tampoco vuelve a salir)")
-    secreto: str | None = Field(None, description="La credencial; al editar, vacía o ausente conserva la que había, salvo que `urlBase` cambie de servidor")
+    tipo: str = Field("none", description="none, bearer, header, query, basic u oauth2 (client credentials)")
+    nombre: str | None = Field(None, description="La cabecera, el parámetro o el usuario; en oauth2, el client id (que tampoco vuelve a salir); en bearer no se usa")
+    secreto: str | None = Field(None, description="La credencial; al editar, vacía o ausente conserva la que había, salvo que `urlBase` cambie de servidor. En bearer, "
+                                                  "solo el token: la palabra «Bearer» la pone el servidor, y si viene escrita se quita (NEX-686)")
     urlToken: str | None = Field(None, description="Solo oauth2: a dónde se le pide el token (https://…/oauth/token)")
     permisos: str | None = Field(None, description="Solo oauth2: los permisos (scopes) que se piden, separados por espacios")
     vence: str | None = Field(None, description="Hasta qué día sirve la credencial (AAAA-MM-DD; NEX-679). Al editar, no mandarla conserva la guardada; vacía, la quita")
