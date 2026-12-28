@@ -16,6 +16,8 @@ ESTADOS = ("borrador", "activo", "archivado")
 # El id lo usa el clasificador (`normalizar_nombre`, hasta 64 caracteres, [a-z0-9_-]) y Google nombra procesadores con él:
 # solo minúsculas, dígitos y guiones, y que empiece con `tipo-`. La tabla lo exige también, con su CHECK.
 RE_ID = re.compile(r"^tipo-[a-z0-9-]{6,58}$")
+#: El id de un proceso del motor de reglas (el mismo patrón que `procesos._RE_ID`): con uno se verifica un documento al cargarlo (NEX-678).
+RE_PROCESO = re.compile(r"^proceso-[a-z0-9-]{6,58}$")
 
 #: Tope del documento de un tipo, ya serializado. Un tipo normal pesa unos KB; con muchos ejemplos recortados, decenas.
 TOPE_BYTES = 1_000_000
@@ -23,6 +25,10 @@ TOPE_BYTES = 1_000_000
 #: Largo máximo de las «instrucciones para la extracción» de un tipo (`datos.instrucciones`, opcionales). Viajan a Google como el
 #: `documentPrompt` del extractor (ver `esquema.esquema_desde_campos`): un párrafo de contexto, no un manual.
 MAX_INSTRUCCIONES = 1000
+
+#: NEX-677: cuánto tiene que coincidir (0-100) el formato de un documento con los ejemplos de referencia del tipo para darlo por verificado, si el tipo no trae
+#: el suyo (`umbralFormato`). Por qué 60: `servicios/verificar_formato.py`.
+UMBRAL_FORMATO = 60
 
 #: Lo que NO se acepta dentro de `datos`: lo pone el servidor.
 RESERVADAS = frozenset({"revision", "creadoPor", "creadoEn", "modificadoPor", "modificadoEn", "tenant", "meta"})
@@ -115,7 +121,7 @@ def entra_a_un_nombre(nuevo: dict, actual: dict | None) -> bool:
 # manda al extractor (`esquema.esquema_desde_campos`: campos, tipos de dato, obligatorio, cardinalidad, valores de lista, subcampos,
 # descripciones y ejemplos), los nombres de los campos (con ellos se guardan los datos extraídos) y qué procesador y versión tiene.
 #
-# Lo demás de un tipo activo se sigue guardando: sus documentos y recortes de ejemplo, la marca «ejemplo documental», el orden, las
+# Lo demás de un tipo activo se sigue guardando: sus documentos y recortes de ejemplo, la marca «ejemplo documental» y el umbral de formato, el orden, las
 # instrucciones (desde el 2026-11-10 ya no viajan al extractor y la pantalla ya no las ofrece) y el cambio de estado (desactivarlo o crear
 # versión nueva lo regresan a borrador, y AHÍ sí se edita). También quedan fuera, por ahora, el umbral de confianza y la regla de
 # normalización de cada campo: no cambian lo que lee el extractor, y la pantalla, al leer un tipo creado por API, reescribe a su manera los
@@ -210,6 +216,12 @@ def texto_de_tipo_activo(partes: list[str]) -> str:
     )
 
 
+def umbral_de_formato(datos: dict | None) -> int:
+    """El umbral de coincidencia de formato de un tipo documental (sus `datos`): el suyo o, sin él, `UMBRAL_FORMATO` (NEX-677)."""
+    umbral = (datos or {}).get("umbralFormato")
+    return umbral if isinstance(umbral, int) and not isinstance(umbral, bool) and 1 <= umbral <= 100 else UMBRAL_FORMATO
+
+
 def ahora() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -241,6 +253,16 @@ def validar(tipo_id: str, datos: object) -> dict:
         raise TipoInvalido("El estado del tipo documental no es válido.")
     if not isinstance(datos.get("procesadorId", ""), str):
         raise TipoInvalido("El procesador del tipo documental debe ser texto.")
+    # NEX-678: con qué proceso se verifica un documento de este tipo al cargarlo (`tipos_documentales.verificacion_al_cargar`). Sin la llave, o nula, ninguno.
+    verificacion = datos.get("verificacionAlCargar")
+    if verificacion is not None and not (
+        isinstance(verificacion, dict) and set(verificacion) == {"procesoId"} and isinstance(verificacion["procesoId"], str) and RE_PROCESO.match(verificacion["procesoId"])
+    ):
+        raise TipoInvalido("La verificación al cargar del tipo documental no es válida: se espera el proceso con que se verifica.")
+    # NEX-677: el umbral de coincidencia de formato (`umbral_de_formato`). Sin la llave, o nula, el de fábrica.
+    umbral = datos.get("umbralFormato")
+    if umbral is not None and not (isinstance(umbral, int) and not isinstance(umbral, bool) and 1 <= umbral <= 100):
+        raise TipoInvalido("El umbral de coincidencia de formato debe ser un número entero de 1 a 100.")
     limpio = {k: v for k, v in datos.items() if k not in RESERVADAS and k != "id"}
     if len(json.dumps(limpio, ensure_ascii=False).encode("utf-8")) > TOPE_BYTES:
         raise TipoInvalido("El tipo documental es demasiado grande para guardarse.")

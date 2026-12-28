@@ -84,7 +84,9 @@ import logging
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO, Iterator
 
 from config import ALMACEN_RUTA
 
@@ -324,6 +326,23 @@ def leer(relativa: str) -> bytes:
     except OSError as exc:
         logger.exception("No se pudo leer el documento %s", relativa)
         raise ErrorAlmacen(f"No se pudo leer el documento: {exc}") from exc
+
+
+@contextmanager
+def abrir(relativa: str) -> Iterator[BinaryIO]:
+    """El objeto abierto para leer solo un pedazo (sus cabeceras, por ejemplo) sin traerlo entero por la red. Falla igual que `leer`."""
+    _exigir_raiz_montada()
+
+    ruta = _ruta_absoluta(relativa)
+    try:
+        archivo = ruta.open("rb")
+    except FileNotFoundError as exc:
+        raise ErrorAlmacen(f"El documento {relativa} no está en el almacén.") from exc
+    except OSError as exc:
+        logger.exception("No se pudo abrir el documento %s", relativa)
+        raise ErrorAlmacen(f"No se pudo abrir el documento: {exc}") from exc
+    with archivo:
+        yield archivo
 
 
 def existe(relativa: str) -> bool:

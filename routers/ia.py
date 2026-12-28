@@ -8,6 +8,7 @@ Este archivo no sabe de Document AI: la autenticación, las URLs de procesador y
 el parseo de la respuesta viven en `servicios.ia`.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -17,9 +18,11 @@ from starlette.concurrency import run_in_threadpool
 
 from config import MAX_SUBIDA_BYTES, MAX_SUBIDA_MB
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad
+from servicios import (
+    aislamiento, clasificadores, comprobar_documento, datos_extraidos, ia, legibilidad, metadatos_archivo, tipos_documentales, verificar_formato,
+)
 from servicios.tipos_documentales import procesadores_con_dueno
-from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, revisar_tamano, revisar_tipo
+from servicios.subidas import MIME_SOPORTADOS, SubidaInvalida, normalizar_tipo, revisar_tamano, revisar_tipo
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +216,14 @@ async def extraer_ine(imagen: UploadFile = File(...)):
         "tiene la misma forma, con las páginas del documento entero, y "
         "`_metadata` agrega `paginas_totales`, `bloques` y `paginas_procesadas`. "
         "Por encima de `EXTRACCION_MAX_PAGINAS` (20 por default) se responde 422 "
-        "sin procesar nada."
+        "sin procesar nada. "
+        "FORMATO (NEX-677): si se guarda (`documento`), a la vez se compara su formato con los ejemplos de referencia del tipo documental y "
+        "`_metadata.formato` dice cómo salió: `{estado: verificado | distinto | sin_verificar, causa, coincidencia, umbral, ejemplos, distintos}`. "
+        "Con `distinto` el documento queda «En duda». "
+        "METADATOS DEL ARCHIVO (NEX-681): `_metadata.archivo` trae lo que el archivo dice de sí mismo, `{creadoEn, modificadoEn, programa}`: cuándo se creó, "
+        "cuándo se modificó (ISO 8601, con su desfase solo si el archivo lo trae) y con qué programa o equipo. Cada uno es `null` si el archivo no lo trae: los "
+        "tres en `null` es un archivo sin metadatos, algo normal (WhatsApp los borra). El objeto entero es `null` si no se pudieron leer. Son informativos: no "
+        "cambian el estado del documento, y no se leen el autor ni la ubicación. Se guardan con la extracción."
     ),
 )
 async def extraer_generico(
@@ -262,32 +272,53 @@ async def extraer_generico(
 
     contenido = await _leer_subida(imagen)
     iniciada = datetime.now(timezone.utc).replace(tzinfo=None)
+    # NEX-677: al mismo tiempo que la extracción, para no sumarle espera. Nunca levanta.
+    comparacion = None
+    if actor is not None:
+        comparacion = asyncio.create_task(_comparar_formato(tenant, tipoDocumental.strip(), contenido, imagen.content_type or ""))
     try:
         resultado = await ia.extraer_con_procesador(
             procesador, contenido, imagen.content_type or "", version.strip()
         )
     except Exception as exc:  # noqa: BLE001
+        if comparacion is not None:
+            comparacion.cancel()
         logger.exception("Falló la extracción con el procesador %s", procesador)
         error = _fallar(exc, "No se pudo procesar el documento.")
         if actor is not None:
             await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, None, str(error.detail))
         raise error from exc
 
+    # NEX-681: van en la respuesta y, si se guarda, con la corrida. Solo son un dato más: nada los juzga.
+    resultado.setdefault("_metadata", {})[metadatos_archivo.LLAVE] = await metadatos_archivo.revisar(contenido)
     if actor is not None:
-        extraccion = await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, resultado, None)
+        formato = await comparacion
+        extraccion = await _guardar_extraccion(tenant, guardar, tipoDocumental.strip(), procesador, version.strip(), iniciada, actor.guid, resultado, None, formato)
         metadata = resultado.setdefault("_metadata", {})
         metadata["guardado"] = extraccion is not None
         if extraccion:
             metadata["extraccionId"] = extraccion
+        if formato:
+            metadata["formato"] = formato
     return resultado
 
 
-async def _guardar_extraccion(tenant, documento, tipo, procesador, version, iniciada, por, resultado, error) -> str | None:
+async def _comparar_formato(tenant: str, tipo_id: str, contenido: bytes, mime: str) -> dict | None:
+    """El formato del documento contra los ejemplos de referencia de su tipo (NEX-677), o `None` si no se compara. Nunca levanta."""
+    try:
+        tipo = await run_in_threadpool(tipos_documentales.obtener, tenant, tipo_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("No se pudo leer el tipo documental %s para comparar el formato", tipo_id)
+        return None
+    return await verificar_formato.revisar(tenant, (tipo or {}).get("datos"), contenido, normalizar_tipo(mime))
+
+
+async def _guardar_extraccion(tenant, documento, tipo, procesador, version, iniciada, por, resultado, error, formato=None) -> str | None:
     """Guarda la corrida; si no se puede, lo dice el log y la respuesta (`_metadata.guardado: false`), pero la extracción —que ya se pagó—
     se entrega igual."""
     try:
         return await run_in_threadpool(
-            datos_extraidos.registrar_extraccion, tenant, documento, tipo, procesador, version, iniciada, por, resultado, error
+            datos_extraidos.registrar_extraccion, tenant, documento, tipo, procesador, version, iniciada, por, resultado, error, formato
         )
     except Exception:  # noqa: BLE001
         logger.exception("No se pudo guardar la extracción del documento %s", documento)
@@ -316,9 +347,12 @@ async def _guardar_extraccion(tenant, documento, tipo, procesador, version, inic
         "(«No se pudo leer»). Ya no mete el documento a ningún lado: "
         "desde el 2026-11-05 no hay expedientes virtuales. "
         "Desde el 2026-12-21, cuando el clasificador reconoce un tipo se comprueba que el archivo sea el documento y no una hoja que solo "
-        "transcribe sus datos (por ejemplo, el PDF del «Registro de OT» de un pasaporte). Si es una hoja, la respuesta es `categoria: \"otro\"`, "
+        "transcribe sus datos (por ejemplo, el PDF del «Registro de OT» de un pasaporte); desde el 2026-12-27, tampoco un archivo que dice de sí mismo que es "
+        "una muestra o una prueba, o que no tiene validez. Si es una de las dos cosas, la respuesta es `categoria: \"otro\"`, "
         "`confianza: null`, el tipo reconocido va primero en `alternativas` y `motivo` dice por qué (un texto que se puede mostrar). Si la "
-        "comprobación no se puede hacer, queda lo que dijo el clasificador."
+        "comprobación no se puede hacer, queda lo que dijo el clasificador. "
+        "`metadatosArchivo` (NEX-681): cuándo se creó y se modificó el archivo y con qué programa, según él mismo; lo mismo que `_metadata.archivo` en "
+        "`/ia/extraer`, aquí también para el documento que no es de ningún tipo."
     ),
 )
 async def clasificar(
@@ -366,7 +400,8 @@ async def clasificar(
                 logger.exception("No se pudo anotar que el documento %s no se pudo leer", documento)
         raise _fallar(exc, "No se pudo clasificar el documento.") from exc
 
-    # ¿Es el documento, o una hoja que solo transcribe sus datos? (2026-12-21). Nunca levanta: si no se puede saber, queda lo que dijo el clasificador.
+    # ¿Es el documento, una hoja que solo transcribe sus datos (2026-12-21) o algo que dice ser una muestra o una prueba (2026-12-27)? Nunca levanta: si no
+    # se puede saber, queda lo que dijo el clasificador.
     respuesta = await comprobar_documento.revisar(respuesta, contenido, archivo.content_type or "", tenant)
 
     if documento.strip():
@@ -377,4 +412,4 @@ async def clasificar(
             )
         except Exception:  # noqa: BLE001
             logger.exception("No se pudo guardar la clasificación del documento %s", documento)
-    return respuesta
+    return {**respuesta, "metadatosArchivo": await metadatos_archivo.revisar(contenido)}

@@ -112,22 +112,30 @@ def _a_resumen(f: dict) -> dict:
 
 
 #: HU 7 de HITL (0034): las ejecuciones que dejan un expediente «Por decidir»: terminaron en una salida que pedía decisión humana, nadie ha decidido y
-#: son la más reciente de su proceso en ese expediente (correrlo otra vez y que salga otra cosa lo saca de «Por decidir»).
+#: son la más reciente de su proceso en ese expediente (correrlo otra vez y que salga otra cosa lo saca de «Por decidir»). La verificación de UN documento
+#: (historia B, 0042) va por su lado: cuenta la más reciente de ESE documento, sea cual sea su proceso (la de otro documento del mismo tipo no la tapa, y
+#: tampoco una ejecución de las de siempre), y solo mientras el documento siga en el expediente.
 _POR_DECIDIR = (
-    "SELECT r.caseId, r.publicId, r.processName, r.outcomeText FROM nexus.processRuns r "
+    "SELECT r.caseId, r.publicId, r.processName, r.outcomeText, r.verifiedDocumentId, vd.originalName AS verifiedDocumentName FROM nexus.processRuns r "
+    "LEFT JOIN nexus.documents vd ON vd.tenant = r.tenant AND vd.publicId = r.verifiedDocumentId "
     "WHERE r.tenant = ? AND r.decisionRequired = 1 {filtro} "
     "AND NOT EXISTS (SELECT 1 FROM nexus.processRunDecisions x WHERE x.processRunId = r.processRunId) "
-    "AND NOT EXISTS (SELECT 1 FROM nexus.processRuns n WHERE n.tenant = r.tenant AND n.caseId = r.caseId AND n.processId = r.processId "
-    "AND n.processRunId > r.processRunId) ORDER BY r.processRunId DESC"
+    "AND NOT EXISTS (SELECT 1 FROM nexus.processRuns n WHERE n.tenant = r.tenant AND n.caseId = r.caseId AND n.processRunId > r.processRunId "
+    "AND ((r.verifiedDocumentId IS NULL AND n.verifiedDocumentId IS NULL AND n.processId = r.processId) OR n.verifiedDocumentId = r.verifiedDocumentId)) "
+    "AND (r.verifiedDocumentId IS NULL OR EXISTS (SELECT 1 FROM nexus.caseDocuments cd JOIN nexus.cases c ON c.caseId = cd.caseId "
+    "WHERE c.tenant = r.tenant AND c.publicId = r.caseId AND cd.documentId = vd.documentId)) "
+    "ORDER BY r.processRunId DESC"
 )
 
 
 def _por_decidir(cur, tenant: str, expediente_id: str | None = None) -> dict[str, list[dict]]:
-    """Por expediente (su id público), las ejecuciones que lo dejan «Por decidir»: `{ejecucionId, proceso, resultado}`, la más reciente primero."""
+    """Por expediente (su id público), las ejecuciones que lo dejan «Por decidir»: `{ejecucionId, proceso, resultado, documento}`, la más reciente primero.
+    `documento` (`{id, nombre}`) es el que se verificaba, si la ejecución es la verificación de un documento; `None` en las demás."""
     cur.execute(_POR_DECIDIR.format(filtro="AND r.caseId = ?" if expediente_id else ""), tenant, *([expediente_id] if expediente_id else []))
     fuera: dict[str, list[dict]] = {}
     for f in tablas.filas(cur):
-        fuera.setdefault(f["caseId"], []).append({"ejecucionId": f["publicId"], "proceso": f["processName"], "resultado": f["outcomeText"]})
+        documento = {"id": f["verifiedDocumentId"], "nombre": f["verifiedDocumentName"]} if f["verifiedDocumentId"] else None
+        fuera.setdefault(f["caseId"], []).append({"ejecucionId": f["publicId"], "proceso": f["processName"], "resultado": f["outcomeText"], "documento": documento})
     return fuera
 
 

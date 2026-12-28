@@ -6,6 +6,7 @@ pydantic-settings. Se importa como `from config import ALGO`.
 
 import ipaddress
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -96,6 +97,16 @@ WEBHOOKS_REDES_BLOQUEADAS = _redes("WEBHOOKS_REDES_BLOQUEADAS", "172.10.0.0/16")
 # server NUNCA: abriría la puerta a que una URL le pegue a los servicios de la
 # propia máquina (los hooks de despliegue no piden token).
 WEBHOOKS_PERMITIR_LOCAL = (os.getenv("WEBHOOKS_PERMITIR_LOCAL") or "").strip().lower() in {"1", "true", "si", "sí", "yes"}
+
+# Conectores hacia APIs INTERNAS de confianza (Moibe, 2026-12-22: «queremos hacer uso de una API interna de aquí mismo de Buzzword»; «que sean
+# globales»). Los nombres de servidor de esta lista, separados por coma, pasan la guarda de los conectores aunque resuelvan a una dirección de red
+# interna (o de `WEBHOOKS_REDES_BLOQUEADAS`). Valen para TODAS las organizaciones y solo los cambia quien administra el servidor: nadie puede
+# agregarlos desde la pantalla. Solo nombres exactos (sin comodines, sin https://, sin puerto); una entrada que no lo sea se ignora. Lo demás no
+# cambia: solo https, solo GET o un POST autorizado, sin seguir redirecciones, y nunca loopback ni link-local. No aplica a los webhooks. Vacía = ninguno.
+_RE_SERVIDOR = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}$")
+CONECTORES_INTERNOS_PERMITIDOS = frozenset(
+    h for h in ((x.strip().lower().rstrip(".")) for x in (os.getenv("CONECTORES_INTERNOS_PERMITIDOS") or "").split(",")) if _RE_SERVIDOR.match(h)
+)
 
 # Cuánto se espera al endpoint del cliente al validar (y, cuando exista, al
 # entregar).
@@ -206,9 +217,13 @@ GEMINI_MODELO = os.getenv("GEMINI_MODELO", "gemini-3.1-flash-lite")
 # `global` es la región donde respondieron los modelos 3.x al probarlos (2026-11-05); se puede cambiar por una regional si Google lo pide.
 GEMINI_REGION = os.getenv("GEMINI_REGION", "global")
 GEMINI_TIMEOUT = _numero("GEMINI_TIMEOUT", 30)
-# Después de clasificar, ¿el archivo es el documento o una hoja que solo transcribe sus datos? (2026-12-21, `servicios/comprobar_documento.py`). Se
-# apaga con COMPROBAR_DOCUMENTO=0; las pruebas del back lo apagan en `pruebas_sql.preparar` porque fingen el clasificador con bytes que no son documentos.
+# Después de clasificar, ¿el archivo es el documento, una hoja que solo transcribe sus datos (2026-12-21) o algo que dice ser una muestra o una prueba
+# (2026-12-27)? Ver `servicios/comprobar_documento.py`. Se apaga con COMPROBAR_DOCUMENTO=0; las pruebas del back lo apagan en `pruebas_sql.preparar`
+# porque fingen el clasificador con bytes que no son documentos.
 COMPROBAR_DOCUMENTO = (os.getenv("COMPROBAR_DOCUMENTO") or "1").strip().lower() not in {"0", "false", "no"}
+# Al leer un documento, ¿tiene la forma de su tipo? Se compara contra los ejemplos de referencia activos del tipo (NEX-677,
+# `servicios/verificar_formato.py`). Se apaga con VERIFICAR_FORMATO=0; las pruebas del back también lo apagan en `pruebas_sql.preparar`.
+VERIFICAR_FORMATO = (os.getenv("VERIFICAR_FORMATO") or "1").strip().lower() not in {"0", "false", "no"}
 
 # ── Documentos largos (más de 15 páginas) ─────────────────────────────────────
 # El procesamiento EN LÍNEA de Document AI rechaza un documento de más de 15 páginas ("Document pages exceed the limit: 15 got

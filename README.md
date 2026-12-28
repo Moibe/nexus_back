@@ -2267,7 +2267,7 @@ nada**: se calcula al leer, así que sacar uno de los dos quita la marca sola.
 | `POST /expedientes/` `{tenant, nombre}` | crea un expediente vacío (201). No tiene tipo (desde el 2026-10-29) ni grupo (desde el 2026-11-06: si el cuerpo trae `grupoId`, se ignora) | `roles.PUEDEN_ORGANIZAR` |
 | `PUT /expedientes/{id}/documentos/{documento_id}?tenant=` | mete un documento; idempotente (`agregado: false` si ya estaba) | ídem |
 | `DELETE /expedientes/{id}/documentos/{documento_id}?tenant=` | lo saca; el documento NO se borra y, si era su último expediente, vuelve al void | ídem |
-| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo`, `sin_clasificador` o `no_clasificado`, este último con su `motivo`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
+| `POST /expedientes/{id}/documentos` (formulario: `archivo`, `tenant`, `sha256?`) | sube un archivo DIRECTO al expediente: nace como carga manual y entra al expediente en una llamada, y además lo **clasifica** (`clasificacion: {estado, tipo, confianza}`, con `estado` `clasificado`, `sin_tipo` (con `motivo` si el clasificador sí reconoció un tipo y la comprobación del documento se lo quitó), `sin_clasificador` o `no_clasificado`, este último con su `motivo`; clasificar nunca tumba la subida). Si el clasificador reconoció un tipo **activo y con procesador**, justo después también **extrae** sus datos y los guarda (`extraccion: {estado}`, con `estado` `extraido`, `no_reconocido`, `sin_tipo`, `sin_procesador`, `error` o `no_extraido`; es lo que luego leen los procesos; tampoco tumba la subida y los archivos subidos antes de ese cambio, el 2026-11-06, no se extraen solos). Responde `{agregado, documento, clasificacion, extraccion}` | ídem |
 
 **«No se pudo leer» también al clasificar (NEX-664 y NEX-665, 2026-12-16; migración `0039`).** Cada documento del expediente trae `verificacion`, y
 `no_se_pudo_leer` quiere decir que se intentó procesar y no quedó ningún dato. Hasta ese día solo lo decía una EXTRACCIÓN fallida: si fallaba la
@@ -2280,6 +2280,112 @@ distinto), solo después de que el proveedor lo rechazó. Una extracción que ta
 `revision` (`servicios/expedientes.py`) es el estado del EXPEDIENTE: `con_dudas` si algún documento necesita revisión (en duda, sin leer, de tipo repetido,
 con clasificación dudosa, sin tipo o sin procesar), `listo` si no, y `null` si está vacío o nada suyo se ha procesado. El front pinta la misma regla al
 abrirlo (`estadoDeExpediente`, `expedientes.ts`): si cambia una, cambia la otra. Prueba: `verificar_lecturas_fallidas.py`.
+
+**Un dato que no puede ser también pide revisión (NEX-675, 2026-12-23; sin migración).** La confianza dice qué tan bien se LEYÓ un campo, no si lo leído
+puede ser cierto: una hoja con rótulos de factura y datos de relleno se leía al 100 % y quedaba como un documento bueno. Ahora un campo también pide
+revisión por `dato_invalido` (además de `sin_valor` y `confianza_baja`; pesa más que la confianza baja, porque dice qué está mal), `verificacion` cuenta
+`datoInvalido`, y cada campo de `GET /expedientes/documentos/{id}/datos` trae su `alerta: {regla, detalle}`, con una frase que cita el valor. Las reglas
+están en `servicios/validaciones.py` (puro, sin base):
+
+| Regla | Qué pide |
+|---|---|
+| `rfc` | la forma de un RFC y que la fecha que lleva dentro exista. No exige el dígito verificador; los genéricos `XAXX010101000` y `XEXX010101000` pasan |
+| `curp` | la forma de una CURP, con fecha de nacimiento y clave de entidad reales |
+| `curp_digito` | lo mismo que `curp` y, además, el dígito verificador. Solo si se elige: una CURP inventada casi nunca lo cumple |
+| `folio_fiscal` | un UUID (8-4-4-4-12) que no sea un solo carácter repetido |
+| `clave_elector` | la forma de la clave de elector, con fecha real |
+| `fecha` | que exista en el calendario. Lo que no tiene forma de fecha no se juzga, y una fecha escrita mes/día («12/25/2026») tampoco |
+| `total` | que cuadre: subtotal menos descuentos, más impuestos trasladados, menos retenidos (1.00 de tolerancia). Es una cuenta entre campos |
+
+Qué regla le toca a cada campo lo dicen su NOMBRE y su tipo de dato («RFC del emisor» → `rfc`); el campo puede traer `validacion` (una regla, o
+`ninguna`) para decidirlo a mano, y cambiarla aplica de inmediato. Las reglas de un solo campo juzgan lo que LEYÓ la extracción; la del total, los valores
+de hoy (corregido el subtotal mal leído, el total deja de pedir revisión). Tres decisiones: **no es retroactivo** (cada extracción lleva el sello
+`validaciones` en su `metadataJson` y solo a las selladas se les aplican: lo procesado antes no cambia de estado hasta que se vuelve a procesar),
+**«Está bien» resuelve el campo pero su `alerta` sigue** mientras el valor sea imposible (corregirlo a uno posible la quita), y **no dice que un
+documento sea falso**: pide que una persona lo mire. Pruebas: `verificar_validaciones.py` (las reglas) y `verificar_datos_invalidos.py` (de punta a punta).
+
+**Un archivo que dice que es una muestra o una prueba queda sin tipo (2026-12-27; sin migración).** Una hoja con los renglones de un INE, un retrato dibujado y el
+letrero «DOCUMENTO DE PRUEBA - SIN VALIDEZ OFICIAL» se clasificaba como INE. Ahora, cuando el clasificador reconoce un tipo, además de comprobar que el archivo no sea una
+hoja que transcribe sus datos (0041) se busca si él mismo avisa que es una muestra, un ejemplo, un espécimen o una prueba, o que no tiene validez, en un letrero, un sello, una
+marca de agua o una nota. Si lo dice, queda sin tipo, con el que se había reconocido como el más cercano y el motivo «El propio archivo dice que es una muestra o una
+prueba, o que no tiene validez.» (`clasificacion.motivo`; en `/ia/clasificar`, `motivo`).
+
+- **No cuentan** los avisos normales de un documento o de su copia: «copia sin valor», «solo para trámite de…», «no es válido sin firma», «no es una factura», «sin validez
+  fiscal», «cancelado», «borrador»; ni los nombres propios («Municipio Ejemplo»), ni lo que el documento dice de otras cosas (una muestra de laboratorio, un periodo de prueba).
+- **También en los tipos con ejemplos de referencia activos**: un ejemplar de muestra tiene el formato del documento. Y si el tipo lo elige una persona, no se lo quita: queda
+  como motivo para quien revise (`verificacion.tipoAMano.motivo`).
+- **No es retroactivo, y nunca frena la carga**: si no se puede saber, queda lo que dijo el clasificador. El texto del aviso no se guarda. `COMPROBAR_DOCUMENTO=0` lo apaga.
+- **Si se cambia la pregunta, hay que volver a medirla.** Cómo se midió y qué confundía están en la cabecera de `servicios/comprobar_documento.py`. Prueba:
+  `verificar_comprobar_documento.py`.
+
+**Un tipo elegido a mano también pide revisión (NEX-676, 2026-12-25; sin migración).** Si el clasificador no reconocía un documento y una persona le ponía el
+tipo en «Detalle», el documento quedaba como bueno en cuanto sus campos traían valor: nadie decía que el tipo no lo había dicho el clasificador. Ahora un
+documento que se leyó con un tipo que el clasificador NO había dicho queda «En duda» aunque no le quede ningún campo por revisar, y `verificacion` trae
+`tipoAMano` (`null` en los demás):
+
+| Campo | Qué dice |
+|---|---|
+| `pendiente` | nadie ha confirmado que sí es de ese tipo. Con el documento ya marcado como verificado se queda en `true`: manda `estado` |
+| `elegidoEn`, `elegidoPor`, `elegidoPorNombre` | quién lo eligió y cuándo |
+| `clasificador` | lo que se había reconocido: `{tipoNombre, confianza, tipoBorrado}`, con `tipoNombre` nulo si ninguno; `null` si nunca se pudo clasificar |
+| `motivo` | por qué dudar, si la comprobación del documento encontró algo («Parece una hoja que solo transcribe los datos de un «X»…», «El propio archivo dice que es una muestra o una prueba…», «No parece un «X».») |
+| `confirmadoEn`, `confirmadoPor`, `confirmadoPorNombre` | quién confirmó que sí es, y cuándo |
+
+- **Se resuelve** diciendo otra vez que es de ese tipo (`POST …/documentos/{id}/tipo` con el que ya tiene, sin costo) o con «Marcar como verificado».
+  Elegirlo dos veces antes de que se lea no lo confirma; reabrir el documento o volver a leerlo lo pide otra vez. Puede confirmarlo la misma persona que lo
+  eligió: quedan las dos cosas, con quién y cuándo, en `historialRevision` (`tipo_elegido`, `tipo_confirmado`) y en la bitácora.
+- **Las validaciones corren igual** con el tipo puesto a mano: los datos que no pueden ser (NEX-675) y la comprobación del documento
+  (`comprobar_documento.motivo_a_mano`, antes de leerlo), que aquí nunca le quita el tipo a quien lo eligió: solo queda como motivo.
+- **No es retroactivo**: la extracción lleva el sello `tipoAMano` en su `metadataJson` (la última clasificación que había al leerla) y solo a las selladas
+  se les aplica. Lo que ya estaba cargado no cambia de estado hasta que se vuelve a procesar.
+- **Confirmar no desactualiza nada**: una ejecución o una verificación que usó el documento sigue vigente (es el mismo tipo, con los mismos datos).
+
+Prueba: `verificar_tipo_a_mano.py`.
+
+**El formato se compara con los ejemplos de referencia del tipo (NEX-677, 2026-12-25; sin migración).** El clasificador decide por lo que DICE el texto, así que
+una hoja con los datos de un pasaporte podía pasar por pasaporte. Ahora, al leer un documento de un tipo con **ejemplos de referencia activos** (el interruptor
+«Ejemplo documental» encendido y al menos un ejemplo PDF, JPG o PNG), Gemini compara su formato con ellos al mismo tiempo que se extraen los datos
+(`servicios/verificar_formato.py`: qué se pregunta, cómo sale la coincidencia y lo que se midió). `verificacion` trae `formato` (`null` si se leyó antes de esto):
+
+| Campo | Qué dice |
+|---|---|
+| `estado` | `verificado`, `distinto` (el documento queda «En duda» aunque no tenga campos por revisar) o `sin_verificar` (no pide nada) |
+| `causa` | por qué quedó sin verificar: `sin_ejemplos`, `ejemplos_apagados`, `no_comparable` (TIFF, o demasiado grande) o `no_disponible` (el servicio no contestó) |
+| `coincidencia`, `umbral`, `ejemplos` | de 0 a 100, contra cuál se comparó ese día, y con cuántos ejemplos |
+| `distintos` | en qué no se parece: `encabezado`, `distribucion`, `rotulos`, `graficos`, `diseno` |
+| `pendiente`, `confirmadoEn`, `confirmadoPor`, `confirmadoPorNombre` | si falta que alguien diga que sí es, y quién lo dijo |
+
+- **Se resuelve igual que un tipo elegido a mano**: confirmando que sí es de ese tipo o con «Marcar como verificado». Si pedía revisión por las dos cosas, una sola
+  confirmación resuelve ambas. Reabrirlo o volver a leerlo lo pide otra vez.
+- **El umbral es de cada tipo** (`umbralFormato`, entero de 1 a 100, 60 de fábrica) y se cambia al guardar el tipo, también activo. Aplica a lo que se lea desde
+  entonces: cada lectura guarda con cuál se comparó. `GET /tipos-documentales/{id}/formato` devuelve el umbral, los ejemplos y el **registro de cambios** (quién,
+  cuándo, de cuánto a cuánto; también encender o apagar «Ejemplo documental»), que sale de la bitácora: `DOCUMENT_TYPE_FORMAT_THRESHOLD_CHANGED` y
+  `DOCUMENT_TYPE_EXAMPLES_SWITCHED`.
+- **Con ejemplos activos ya no se pregunta si es una hoja que transcribe** (`comprobar_documento.revisar`): decide el formato, y la hoja conserva su tipo y sus datos
+  «En duda» en vez de quedarse sin tipo. Los letreros de muestra o prueba sí se buscan. En los tipos sin ejemplos, esa comprobación sigue igual.
+- **Un tipo que junta muchos formatos** (comprobantes de domicilio, facturas) necesita un ejemplo de cada uno: basta parecerse a uno, pero lo que no se parezca a
+  ninguno queda «En duda». Se comparan hasta 24 ejemplos, los más recientes.
+- **No es retroactivo, y nunca frena la carga**: si no se pudo comparar, el documento se procesa y dice «Formato sin verificar». `VERIFICAR_FORMATO=0` lo apaga.
+- **Si se cambia la pregunta, hay que volver a medirla** con archivos de varias páginas y con varios nombres para el mismo tipo: la primera versión solo fallaba
+  ahí, y dejaba pasar la hoja con datos que baja la propia aplicación. Las cifras están en la cabecera del módulo.
+
+Por `/ia/extraer` con `documento` el resultado viene en `_metadata.formato`, y al cargar en un expediente, en `extraccion.formato`. Prueba:
+`verificar_formato_de_documentos.py`.
+
+**Los metadatos del archivo son parte de sus datos extraídos (NEX-681, 2026-12-26; sin migración).** De cada PDF, JPG, PNG o TIFF se lee lo que el archivo dice de
+sí mismo y se guarda con la extracción: `{"creadoEn": "2026-01-10T09:30:00-06:00", "modificadoEn": null, "programa": "Microsoft Word 2019"}`.
+
+- **Solo informan** (Moibe: «yo no quiero que los metadatos sirvan para marcar, solo quiero que se extraigan»): no cambian el estado del documento ni su confianza, y
+  no cuentan como campos. Modificado después de creado no quiere decir alterado: de 48 PDF que nadie tocó, 29 lo están (firmar o unir un archivo cambia la fecha).
+- **Dónde vienen**: `metadatosArchivo` en `GET /expedientes/documentos/{id}/datos` y en `/ia/clasificar` (también para lo que no es de ningún tipo), y
+  `_metadata.archivo` en `/ia/extraer`.
+- **`null` dice dos cosas distintas**: cada dato, si el archivo no lo trae (los tres: no trae metadatos, lo normal en lo que pasó por WhatsApp); el objeto entero, si no
+  se pudieron leer (dañado, con contraseña, o el almacén no contesta).
+- **También en lo de antes**: si la última extracción no los guardó, o el documento nunca se extrajo, se leen del archivo al pedirlos, sin guardar nada.
+- Las fechas llevan su desfase solo si el archivo lo trae. No se leen el autor, el título ni la ubicación de una foto: pueden ser datos personales.
+- **Las partes de «Separar por páginas» conservan los de su original.**
+
+Los lee `servicios/metadatos_archivo.py`, de las cabeceras y sin gastar nada; ahí está qué se lee en cada formato. Prueba: `verificar_metadatos_de_archivo.py`.
 
 Todas piden la llave de servicio **y** el JWT de la persona (HU11); un id de otra organización responde 404 como si no existiera. Crear, meter y
 sacar dejan `CASE_CREATED`, `CASE_DOCUMENT_ADDED` y `CASE_DOCUMENT_REMOVED` en la bitácora.
