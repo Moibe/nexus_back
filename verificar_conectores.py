@@ -169,6 +169,16 @@ class Api(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silencio
         pass
 
+    def _a_la_documentacion(self, ruta: str) -> bool:
+        """Como ART Hub (2026-12-28): a quien dice que acepta texto no le contesta la operación, lo manda a la página que la documenta. Toda esta API se porta
+        así: si el servidor volviera a pedir `text/plain`, fallarían todas las llamadas."""
+        if not ruta.startswith("/v1/") or "text/plain" not in (self.headers.get("accept") or ""):
+            return False
+        self.send_response(307)
+        self.send_header("Location", f"{API}{ruta}.md")
+        self.end_headers()
+        return True
+
     def do_POST(self):  # noqa: N802
         partes = urlsplit(self.path)
         bruto = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -207,6 +217,8 @@ class Api(BaseHTTPRequestHandler):
         elif recibido["tipo"] == "multipart/form-data":
             recibido["partes"] = partes_de(tipo, bruto)
         recibidas.append(recibido)
+        if self._a_la_documentacion(partes.path):
+            return
         if partes.path == "/v1/mover":  # como /v1/saldo: solo con un token vigente
             portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
             self._json(200, {"movido": recibido.get("json")}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
@@ -242,6 +254,8 @@ class Api(BaseHTTPRequestHandler):
         partes = urlsplit(self.path)
         recibidas.append({"ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": {k.lower(): v for k, v in self.headers.items()},
                           "autorizaciones": self.headers.get_all("authorization") or []})  # todas: una cabecera repetida no se ve en `cabeceras`
+        if self._a_la_documentacion(partes.path):
+            return
         if partes.path == "/v1/saldo":
             portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
             self._json(200, {"saldo": 1250.5}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
@@ -250,7 +264,8 @@ class Api(BaseHTTPRequestHandler):
             self._json(401, {"error": "insufficient_scope"})
             return
         if partes.path == "/v1/eco":  # como httpbin o postman-echo: repite lo que recibió
-            self._json(200, {"cabeceras": dict(self.headers.items()), "url": API + self.path, "numero": 12345678})
+            self._json(200, {"cabeceras": dict(self.headers.items()), "url": API + self.path, "numero": 12345678,
+                             "portador": (self.headers.get("authorization") or "").partition(" ")[2]})  # y la credencial sin su esquema, como httpbin en /bearer
             return
         if partes.path == "/v1/con-barra":  # como FastAPI: redirige con la consulta completa
             self.send_response(307)
@@ -690,6 +705,12 @@ rev("clima de una ciudad: 200, ok, la respuesta en JSON con sangría", r.status_
 rev("…la API recibió la ruta con el valor codificado, la consulta, la cabecera del parámetro y la credencial en su cabecera",
     ult.get("ruta") == "/v1/clima/San%20Jos%C3%A9" and ult.get("consulta") == {"unidades": ["f"]} and ult["cabeceras"].get("x-idioma") == "es"
     and ult["cabeceras"].get("x-api-key") == SECRETO and ult["cabeceras"].get("user-agent", "").startswith("Biblioratum-Conectores"), ult)
+rev("…y la pide en JSON, sin decir que acepta texto (hay APIs que con eso mandan a su documentación)",
+    ult["cabeceras"].get("accept") == servicio.ACCEPT and "application/json" in servicio.ACCEPT and "text/plain" not in servicio.ACCEPT, ult["cabeceras"].get("accept"))
+servicio.ACCEPT, _de_hoy = "application/json, application/yaml, text/yaml, text/plain;q=0.8, */*;q=0.5", servicio.ACCEPT  # la que se mandaba antes
+r2 = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "x"}}, headers=cab(a_admin))
+servicio.ACCEPT = _de_hoy
+rev("(con la de antes, la API de prueba contesta como ART Hub: 307 a su documentación)", r2.json()["estatus"] == 307 and "/v1/clima/x.md" in r2.json()["error"], r2.text[:300])
 rev("…y la respuesta de la ruta no trae la credencial", SECRETO not in r.text, r.text[:200])
 r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {}}, headers=cab(a_admin))
 rev("sin el parámetro obligatorio: no se llama y lo dice", r.status_code == 200 and not r.json()["ok"] and "ciudad" in r.json()["error"] and r.json()["estatus"] is None, r.text)
@@ -1015,6 +1036,8 @@ servicio.limite._llamadas.clear()
 titulo("5 · descargar la especificación por URL")
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/openapi.json"}, headers=cab(a_admin))
 rev("por URL: la descarga, la analiza y devuelve el texto", r.status_code == 200 and r.json()["titulo"] == "Clima de prueba" and json.loads(r.json()["spec"]) == SPEC_31, r.text[:300])
+rev("…y la pide en JSON o en YAML, también sin decir que acepta texto", recibidas[-1]["ruta"] == "/openapi.json" and recibidas[-1]["cabeceras"].get("accept") == servicio.ACCEPT_SPEC
+    and "application/yaml" in servicio.ACCEPT_SPEC and "text/plain" not in servicio.ACCEPT_SPEC, recibidas[-1]["cabeceras"].get("accept"))
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/docs"}, headers=cab(a_admin))
 rev("una URL que devuelve HTML: 422 con el consejo de /openapi.json", r.status_code == 422 and "openapi.json" in r.json()["detail"], r.text)
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": "https://10.1.2.3/openapi.json"}, headers=cab(a_admin))
@@ -1804,6 +1827,7 @@ de_antes = en_la_base(ID_M)
 res = probar_p("eco", {}, ID_M)
 rev("un conector con «una cabecera» y Authorization manda exactamente lo que se escribió (CA-6)", r.json()["auth"] == {"tipo": "header", "nombre": "Authorization", "configurada": True, "vencimiento": None}
     and res["ok"] and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T], (r.text[:200], res))
+rev("…y si la API repite el token, solo o con la palabra, va tapado", '"portador": "••••"' in res["cuerpo"] and TOKEN_T not in res["texto"], res["cuerpo"][:400])
 r = c.put(f"/conectores/{ID_M}", json={"tenant": ORG_A, "nombre": "A mano, renombrado", "auth": {"tipo": "header", "nombre": "Authorization"}}, headers=cab(a_admin))
 rev("…editarlo no pide otra vez su credencial, y se le siguen enseñando los mismos parámetros", r.status_code == 200 and en_la_base(ID_M) == de_antes and probar_p("eco", {}, ID_M)["ok"]
     and [p["nombre"] for p in r.json()["operaciones"][0]["parametros"]] == ["authorization", "rfc"], r.text[:300])

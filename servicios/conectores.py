@@ -172,6 +172,11 @@ MAX_BYTES_ARCHIVO_DE_PRUEBA = 8 * 1024 * 1024
 DIAS_DE_AVISO = 3
 _MEXICO = timezone(timedelta(hours=-6))
 USER_AGENT = "Biblioratum-Conectores/1.0"
+#: Qué se pide al llamar una operación: JSON y, si no lo hay, lo que la API dé. No se nombra `text/plain`: hay APIs que a quien dice que acepta texto lo
+#: mandan, con un 307, a la página de documentación de esa ruta (ART Hub, 2026-12-28: no contestaba ninguna de sus operaciones).
+ACCEPT = "application/json, */*;q=0.5"
+#: Y al descargar la especificación, que puede venir en YAML.
+ACCEPT_SPEC = "application/json, application/yaml, text/yaml, */*;q=0.5"
 PREFIJO_ID = "conector-"
 _RE_ID = re.compile(r"^conector-[0-9a-f]{32}$")
 # Cabeceras que un parámetro de la especificación no puede poner: las arma el servidor.
@@ -1004,7 +1009,7 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
         consulta = "&".join(x for x in (consulta, urlencode(params, doseq=True)) if x)
     destino = f"{esquema}://{destino_ip}:{puerto}{direccion.path or '/'}" + (f"?{consulta}" if consulta else "")
     cabeceras = {
-        "Accept": "application/json, application/yaml, text/yaml, text/plain;q=0.8, */*;q=0.5",
+        "Accept": ACCEPT,
         "User-Agent": USER_AGENT,
         **(headers or {}),
         "Host": nombre if puerto == defecto else f"{nombre}:{puerto}",
@@ -1061,7 +1066,7 @@ def descargar_spec(tenant: str, url: str) -> str:
     limite.tomar(tenant)
     actual = url.strip()
     for _ in range(MAX_REDIRECCIONES_SPEC + 1):
-        r = _pedir(actual, maximo=MAX_BYTES_SPEC + 1)
+        r = _pedir(actual, maximo=MAX_BYTES_SPEC + 1, headers={"Accept": ACCEPT_SPEC})
         if 300 <= r["estatus"] < 400 and r["ubicacion"]:
             actual = r["ubicacion"]
             continue
@@ -1571,6 +1576,7 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
         secretos = (secreto,)
         if tipo == "header" and secreto:
             headers[fila["authName"]] = secreto
+            secretos = (secreto, secreto.split(None, 1)[-1])  # «Bearer abc»: lo que una API repite suele ser «abc»
         elif tipo == "query" and secreto:
             params.append((fila["authName"], secreto))
             params_mostrados.append((fila["authName"], "••••"))
