@@ -333,10 +333,30 @@ def _url_base_sugerida(doc: dict) -> str:
     return ""
 
 
+#: Lo que mide el id de una operación, con todo y el sufijo que lo hace único.
+MAX_ID_DE_OPERACION = 64
+
+
 def _id_de_operacion(operation_id: Any, ruta: str, metodo: str = "get") -> str:
     base = operation_id if isinstance(operation_id, str) and operation_id.strip() else f"{metodo}_" + re.sub(r"[{}]", "", ruta)
     base = re.sub(r"_+", "_", re.sub(r"[^a-zA-Z0-9_-]+", "_", base)).strip("_")
-    return (base or "operacion")[:64]
+    return (base or "operacion")[:MAX_ID_DE_OPERACION]
+
+
+def _hacer_unicos(operaciones: list[dict]) -> None:
+    """Que ningún id se repita, aunque la especificación repita un `operationId` o no los traiga y dos rutas largas se queden iguales al recortarlas (NEX-680:
+    las de Macro Art). La primera con un id lo conserva, porque con él la guardan los conectores que ya existen; a las demás se les pone un sufijo, y el
+    recorte se hace ANTES de ponerlo. Tampoco se toma el id que otra operación ya trae por su cuenta."""
+    propios = {o["id"] for o in operaciones}
+    usados: set[str] = set()
+    siguiente: dict[str, int] = {}
+    for o in operaciones:
+        base = o["id"]
+        while o["id"] in usados or (o["id"] != base and o["id"] in propios):
+            siguiente[base] = siguiente.get(base, 1) + 1
+            sufijo = f"_{siguiente[base]}"
+            o["id"] = base[: MAX_ID_DE_OPERACION - len(sufijo)] + sufijo
+        usados.add(o["id"])
 
 
 def _esquema_efectivo(doc: dict, esquema: Any) -> dict:
@@ -771,13 +791,7 @@ def _analizar(doc: dict) -> tuple[dict, dict[str, dict]]:
         crudas.append(cruda)
     if not operaciones:
         raise Invalido("La especificación no tiene ninguna operación que se pueda consultar (GET, o POST con un cuerpo que se sepa mandar).")
-    # Ids únicos aunque la especificación repita un operationId.
-    usados: dict[str, int] = {}
-    for o in operaciones:
-        n = usados.get(o["id"], 0)
-        usados[o["id"]] = n + 1
-        if n:
-            o["id"] = f"{o['id']}_{n + 1}"[:64]
+    _hacer_unicos(operaciones)
     info = doc.get("info") if isinstance(doc.get("info"), dict) else {}
     version = f"OpenAPI {doc['openapi']}" if doc.get("openapi") else f"Swagger {doc.get('swagger')}"
     url_base = _url_base_sugerida(doc)[:MAX_URL]

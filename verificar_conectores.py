@@ -420,6 +420,17 @@ rev("una cabecera con su ejemplo; la cabecera Host de la especificación se desc
 l1, l2 = ops["lista"]["parametros"][0], ops["lista_2"]["parametros"][0]
 rev("arreglos: repetido por omisión (form, explode) y con comas si explode es false; ejemplo de items como lista",
     l1["lista"] and l1["separador"] is None and l1["ejemplo"] == [7] and l2["separador"] == ",", (l1, l2))
+# NEX-680 (QA, 2026-12-28, con la de Macro Art): sin `operationId`, el id sale de la ruta y se recorta; dos rutas largas que solo cambian al final se quedaban con el
+# mismo, porque el sufijo que las distinguía también se recortaba. Con ids repetidos la ventana se quedaba en «Analizando…».
+LARGA = "/III_2_MX/InformacionLaboral/VerificacionDeEmpleo/GetEmploymentVerificationsInquiryId"
+largas = servicio.analizar_spec(json.dumps({"openapi": "3.0.1", "info": {"title": "Rutas largas"}, "paths": {
+    **{LARGA + fin: {"get": {"summary": fin or "IMSS"}} for fin in ("", "ISSSTE", "ISSSTEDetalle")}, LARGA + "Alta": {"post": {"summary": "Alta"}}, "/corta": {"get": {}}}}))["operaciones"]
+ids = [o["id"] for o in largas]
+rev("rutas largas sin operationId: cada operación con su id, de 64 letras o menos, y la primera conserva el que tenía",
+    len(set(ids)) == len(ids) == 5 and max(map(len, ids)) == 64 and ids[0] == servicio._id_de_operacion(None, LARGA) and ids[1].endswith("_2") and ids[2].endswith("_3"), ids)
+rev("…y cada id lleva a su propia ruta", [o["ruta"] for o in largas] == [LARGA, LARGA + "ISSSTE", LARGA + "ISSSTEDetalle", "/corta", LARGA + "Alta"], largas)
+rep = [o["id"] for o in servicio.analizar_spec(json.dumps({"openapi": "3.0.1", "paths": {f"/{i}": {"get": {"operationId": n}} for i, n in enumerate(("a", "a", "a_2", "a"))}}))["operaciones"]]
+rev("un operationId repetido no toma el id que otra operación ya trae: a, a_3, a_2, a_4", rep == ["a", "a_3", "a_2", "a_4"], rep)
 y = servicio.analizar_spec(SPEC_YAML)
 rev("OpenAPI 3.0 en YAML; una fecha sin comillas como ejemplo queda como texto", y["titulo"] == "Clima YAML" and y["operaciones"][0]["parametros"][0]["ejemplo"] == "2024-01-01", y)
 s2 = servicio.analizar_spec(json.dumps(SWAGGER_2))
