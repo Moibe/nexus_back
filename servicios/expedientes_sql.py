@@ -23,7 +23,7 @@ Ellos validan lo que llega (nombre limpio…) ANTES de llamar aquí; aquí solo 
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import timezone
 
 from db import tablas
 from servicios.tipos_documentales_comun import momento
@@ -59,7 +59,6 @@ def columnas_doc(alias: str) -> str:
 
 
 def documentos_nacer(tenant: str, guardado: dict, mime: str, nombre_original: str, canal: str, llave_id: str | None) -> dict:
-    recibido = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
     fila = {
         "publicId": f"documento-{uuid.uuid4().hex}",
         "tenant": tenant,
@@ -70,11 +69,13 @@ def documentos_nacer(tenant: str, guardado: dict, mime: str, nombre_original: st
         "originalName": nombre_original,
         "channel": canal,
         "keyId": llave_id,
-        "receivedAt": recibido,
     }
     with tablas.transaccion() as cur:
-        cur.execute(f"INSERT INTO nexus.documents ({COLUMNAS_DOC}) VALUES ({', '.join('?' * len(fila))})", *fila.values())
-    return a_documento(fila)
+        # `receivedAt` lo pone la BASE (su valor por omisión), como la hora de la extracción (NEX-678): el informe enseña las dos, y con dos relojes la
+        # extracción podía salir antes de que llegara el documento.
+        cur.execute(f"INSERT INTO nexus.documents ({', '.join(fila)}) OUTPUT INSERTED.receivedAt VALUES ({', '.join('?' * len(fila))})", *fila.values())
+        recibido = cur.fetchone()[0]
+    return a_documento({**fila, "receivedAt": recibido})
 
 
 def documentos_listar(tenant: str) -> list[dict]:

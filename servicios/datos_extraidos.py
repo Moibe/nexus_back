@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 _NO_SON_CAMPOS = frozenset({"confianza_promedio", "confianza_minima", "ocr", "_metadata"})
 _RE_DOCUMENTO = re.compile(r"^documento-[0-9a-f]{32}$")
 _RE_INDICE = re.compile(r"\[(\d+)\]")
+#: Lo más que se anota que tardó una extracción (un día): `DATEADD` recibe un entero.
+_MAX_TARDANZA_MS = 86_400_000
 _MAX_DETALLE = 1000
 #: El ancho de `documentReadFailures.reason` (0039).
 _MAX_MOTIVO_LECTURA = 500
@@ -391,15 +393,19 @@ def registrar_extraccion(
             # NEX-677: si tiene la forma de los ejemplos del tipo, con el umbral de HOY: cambiarlo después no mueve lo ya leído.
             if formato is not None:
                 metadata = {**metadata, _SELLO_DE_FORMATO: {**formato, "clasificacion": _ultima_clasificacion(cur, documento)}}
+        # NEX-678: la hora la pone la BASE, como en todo lo que se compara con ella (la ejecución, la corrección, la clasificación, el descarte). Con la de
+        # este servidor, si el reloj de la base va atrás (41 s en dev, el 2026-12-28), un veredicto emitido segundos después quedaba ANTES de la extracción que
+        # usó y salía «Desactualizado». Aquí solo se mide cuánto tardó.
+        tardo_ms = min(max(0, round((_ahora() - iniciada).total_seconds() * 1000)), _MAX_TARDANZA_MS)
         cur.execute(
             "INSERT INTO nexus.extractionRuns (publicId, documentId, documentTypeId, documentTypePublicId, documentTypeName, documentTypeRevision, engine, "
             "processorId, processorVersion, status, errorDetail, confidenceAverage, confidenceMinimum, pageCount, metadataJson, startedAt, finishedAt, createdBy) "
-            "OUTPUT INSERTED.runId VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "OUTPUT INSERTED.runId VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATEADD(millisecond, ?, SYSUTCDATETIME()), SYSUTCDATETIME(), ?)",
             publico, documento, tipo["documentTypeId"], tipo["publicId"], tipo["name"], tipo["revision"], MOTOR_DOCUMENT_AI,
             procesador_id[:120], (version or None) and version[:120], estado, error[:_MAX_DETALLE] if error is not None else None,
             _confianza((resultado or {}).get("confianza_promedio")), _confianza((resultado or {}).get("confianza_minima")),
             paginas if isinstance(paginas, int) and paginas > 0 else None,
-            json.dumps(metadata, ensure_ascii=False, default=str) if metadata else None, iniciada, _ahora(), por,
+            json.dumps(metadata, ensure_ascii=False, default=str) if metadata else None, -tardo_ms, por,
         )
         corrida = cur.fetchone()[0]
         # 0022: lo que se LEYÓ (la capa OCR), y de qué línea salió cada dato.
