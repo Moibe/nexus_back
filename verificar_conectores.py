@@ -31,7 +31,10 @@ lo rechaza. Lo que se prueba:
   formulario, el archivo tal cual o en base64; Swagger 2), que solo se exponen las que autoriza quien administra (y queda en la bitácora), lo que recibe
   la API al probarlas, que desde un proceso el archivo es un documento de la organización que lee el servidor, y que la Búsqueda no las usa;
 - la credencial con fecha de vencimiento (NEX-679, sección 10): los tres estados, el aviso a quien administra 3 días antes, que vencida no se llama a
-  la API y se marca (`credencialVencida`), lo mismo si el token no se renueva o la API contesta 401, y que su valor no sale por ningún lado.
+  la API y se marca (`credencialVencida`), lo mismo si el token no se renueva o la API contesta 401, y que su valor no sale por ningún lado;
+- «Token Bearer» (NEX-686, sección 11): se guarda solo el token, venga como venga pegado, y la API recibe UNA cabecera «Authorization: Bearer <token>» al
+  probar, desde un proceso, en una POST y desde la Búsqueda; sin token no se guarda; vacío al editar conserva el guardado; y un conector que ya mandaba
+  el suyo con «una cabecera» sigue igual.
 """
 
 import base64
@@ -166,6 +169,16 @@ class Api(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silencio
         pass
 
+    def _a_la_documentacion(self, ruta: str) -> bool:
+        """Como ART Hub (2026-12-28): a quien dice que acepta texto no le contesta la operación, lo manda a la página que la documenta. Toda esta API se porta
+        así: si el servidor volviera a pedir `text/plain`, fallarían todas las llamadas."""
+        if not ruta.startswith("/v1/") or "text/plain" not in (self.headers.get("accept") or ""):
+            return False
+        self.send_response(307)
+        self.send_header("Location", f"{API}{ruta}.md")
+        self.end_headers()
+        return True
+
     def do_POST(self):  # noqa: N802
         partes = urlsplit(self.path)
         bruto = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -195,7 +208,8 @@ class Api(BaseHTTPRequestHandler):
         """Una operación POST: anota lo que recibió (método, ruta, consulta, cabeceras y el cuerpo, ya leído según su tipo) y contesta."""
         cabeceras = {k.lower(): v for k, v in self.headers.items()}
         tipo = cabeceras.get("content-type", "")
-        recibido = {"metodo": "POST", "ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": cabeceras, "tipo": tipo.split(";")[0].strip(), "bruto": bruto}
+        recibido = {"metodo": "POST", "ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": cabeceras, "tipo": tipo.split(";")[0].strip(), "bruto": bruto,
+                    "autorizaciones": self.headers.get_all("authorization") or []}
         if recibido["tipo"] == "application/json":
             recibido["json"] = json.loads(bruto.decode("utf-8"))
         elif recibido["tipo"] == "application/x-www-form-urlencoded":
@@ -203,6 +217,8 @@ class Api(BaseHTTPRequestHandler):
         elif recibido["tipo"] == "multipart/form-data":
             recibido["partes"] = partes_de(tipo, bruto)
         recibidas.append(recibido)
+        if self._a_la_documentacion(partes.path):
+            return
         if partes.path == "/v1/mover":  # como /v1/saldo: solo con un token vigente
             portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
             self._json(200, {"movido": recibido.get("json")}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
@@ -236,7 +252,10 @@ class Api(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         partes = urlsplit(self.path)
-        recibidas.append({"ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": {k.lower(): v for k, v in self.headers.items()}})
+        recibidas.append({"ruta": partes.path, "consulta": parse_qs(partes.query), "cabeceras": {k.lower(): v for k, v in self.headers.items()},
+                          "autorizaciones": self.headers.get_all("authorization") or []})  # todas: una cabecera repetida no se ve en `cabeceras`
+        if self._a_la_documentacion(partes.path):
+            return
         if partes.path == "/v1/saldo":
             portador = (self.headers.get("authorization") or "").removeprefix("Bearer ")
             self._json(200, {"saldo": 1250.5}) if portador in Autorizacion.vigentes else self._json(401, {"error": "invalid_token"})
@@ -245,7 +264,8 @@ class Api(BaseHTTPRequestHandler):
             self._json(401, {"error": "insufficient_scope"})
             return
         if partes.path == "/v1/eco":  # como httpbin o postman-echo: repite lo que recibió
-            self._json(200, {"cabeceras": dict(self.headers.items()), "url": API + self.path, "numero": 12345678})
+            self._json(200, {"cabeceras": dict(self.headers.items()), "url": API + self.path, "numero": 12345678,
+                             "portador": (self.headers.get("authorization") or "").partition(" ")[2]})  # y la credencial sin su esquema, como httpbin en /bearer
             return
         if partes.path == "/v1/con-barra":  # como FastAPI: redirige con la consulta completa
             self.send_response(307)
@@ -400,6 +420,17 @@ rev("una cabecera con su ejemplo; la cabecera Host de la especificación se desc
 l1, l2 = ops["lista"]["parametros"][0], ops["lista_2"]["parametros"][0]
 rev("arreglos: repetido por omisión (form, explode) y con comas si explode es false; ejemplo de items como lista",
     l1["lista"] and l1["separador"] is None and l1["ejemplo"] == [7] and l2["separador"] == ",", (l1, l2))
+# NEX-680 (QA, 2026-12-28, con la de Macro Art): sin `operationId`, el id sale de la ruta y se recorta; dos rutas largas que solo cambian al final se quedaban con el
+# mismo, porque el sufijo que las distinguía también se recortaba. Con ids repetidos la ventana se quedaba en «Analizando…».
+LARGA = "/III_2_MX/InformacionLaboral/VerificacionDeEmpleo/GetEmploymentVerificationsInquiryId"
+largas = servicio.analizar_spec(json.dumps({"openapi": "3.0.1", "info": {"title": "Rutas largas"}, "paths": {
+    **{LARGA + fin: {"get": {"summary": fin or "IMSS"}} for fin in ("", "ISSSTE", "ISSSTEDetalle")}, LARGA + "Alta": {"post": {"summary": "Alta"}}, "/corta": {"get": {}}}}))["operaciones"]
+ids = [o["id"] for o in largas]
+rev("rutas largas sin operationId: cada operación con su id, de 64 letras o menos, y la primera conserva el que tenía",
+    len(set(ids)) == len(ids) == 5 and max(map(len, ids)) == 64 and ids[0] == servicio._id_de_operacion(None, LARGA) and ids[1].endswith("_2") and ids[2].endswith("_3"), ids)
+rev("…y cada id lleva a su propia ruta", [o["ruta"] for o in largas] == [LARGA, LARGA + "ISSSTE", LARGA + "ISSSTEDetalle", "/corta", LARGA + "Alta"], largas)
+rep = [o["id"] for o in servicio.analizar_spec(json.dumps({"openapi": "3.0.1", "paths": {f"/{i}": {"get": {"operationId": n}} for i, n in enumerate(("a", "a", "a_2", "a"))}}))["operaciones"]]
+rev("un operationId repetido no toma el id que otra operación ya trae: a, a_3, a_2, a_4", rep == ["a", "a_3", "a_2", "a_4"], rep)
 y = servicio.analizar_spec(SPEC_YAML)
 rev("OpenAPI 3.0 en YAML; una fecha sin comillas como ejemplo queda como texto", y["titulo"] == "Clima YAML" and y["operaciones"][0]["parametros"][0]["ejemplo"] == "2024-01-01", y)
 s2 = servicio.analizar_spec(json.dumps(SWAGGER_2))
@@ -685,6 +716,12 @@ rev("clima de una ciudad: 200, ok, la respuesta en JSON con sangría", r.status_
 rev("…la API recibió la ruta con el valor codificado, la consulta, la cabecera del parámetro y la credencial en su cabecera",
     ult.get("ruta") == "/v1/clima/San%20Jos%C3%A9" and ult.get("consulta") == {"unidades": ["f"]} and ult["cabeceras"].get("x-idioma") == "es"
     and ult["cabeceras"].get("x-api-key") == SECRETO and ult["cabeceras"].get("user-agent", "").startswith("Biblioratum-Conectores"), ult)
+rev("…y la pide en JSON, sin decir que acepta texto (hay APIs que con eso mandan a su documentación)",
+    ult["cabeceras"].get("accept") == servicio.ACCEPT and "application/json" in servicio.ACCEPT and "text/plain" not in servicio.ACCEPT, ult["cabeceras"].get("accept"))
+servicio.ACCEPT, _de_hoy = "application/json, application/yaml, text/yaml, text/plain;q=0.8, */*;q=0.5", servicio.ACCEPT  # la que se mandaba antes
+r2 = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {"ciudad": "x"}}, headers=cab(a_admin))
+servicio.ACCEPT = _de_hoy
+rev("(con la de antes, la API de prueba contesta como ART Hub: 307 a su documentación)", r2.json()["estatus"] == 307 and "/v1/clima/x.md" in r2.json()["error"], r2.text[:300])
 rev("…y la respuesta de la ruta no trae la credencial", SECRETO not in r.text, r.text[:200])
 r = c.post(f"/conectores/{ID}/probar", json={"tenant": ORG_A, "operacion": "clima_de_ciudad", "parametros": {}}, headers=cab(a_admin))
 rev("sin el parámetro obligatorio: no se llama y lo dice", r.status_code == 200 and not r.json()["ok"] and "ciudad" in r.json()["error"] and r.json()["estatus"] is None, r.text)
@@ -1010,6 +1047,8 @@ servicio.limite._llamadas.clear()
 titulo("5 · descargar la especificación por URL")
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/openapi.json"}, headers=cab(a_admin))
 rev("por URL: la descarga, la analiza y devuelve el texto", r.status_code == 200 and r.json()["titulo"] == "Clima de prueba" and json.loads(r.json()["spec"]) == SPEC_31, r.text[:300])
+rev("…y la pide en JSON o en YAML, también sin decir que acepta texto", recibidas[-1]["ruta"] == "/openapi.json" and recibidas[-1]["cabeceras"].get("accept") == servicio.ACCEPT_SPEC
+    and "application/yaml" in servicio.ACCEPT_SPEC and "text/plain" not in servicio.ACCEPT_SPEC, recibidas[-1]["cabeceras"].get("accept"))
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": API + "/docs"}, headers=cab(a_admin))
 rev("una URL que devuelve HTML: 422 con el consejo de /openapi.json", r.status_code == 422 and "openapi.json" in r.json()["detail"], r.text)
 r = c.post("/conectores/analizar", json={"tenant": ORG_A, "url": "https://10.1.2.3/openapi.json"}, headers=cab(a_admin))
@@ -1633,6 +1672,203 @@ todo = json.dumps([c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a
                    auditoria.eventos({auditoria.CONNECTOR_CREATED, auditoria.CONNECTOR_UPDATED, auditoria.CONNECTOR_TESTED})], ensure_ascii=False, default=str)
 rev("el valor de la credencial no aparece ni en el conector, ni en el aviso, ni en la bitácora (CA-4)",
     not any(x in todo for x in (SECRETO_V, "otra-" + SECRETO_V, SECRETO_P, Autorizacion.secreto, Autorizacion.cliente, *Autorizacion.vigentes)), todo[:300])
+
+# ── [11] Token Bearer (NEX-686) ─────────────────────────────────────────────
+titulo("11 · Token Bearer (NEX-686)")
+servicio.limite._llamadas.clear()
+servicio.limite_consultas._llamadas.clear()
+TOKEN_T = "eyJhbGciOiJIUzI1NiJ9." + secrets.token_urlsafe(48) + "." + secrets.token_urlsafe(32)
+Autorizacion.vigentes.add(TOKEN_T)
+# Como muchas APIs hechas con FastAPI: la cabecera Authorization va declarada como un parámetro más, y obligatorio.
+CON_AUTHORIZATION = {"parameters": [{"name": "authorization", "in": "header", "required": True, "schema": {"type": "string"}}, {"name": "rfc", "in": "query", "schema": {"type": "string"}}]}
+SPEC_T = {
+    **SPEC_OAUTH,
+    "info": {"title": "Macro de prueba"},
+    "components": {"securitySchemes": {"Bearer": {"type": "http", "scheme": "Bearer", "bearerFormat": "JWT"}}},
+    "paths": {
+        "/saldo": {"get": {"operationId": "saldo", **CON_AUTHORIZATION}},
+        "/eco": {"get": {"operationId": "eco"}},
+        "/rechaza": {"get": {"operationId": "rechaza"}},
+        "/con-barra": {"get": {"operationId": "con_barra"}},
+        "/mover": {"post": {**SPEC_POST["paths"]["/mover"]["post"], **CON_AUTHORIZATION}},
+    },
+}
+
+
+def con_formas(**formas) -> bool:
+    return servicio.analizar_spec(json.dumps({**SPEC_T, "components": {"securitySchemes": formas}}))["bearer"]
+
+
+HTTP_BEARER, LLAVE = {"type": "http", "scheme": "bearer"}, {"type": "apiKey", "in": "header", "name": "X-API-Key"}
+a = servicio.analizar_spec(json.dumps(SPEC_T))
+rev("la especificación dice que se entra con un token Bearer: el análisis lo trae, para proponerlo", a["bearer"] is True and a["oauth2"] is None and con_formas(a=HTTP_BEARER, b=HTTP_BEARER))
+rev("…y no lo propone si no lo dice, si es otra forma, o si hay más de una y no se sabe cuál", not any((
+    servicio.analizar_spec(SPEC)["bearer"], servicio.analizar_spec(json.dumps(SPEC_OAUTH))["bearer"], servicio.analizar_spec(json.dumps(SWAGGER_2))["bearer"], con_formas(), con_formas(a=LLAVE),
+    con_formas(a=HTTP_BEARER, b=LLAVE), con_formas(a={"type": "http", "scheme": "basic"}), con_formas(a={"type": "http"}), con_formas(a=7, b="x"))))
+
+alta_t = {"tenant": ORG_A, "nombre": "Macro", "spec": json.dumps(SPEC_T), "operaciones": ["saldo", "eco", "rechaza", "con_barra", "mover"], "postAutorizadas": ["mover"],
+          "auth": {"tipo": "bearer", "secreto": TOKEN_T}}
+
+
+def token_en_base(identificador: str) -> str:
+    """El token como quedó guardado, y que no se guardó nada más con él."""
+    tipo_, nombre_, cifrado_, url_, permisos_ = en_la_base(identificador)
+    assert (tipo_, nombre_, url_, permisos_) == ("bearer", None, None, None) and TOKEN_T not in cifrado_, (tipo_, nombre_, url_, permisos_)
+    return Fernet(config.WEBHOOKS_CLAVE_CIFRADO.encode()).decrypt(cifrado_.encode()).decode()
+
+
+def con_token(identificador: str, **auth_nueva):
+    return c.put(f"/conectores/{identificador}", json={"tenant": ORG_A, "auth": {"tipo": "bearer", **auth_nueva}}, headers=cab(a_admin))
+
+
+r = c.post("/conectores/", json=alta_t, headers=cab(a_admin))
+ID_T = r.json().get("id", "") if r.status_code == 201 else ""
+rev("alta con «Token Bearer» y solo el token: 201; del token solo dice que está (CA-1, CA-5)",
+    r.status_code == 201 and r.json()["auth"] == {"tipo": "bearer", "nombre": "", "configurada": True, "vencimiento": None} and TOKEN_T not in r.text, r.text[:400])
+rev("en la base va cifrado y solo, sin la palabra «Bearer» ni nombre de cabecera", token_en_base(ID_T) == TOKEN_T)
+res = probar_p("saldo", {}, ID_T)
+rev("al probar, la API recibe UNA cabecera «Authorization: Bearer <token>» y contesta 200 (CA-2)",
+    res["ok"] and res["estatus"] == 200 and "1250.5" in res["cuerpo"] and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T], (res, len(recibidas[-1]["autorizaciones"])))
+rev("…sin pedir el parámetro «authorization» que la especificación declara obligatorio: lo pone el conector", "error" not in res or res["error"] is None, res)
+res = probar_p("saldo", {"authorization": "Bearer otro"}, ID_T)
+rev("…y si alguien lo manda, no pisa el token ni se repite la cabecera", res["ok"] and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T], res)
+r = c.get(f"/conectores/{ID_T}", params={"tenant": ORG_A}, headers=cab(a_admin))
+lista = next(x for x in c.get("/conectores/", params={"tenant": ORG_A}, headers=cab(a_admin)).json()["conectores"] if x["id"] == ID_T)
+rev("quien arma un proceso tampoco lo ve entre los parámetros; los demás sí", all([p["nombre"] for p in o["parametros"]] == {"saldo": ["rfc"], "mover": ["rfc", "monto"]}.get(o["id"], [])
+    for quien in (r.json(), lista) for o in quien["operaciones"]), [(o["id"], [p["nombre"] for p in o["parametros"]]) for o in lista["operaciones"]])
+servicio.limite_consultas._llamadas.clear()
+r = c.post(f"/conectores/{ID_T}/consultar", json={"tenant": ORG_A, "operacion": "saldo", "parametros": {}}, headers=cab(a_analista))
+rev("en un proceso, igual: 200 y la misma cabecera, sin que la vea quien lo ejecuta (CA-2)", r.status_code == 200 and r.json()["ok"] and r.json()["json"] == {"saldo": 1250.5}
+    and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T] and TOKEN_T not in r.text, r.text[:300])
+res = probar_p("mover", {"monto": "5"}, ID_T)
+rev("en una operación POST, también, con su cuerpo", res["ok"] and res["metodo"] == "POST" and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T] and recibidas[-1].get("json") == {"monto": 5}, res)
+r = c.put(f"/conectores/{ID_T}/busqueda", json={"tenant": ORG_A, "operaciones": ["saldo"]}, headers=cab(a_admin))
+ofrecida = [o for o in servicio.operaciones_en_busqueda(ORG_A) if o["conectorId"] == ID_T]
+res = servicio.para_la_busqueda(ORG_A, ID_T, "saldo")({"rfc": "XAXX010101000"})
+rev("y desde la Búsqueda: tampoco se le pide al modelo, y la API recibe la misma cabecera", r.status_code == 200 and [p["nombre"] for p in ofrecida[0]["parametros"]] == ["rfc"]
+    and res["ok"] and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T] and recibidas[-1]["consulta"] == {"rfc": ["XAXX010101000"]}, (r.text[:200], ofrecida, res))
+anotado.clear()
+logging.getLogger().addHandler(oido)
+res = probar_p("eco", {}, ID_T)
+redirigida = probar_p("con_barra", {}, ID_T)
+logging.getLogger().removeHandler(oido)
+rev("si la API repite lo que recibió, el token va tapado; en el log del servidor tampoco está (CA-5)", res["ok"] and "Bearer ••••" in res["cuerpo"]
+    and not any(TOKEN_T in x for x in (res["texto"], redirigida["texto"], "\n".join(anotado))), (res["cuerpo"][:300], [x for x in anotado if TOKEN_T in x]))
+
+# CA-3: como lo pegue, se guarda el token solo y la cabecera lleva el prefijo una vez.
+limpios, malos = 0, []
+FORMAS_DE_PEGARLO = ("Bearer {}", "bearer {}", "BEARER {}", "bEaReR    {}", "   {}   ", "\n{}\n", "\r\n\t Bearer \t {} \r\n", "Bearer\n{}", "Bearer Bearer {}", "Authorization: Bearer {}",
+                     "authorization:bearer {}", "\u00a0Bearer\u00a0{}\u200b", "\ufeff{}")
+for i, forma in enumerate(FORMAS_DE_PEGARLO):
+    if i % 2:  # la mitad al editar y la mitad al dar de alta
+        r = con_token(ID_T, secreto=forma.format(TOKEN_T))
+        quien = ID_T
+    else:
+        r = c.post("/conectores/", json={**alta_t, "nombre": f"Pegado {i}", "auth": {"tipo": "bearer", "nombre": "X-No-Se-Usa", "secreto": forma.format(TOKEN_T)}}, headers=cab(a_admin))
+        quien = r.json().get("id", "")
+    if r.status_code in (200, 201) and token_en_base(quien) == TOKEN_T and probar_p("saldo", {}, quien)["ok"] and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T] and TOKEN_T not in r.text:
+        limpios += 1
+    else:
+        malos.append((forma, r.status_code, r.text[:200]))
+rev("pegado con «Bearer» (como venga escrito), con espacios o saltos de línea, con el nombre de la cabecera o con invisibles: se guarda solo el token y el prefijo va una vez (CA-3)",
+    limpios == len(FORMAS_DE_PEGARLO), malos)
+r = con_token(ID_T, secreto="bearerABC-123")
+rev("un token que solo EMPIEZA con esas letras se respeta", r.status_code == 200 and token_en_base(ID_T) == "bearerABC-123", r.text[:200])
+r = con_token(ID_T, secreto="x" * servicio.MAX_TOKEN)
+probar_p("eco", {}, ID_T)
+rev("uno tan largo como un JWT cargado cabe y llega entero", r.status_code == 200 and recibidas[-1]["autorizaciones"] == ["Bearer " + "x" * servicio.MAX_TOKEN], r.text[:200])
+con_token(ID_T, secreto=TOKEN_T)
+
+
+def cuantos() -> int:
+    return sql.execute("SELECT COUNT(*) FROM nexus.connectors").fetchone()[0]
+
+
+# CA-4: sin token no se guarda, y se dice que falta.
+antes, malos = cuantos(), []
+for escrito in (..., None, "", "    ", "\n", "\u200b", "Bearer", "bearer", " BEARER \n", "Bearer Bearer", "Authorization: Bearer"):
+    r = c.post("/conectores/", json={**alta_t, "nombre": "Sin token", "auth": {"tipo": "bearer", **({} if escrito is ... else {"secreto": escrito})}}, headers=cab(a_admin))
+    if r.status_code != 400 or not r.json()["detail"].startswith("Falta el token"):
+        malos.append((escrito, r.status_code, r.text[:200]))
+rev("una credencial nueva sin token, o con solo la palabra «Bearer»: 400, dice que falta el token y no se guarda (CA-4)", not malos and cuantos() == antes, malos)
+malos = []
+for escrito in (TOKEN_T[:20] + " " + TOKEN_T[20:], TOKEN_T[:20] + "\n" + TOKEN_T[20:], f'"{TOKEN_T}"', "contraseña", TOKEN_T[:9] + "\u200b" + TOKEN_T[9:], "Basic dXN1YXJpbzpjbGF2ZQ==", "x" * (servicio.MAX_TOKEN + 1)):
+    r = c.post("/conectores/", json={**alta_t, "nombre": "Mal copiado", "auth": {"tipo": "bearer", "secreto": escrito}}, headers=cab(a_admin))
+    if r.status_code != 400 or "El token" not in r.json()["detail"] or escrito[:12] in r.text:
+        malos.append((escrito[:30], r.status_code, r.text[:200]))
+rev("lo que no puede ser un token (partido en dos, con comillas, con acentos, demasiado largo): 400 con el motivo y sin repetir lo escrito", not malos and cuantos() == antes, malos)
+
+# CA-5: al editar, vacío conserva el guardado.
+guardado_t = en_la_base(ID_T)
+for que, cambio in (("cambiar solo el nombre", {"nombre": "Macro MX"}), ("mandar la autenticación sin el token", {"auth": {"tipo": "bearer"}}), ("mandar el token vacío", {"auth": {"tipo": "bearer", "secreto": "  \n"}}),
+                    ("mandarlo nulo", {"auth": {"tipo": "bearer", "nombre": None, "secreto": None}})):
+    r = c.put(f"/conectores/{ID_T}", json={"tenant": ORG_A, **cambio}, headers=cab(a_admin))
+    rev(f"al editar, {que} conserva el token guardado (CA-5)", r.status_code == 200 and r.json()["auth"]["configurada"] and en_la_base(ID_T) == guardado_t and TOKEN_T not in r.text, r.text[:300])
+rev("…y sigue funcionando", probar_p("saldo", {}, ID_T)["ok"])
+r = con_token(ID_T, secreto="Bearer ")
+rev("pero escribir solo «Bearer» no lo conserva en silencio: 400, y no cambia nada", r.status_code == 400 and "deja el campo vacío para conservar el guardado" in r.json()["detail"] and en_la_base(ID_T) == guardado_t, r.text)
+OTRO_T = "otro." + secrets.token_urlsafe(24)
+Autorizacion.vigentes.add(OTRO_T)
+r = con_token(ID_T, secreto="Bearer " + OTRO_T)
+res = probar_p("saldo", {}, ID_T)
+rev("escribir uno nuevo lo cambia", r.status_code == 200 and res["ok"] and recibidas[-1]["autorizaciones"] == ["Bearer " + OTRO_T], (r.text[:200], res))
+guardado_t = en_la_base(ID_T)
+r = c.put(f"/conectores/{ID_T}", json={"tenant": ORG_A, "urlBase": OTRO, "auth": {"tipo": "bearer"}}, headers=cab(a_admin))
+rev("si la URL base pasa a otro servidor, el token no se le entrega: 400, pide escribirlo otra vez", r.status_code == 400 and r.json()["detail"] == "La URL base cambió a otro servidor: escribe otra vez el token."
+    and en_la_base(ID_T) == guardado_t, r.text)
+r = c.put(f"/conectores/{ID_T}", json={"tenant": ORG_A, "urlBase": OTRO, "auth": {"tipo": "bearer", "secreto": OTRO_T}}, headers=cab(a_admin))
+rev("…y escribiéndolo, sí", r.status_code == 200 and r.json()["urlBase"] == OTRO, r.text[:200])
+c.put(f"/conectores/{ID_T}", json={"tenant": ORG_A, "urlBase": API + "/v1", "auth": {"tipo": "bearer", "secreto": OTRO_T}}, headers=cab(a_admin))
+
+# El vencimiento (NEX-679), igual que en las demás.
+guardado_t = en_la_base(ID_T)
+r = con_token(ID_T, vence=dia(-1))
+antes_de = len(recibidas)
+res = probar_p("saldo", {}, ID_T)
+rev("con su fecha de vencimiento, opcional: vencido no se llama a la API, y se avisa (CA-1)", r.status_code == 200 and r.json()["auth"]["vencimiento"]["estado"] == "vencida" and en_la_base(ID_T) == guardado_t
+    and res.get("credencialVencida") is True and len(recibidas) == antes_de and ID_T in [x["id"] for x in avisos().json()["porVencer"]], (r.text[:200], res))
+con_token(ID_T, vence="")
+res = probar_p("rechaza", {}, ID_T)
+rev("si la API lo rechaza (401) se marca como en las demás", res["estatus"] == 401 and res.get("credencialVencida") is True, res)
+
+# CA-6: los que ya mandan su token con «una cabecera», igual que antes.
+r = c.post("/conectores/", json={**alta_t, "nombre": "A mano", "auth": {"tipo": "header", "nombre": "Authorization", "secreto": "Bearer " + TOKEN_T}}, headers=cab(a_admin))
+ID_M = r.json().get("id", "")
+de_antes = en_la_base(ID_M)
+res = probar_p("eco", {}, ID_M)
+rev("un conector con «una cabecera» y Authorization manda exactamente lo que se escribió (CA-6)", r.json()["auth"] == {"tipo": "header", "nombre": "Authorization", "configurada": True, "vencimiento": None}
+    and res["ok"] and recibidas[-1]["autorizaciones"] == ["Bearer " + TOKEN_T], (r.text[:200], res))
+rev("…y si la API repite el token, solo o con la palabra, va tapado", '"portador": "••••"' in res["cuerpo"] and TOKEN_T not in res["texto"], res["cuerpo"][:400])
+r = c.put(f"/conectores/{ID_M}", json={"tenant": ORG_A, "nombre": "A mano, renombrado", "auth": {"tipo": "header", "nombre": "Authorization"}}, headers=cab(a_admin))
+rev("…editarlo no pide otra vez su credencial, y se le siguen enseñando los mismos parámetros", r.status_code == 200 and en_la_base(ID_M) == de_antes and probar_p("eco", {}, ID_M)["ok"]
+    and [p["nombre"] for p in r.json()["operaciones"][0]["parametros"]] == ["authorization", "rfc"], r.text[:300])
+r = c.post("/conectores/", json={**alta_t, "nombre": "Sin Bearer", "auth": {"tipo": "header", "nombre": "Authorization", "secreto": TOKEN_T}}, headers=cab(a_admin))
+res = probar_p("eco", {}, r.json().get("id", ""))
+rev("…y ahí el prefijo no se agrega: es lo que ya hacía", recibidas[-1]["autorizaciones"] == [TOKEN_T], res)
+r = con_token(ID_M)
+rev("pasar uno de «una cabecera» a «Token Bearer» pide el token: 400 sin él y no cambia nada", r.status_code == 400 and r.json()["detail"].startswith("Falta el token") and en_la_base(ID_M) == de_antes, r.text)
+r = con_token(ID_M, secreto=TOKEN_T)
+rev("…con él, cambia, y ya no guarda nombre de cabecera", r.status_code == 200 and token_en_base(ID_M) == TOKEN_T and probar_p("saldo", {}, ID_M)["ok"], r.text[:200])
+r = c.put(f"/conectores/{ID_M}", json={"tenant": ORG_A, "auth": {"tipo": "header", "nombre": "X-API-Key"}}, headers=cab(a_admin))
+rev("al revés, el token no se reutiliza como otra credencial: 400", r.status_code == 400 and token_en_base(ID_M) == TOKEN_T, r.text)
+r = c.put(f"/conectores/{ID_M}", json={"tenant": ORG_A, "auth": {"tipo": "none"}}, headers=cab(a_admin))
+rev("quitar la autenticación borra el token", r.status_code == 200 and en_la_base(ID_M) == ("none", None, None, None, None), r.text[:200])
+
+# La bitácora, Monitor y la base.
+eventos = auditoria.eventos({auditoria.CONNECTOR_CREATED, auditoria.CONNECTOR_UPDATED, auditoria.CONNECTOR_TESTED})
+suyos = [e for e in eventos if e.get("conector") == ID_T]
+rev("la bitácora dice que es un token Bearer y cuándo cambió, nunca cuál (CA-5)", any(e.get("autenticacion") == "bearer" for e in suyos) and any(e.get("campos") == ["credencial"] for e in suyos)
+    and not any(t in json.dumps(eventos, default=str) for t in (TOKEN_T, OTRO_T)), suyos[:3])
+panorama = monitor()
+rev("Nexus Monitor sabe con qué se autentica, sin el token", TOKEN_T not in panorama["texto"] and OTRO_T not in panorama["texto"]
+    and [x["autenticacion"] for o in panorama["organizaciones"] for x in o["conectores"] if x.get("id") == ID_T or x.get("nombre") == "Macro MX"] == ["bearer"], [x for o in panorama["organizaciones"] for x in o["conectores"]][:2])
+negadas = 0
+for cambio in ("authName = N'Authorization'", "authSecretEncrypted = NULL", "authTokenUrl = N'https://auth.ejemplo.com/token'", "authScopes = N'leer'", "authType = 'token'"):
+    try:
+        sql.execute(f"UPDATE nexus.connectors SET {cambio} WHERE publicId = ?", ID_T)
+    except pyodbc.IntegrityError:
+        negadas += 1
+rev("la base no deja un «bearer» sin token, ni con nombre de cabecera, dirección o permisos, ni un tipo desconocido", negadas == 5, negadas)
 
 servidor.shutdown()
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

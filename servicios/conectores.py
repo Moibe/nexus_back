@@ -9,8 +9,8 @@ constructor-agente-rag (el mismo autor, la misma lógica), adaptada a Biblioratu
 Quien administra una organización pega la especificación (JSON o YAML; OpenAPI 3.0/3.1 o Swagger 2) o da su dirección, y el servidor la ANALIZA:
 saca las operaciones de LECTURA (GET) con sus parámetros —dónde viaja cada uno (ruta, consulta o cabecera), si es obligatorio, su tipo, sus valores
 válidos, un ejemplo y su valor por omisión— y la URL base que declara. Elige cuáles exponer, le pone nombre y, si la API la pide, la credencial
-(una cabecera, un parámetro o usuario y contraseña). Después puede PROBAR cada operación: el servidor la llama con los parámetros que dé y enseña
-la respuesta. Un conector trae información a Biblioratum, no cambia nada en el sistema del tercero.
+(un token Bearer, una cabecera, un parámetro o usuario y contraseña). Después puede PROBAR cada operación: el servidor la llama con los parámetros que
+dé y enseña la respuesta. Un conector trae información a Biblioratum, no cambia nada en el sistema del tercero.
 
 Los procesos del motor de reglas lo consultan con `consultar` («Consultar API»). La Búsqueda también, pero solo con las operaciones que quien administra
 le deje usar (`permitir_en_busqueda`, NEX-659; ver `servicios/busqueda_conectores.py`). Para eso hace falta saber qué DATOS trae cada una: los que declara
@@ -43,6 +43,21 @@ autenticación, sí.
 
 Tampoco sale por un costado: si la API la repite en su respuesta, se tapa antes de enseñarla, y la dirección de la llamada no se escribe en el log del
 servidor (`logging_config.llamada_reservada`), porque ahí puede ir la credencial o el dato de una persona.
+
+## Token Bearer
+
+NEX-686, 2026-12-28, migración `0043`: «quiero pegar solo el token, para que Biblioratum arme la cabecera y la conexión no falle por un error de captura».
+Con «una cabecera» había que escribir Authorization y anteponer «Bearer » al valor; quien lo olvidaba recibía un 401 que parecía una credencial vencida.
+Con este tipo se guarda el token SOLO y la cabecera `Authorization: Bearer <token>` la arma `ejecutar`, igual al probar, en un proceso y en la Búsqueda:
+
+- lo que se pega se limpia (`_auth_bearer`): los espacios y saltos de línea de las orillas y la palabra «Bearer», como venga escrita, así que el prefijo
+  va una sola vez. Lo que queda tiene que poder ser un token: con un espacio, unas comillas o un carácter invisible en medio no se guarda, porque la API
+  lo rechazaría sin decir por qué;
+- si la especificación declara `Authorization` como un parámetro más, no se le pide a nadie ni se manda lo que traiga (`_pide`): la pone el conector. Lo
+  mismo con OAuth2;
+- si la especificación dice que la API usa Bearer (`_bearer_declarado`), la ventana de alta ya lo propone.
+
+Los conectores que ya mandan su token con «una cabecera» siguen igual.
 
 ## OAuth2 (client credentials)
 
@@ -130,7 +145,11 @@ MAX_OPERACIONES = 300
 #: Cuántos de los valores que acepta un parámetro se guardan. Con estos puede haber más: la API del clima tiene uno que acepta 356.
 MAX_OPCIONES = 60
 LLAMADAS_POR_MINUTO = 30
-AUTH_TIPOS = ("none", "header", "query", "basic", "oauth2")
+AUTH_TIPOS = ("none", "bearer", "header", "query", "basic", "oauth2")
+#: Con estas la cabecera Authorization la arma el servidor con el token.
+AUTH_CON_TOKEN = ("bearer", "oauth2")
+#: Un token Bearer puede ser un JWT, más largo que una llave: es lo más que cabe, ya cifrado, en `authSecretEncrypted`.
+MAX_TOKEN = 2900
 MAX_CLIENT_ID = 500
 MAX_PERMISOS = 1000
 #: Lo que cabe en `authSecretEncrypted` ya cifrado.
@@ -153,6 +172,11 @@ MAX_BYTES_ARCHIVO_DE_PRUEBA = 8 * 1024 * 1024
 DIAS_DE_AVISO = 3
 _MEXICO = timezone(timedelta(hours=-6))
 USER_AGENT = "Biblioratum-Conectores/1.0"
+#: Qué se pide al llamar una operación: JSON y, si no lo hay, lo que la API dé. No se nombra `text/plain`: hay APIs que a quien dice que acepta texto lo
+#: mandan, con un 307, a la página de documentación de esa ruta (ART Hub, 2026-12-28: no contestaba ninguna de sus operaciones).
+ACCEPT = "application/json, */*;q=0.5"
+#: Y al descargar la especificación, que puede venir en YAML.
+ACCEPT_SPEC = "application/json, application/yaml, text/yaml, */*;q=0.5"
 PREFIJO_ID = "conector-"
 _RE_ID = re.compile(r"^conector-[0-9a-f]{32}$")
 # Cabeceras que un parámetro de la especificación no puede poner: las arma el servidor.
@@ -309,10 +333,30 @@ def _url_base_sugerida(doc: dict) -> str:
     return ""
 
 
+#: Lo que mide el id de una operación, con todo y el sufijo que lo hace único.
+MAX_ID_DE_OPERACION = 64
+
+
 def _id_de_operacion(operation_id: Any, ruta: str, metodo: str = "get") -> str:
     base = operation_id if isinstance(operation_id, str) and operation_id.strip() else f"{metodo}_" + re.sub(r"[{}]", "", ruta)
     base = re.sub(r"_+", "_", re.sub(r"[^a-zA-Z0-9_-]+", "_", base)).strip("_")
-    return (base or "operacion")[:64]
+    return (base or "operacion")[:MAX_ID_DE_OPERACION]
+
+
+def _hacer_unicos(operaciones: list[dict]) -> None:
+    """Que ningún id se repita, aunque la especificación repita un `operationId` o no los traiga y dos rutas largas se queden iguales al recortarlas (NEX-680:
+    las de Macro Art). La primera con un id lo conserva, porque con él la guardan los conectores que ya existen; a las demás se les pone un sufijo, y el
+    recorte se hace ANTES de ponerlo. Tampoco se toma el id que otra operación ya trae por su cuenta."""
+    propios = {o["id"] for o in operaciones}
+    usados: set[str] = set()
+    siguiente: dict[str, int] = {}
+    for o in operaciones:
+        base = o["id"]
+        while o["id"] in usados or (o["id"] != base and o["id"] in propios):
+            siguiente[base] = siguiente.get(base, 1) + 1
+            sufijo = f"_{siguiente[base]}"
+            o["id"] = base[: MAX_ID_DE_OPERACION - len(sufijo)] + sufijo
+        usados.add(o["id"])
 
 
 def _esquema_efectivo(doc: dict, esquema: Any) -> dict:
@@ -632,15 +676,27 @@ def _cuerpo_declarado(doc: dict, item: dict, op: dict) -> tuple[str | None, str 
     return "json", next((t for t in consume if _forma_de(t) == "json"), "application/json"), _parametros_de_cuerpo(doc, entero.get("schema") or {}, "json", bool(entero.get("required")))
 
 
-def _oauth2_declarado(doc: dict, url_base: str) -> dict | None:
-    """Lo que la especificación dice de su OAuth2 con client credentials, para no tener que escribirlo: `{urlToken, permisos: [{nombre, descripcion}]}`,
-    o None si no lo declara. En OpenAPI 3 va en `components.securitySchemes` (flujo `clientCredentials`); en Swagger 2, en `securityDefinitions`
-    (flujo `application`). Una dirección relativa se completa con la URL base."""
+def _formas_de_autenticarse(doc: dict) -> list[dict]:
+    """Los esquemas de seguridad que declara la especificación: en OpenAPI 3, `components.securitySchemes`; en Swagger 2, `securityDefinitions`."""
     componentes = doc.get("components") if isinstance(doc.get("components"), dict) else {}
     esquemas = componentes.get("securitySchemes") or doc.get("securityDefinitions")
-    for esquema in (esquemas.values() if isinstance(esquemas, dict) else ()):
-        esquema = _resolver_ref(doc, esquema)
-        if not isinstance(esquema, dict) or esquema.get("type") != "oauth2":
+    resueltos = [_resolver_ref(doc, e) for e in esquemas.values()] if isinstance(esquemas, dict) else []
+    return [e for e in resueltos if isinstance(e, dict)]
+
+
+def _bearer_declarado(doc: dict) -> bool:
+    """¿La especificación dice que a la API se entra con un token Bearer, y con nada más? (`type: http`, `scheme: bearer`.) Con otra forma además de esa no
+    se sabe cuál es la de quien la conecta."""
+    formas = _formas_de_autenticarse(doc)
+    return bool(formas) and all(e.get("type") == "http" and str(e.get("scheme") or "").strip().lower() == "bearer" for e in formas)
+
+
+def _oauth2_declarado(doc: dict, url_base: str) -> dict | None:
+    """Lo que la especificación dice de su OAuth2 con client credentials, para no tener que escribirlo: `{urlToken, permisos: [{nombre, descripcion}]}`,
+    o None si no lo declara (en OpenAPI 3, el flujo `clientCredentials`; en Swagger 2, `application`). Una dirección relativa se completa con la URL
+    base."""
+    for esquema in _formas_de_autenticarse(doc):
+        if esquema.get("type") != "oauth2":
             continue
         flujos = esquema.get("flows")
         flujo = flujos.get("clientCredentials") if isinstance(flujos, dict) else (esquema if esquema.get("flow") == "application" else None)
@@ -658,9 +714,9 @@ def _oauth2_declarado(doc: dict, url_base: str) -> dict | None:
 
 
 def analizar_spec(texto: str) -> dict:
-    """`{titulo, version, urlBaseSugerida, operaciones: [...], ignoradas, oauth2}`: las operaciones GET y, después, las POST (NEX-680; cada una dice su
-    `metodo`, y las POST, además, la forma de su `cuerpo`). `ignoradas` cuenta las demás (PUT, PATCH, DELETE y las POST cuyo cuerpo no se sabe mandar).
-    `oauth2`: ver `_oauth2_declarado`."""
+    """`{titulo, version, urlBaseSugerida, operaciones: [...], ignoradas, oauth2, bearer}`: las operaciones GET y, después, las POST (NEX-680; cada una
+    dice su `metodo`, y las POST, además, la forma de su `cuerpo`). `ignoradas` cuenta las demás (PUT, PATCH, DELETE y las POST cuyo cuerpo no se sabe
+    mandar). `oauth2` y `bearer`: ver `_oauth2_declarado` y `_bearer_declarado`."""
     return _analizar(_cargar_spec(texto))[0]
 
 
@@ -735,13 +791,7 @@ def _analizar(doc: dict) -> tuple[dict, dict[str, dict]]:
         crudas.append(cruda)
     if not operaciones:
         raise Invalido("La especificación no tiene ninguna operación que se pueda consultar (GET, o POST con un cuerpo que se sepa mandar).")
-    # Ids únicos aunque la especificación repita un operationId.
-    usados: dict[str, int] = {}
-    for o in operaciones:
-        n = usados.get(o["id"], 0)
-        usados[o["id"]] = n + 1
-        if n:
-            o["id"] = f"{o['id']}_{n + 1}"[:64]
+    _hacer_unicos(operaciones)
     info = doc.get("info") if isinstance(doc.get("info"), dict) else {}
     version = f"OpenAPI {doc['openapi']}" if doc.get("openapi") else f"Swagger {doc.get('swagger')}"
     url_base = _url_base_sugerida(doc)[:MAX_URL]
@@ -752,6 +802,7 @@ def _analizar(doc: dict) -> tuple[dict, dict[str, dict]]:
         "operaciones": operaciones,
         "ignoradas": ignoradas,
         "oauth2": _oauth2_declarado(doc, url_base),
+        "bearer": _bearer_declarado(doc),
     }, {o["id"]: cruda for o, cruda in zip(operaciones, crudas)}
 
 
@@ -972,7 +1023,7 @@ def _pedir(url: str, *, params: list[tuple[str, str]] | None = None, headers: di
         consulta = "&".join(x for x in (consulta, urlencode(params, doseq=True)) if x)
     destino = f"{esquema}://{destino_ip}:{puerto}{direccion.path or '/'}" + (f"?{consulta}" if consulta else "")
     cabeceras = {
-        "Accept": "application/json, application/yaml, text/yaml, text/plain;q=0.8, */*;q=0.5",
+        "Accept": ACCEPT,
         "User-Agent": USER_AGENT,
         **(headers or {}),
         "Host": nombre if puerto == defecto else f"{nombre}:{puerto}",
@@ -1029,7 +1080,7 @@ def descargar_spec(tenant: str, url: str) -> str:
     limite.tomar(tenant)
     actual = url.strip()
     for _ in range(MAX_REDIRECCIONES_SPEC + 1):
-        r = _pedir(actual, maximo=MAX_BYTES_SPEC + 1)
+        r = _pedir(actual, maximo=MAX_BYTES_SPEC + 1, headers={"Accept": ACCEPT_SPEC})
         if 300 <= r["estatus"] < 400 and r["ubicacion"]:
             actual = r["ubicacion"]
             continue
@@ -1451,6 +1502,14 @@ def _fecha_larga(d: date) -> str:
     return f"{d.day} de {_MESES[d.month - 1]} de {d.year}"
 
 
+def _pide(tipo_auth: str, parametros: list[dict]) -> list[dict]:
+    """Los parámetros que hay que darle a una operación. Si el conector se autentica con un token (Bearer u OAuth2), la cabecera Authorization la pone el
+    servidor: aunque la especificación la declare como un parámetro más, y hasta obligatorio, no se le pide a nadie ni se manda lo que traiga."""
+    if tipo_auth not in AUTH_CON_TOKEN:
+        return parametros
+    return [p for p in parametros if not (p.get("en") == "header" and str(p.get("nombre", "")).strip().lower() == "authorization")]
+
+
 def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = False, archivo_de: Callable[[Any], _Archivo] | None = None) -> dict:
     """Llama a la operación con `argumentos` y la credencial del conector. `{ok, metodo, estatus, url, ms, tipoContenido, esJson, cuerpo, recortado,
     error}`; en `url` la credencial que viaja en la consulta va tapada, y en la respuesta también, si la API la repite. Con OAuth2 trae además
@@ -1462,12 +1521,13 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
     (no se llama a la API), no se consiguió el token de OAuth2, o la API contestó 401 a un conector que sí lleva credencial."""
     ruta = operacion["ruta"]
     metodo = "POST" if operacion.get("metodo") == "POST" else "GET"
+    tipo = fila.get("authType") or "none"
     params: list[tuple[str, str]] = []
     params_mostrados: list[tuple[str, str]] = []
     headers: dict[str, str] = {}
     del_cuerpo: list[tuple[dict, Any]] = []
     faltan = []
-    for p in operacion.get("parametros", []):
+    for p in _pide(tipo, operacion.get("parametros", [])):
         valor = argumentos.get(p["nombre"]) if isinstance(argumentos, dict) else None
         if isinstance(valor, str):
             valor = valor.strip()
@@ -1515,7 +1575,6 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
 
     auth = None
     secretos: tuple[str, ...] = ()
-    tipo = fila.get("authType") or "none"
     url = fila["baseUrl"].rstrip("/") + "/" + ruta.lstrip("/")
     vence = _fecha(fila.get("authExpiresOn"))
     if tipo != "none" and vence is not None and vence < _hoy():
@@ -1523,11 +1582,15 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
         mostrada = url + ("?" + urlencode(params_mostrados) if params_mostrados else "")
         return {**vacio, "url": mostrada, "credencialVencida": True,
                 "error": f"La credencial del conector venció el {_fecha_larga(vence)}. Actualízala en Configuración › Conectores."}
-    if tipo in ("header", "query", "basic"):
+    if tipo == "bearer":
+        token = _descifrar(fila["authSecretEncrypted"])
+        headers["Authorization"], secretos = f"Bearer {token}", (token,)
+    elif tipo in ("header", "query", "basic"):
         secreto = _descifrar(fila["authSecretEncrypted"]) if fila.get("authSecretEncrypted") else ""
         secretos = (secreto,)
         if tipo == "header" and secreto:
             headers[fila["authName"]] = secreto
+            secretos = (secreto, secreto.split(None, 1)[-1])  # «Bearer abc»: lo que una API repite suele ser «abc»
         elif tipo == "query" and secreto:
             params.append((fila["authName"], secreto))
             params_mostrados.append((fila["authName"], "••••"))
@@ -1539,7 +1602,6 @@ def ejecutar(fila: dict, operacion: dict, argumentos: dict, con_json: bool = Fal
     del_token: dict = {}
     try:
         if tipo == "oauth2":
-            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}  # la pone el token, no un parámetro
             token, del_token["token"] = _token_oauth2(fila)
             headers["Authorization"], secretos = f"Bearer {token}", (token,)
         r = _pedir(url, params=params, headers=headers, auth=auth, **envio)
@@ -1640,17 +1702,18 @@ def _operaciones_limpias(ops: list[dict]) -> list[dict]:
 
 
 def _publica(f: dict, spec: str | None = None) -> dict:
+    operaciones = _operaciones_limpias(json.loads(f["operationsJson"] or "[]"))
     d = {
         "id": f["publicId"],
         "nombre": f["name"],
         "descripcion": f["description"] or "",
         "urlBase": f["baseUrl"],
         "titulo": f["specTitle"] or "",
-        "operaciones": _operaciones_limpias(json.loads(f["operationsJson"] or "[]")),
+        "operaciones": [{**o, "parametros": _pide(f["authType"], o.get("parametros") or [])} for o in operaciones],
         "busqueda": [o["id"] for o in json.loads(f["searchOperationsJson"] or "[]")],  # las que puede usar la Búsqueda (NEX-659)
         "auth": {
             "tipo": f["authType"],
-            "nombre": f["authName"] or "",  # en OAuth2, siempre vacío: el client id va cifrado con el secret
+            "nombre": f["authName"] or "",  # vacío en Bearer (no hay nada que nombrar) y en OAuth2 (el client id va cifrado con el secret)
             "configurada": bool(f["conSecreto"]),
             **({"urlToken": f["authTokenUrl"], "permisos": f["authScopes"] or ""} if f["authType"] == "oauth2" else {}),
             # NEX-679: hasta cuándo sirve la credencial, si quien administra lo anotó, y cómo va (`vigente`, `por_vencer` o `vencida`).
@@ -1817,6 +1880,8 @@ def _credencial(datos: dict, previa: _Auth | None) -> _Auth:
         previa = None
     if tipo == "oauth2":
         return _auth_oauth2(datos, previa)
+    if tipo == "bearer":
+        return _auth_bearer(datos, previa)
     nombre = datos.get("nombre")
     nombre = (nombre if isinstance(nombre, str) else "").strip()
     if not nombre:
@@ -1860,6 +1925,33 @@ def _de_credencial(texto: Any, tope: int, que: str) -> str:
     if texto and not re.fullmatch(r"[\x20-\x7e]+", texto):
         raise Invalido(f"{que} trae un carácter que no se acepta (un acento, un salto de línea o uno invisible). Vuelve a copiarlo.")
     return texto
+
+
+#: Lo que viene pegado con el token cuando se copia de un ejemplo: el nombre de la cabecera y la palabra «Bearer», a veces dos veces. Un token que solo
+#: EMPIEZA con esas letras, sin un espacio después, no se toca.
+_RE_ANTES_DEL_TOKEN = re.compile(r"(?:authorization\s*:\s*)?(?:bearer(?:\s+|$))*", re.IGNORECASE)
+#: Los espacios de cualquier tipo y los caracteres invisibles que se cuelan al copiar de un correo o de un PDF.
+_ORILLAS = "".join(c for c in map(chr, range(0x3001)) if c.isspace()) + "\u200b\u200c\u200d\u2060\ufeff"
+
+
+def _auth_bearer(datos: dict, previa: _Auth | None) -> _Auth:
+    """El token que se pegó, sin sus orillas ni la palabra «Bearer» (NEX-686): el prefijo lo pone el servidor al llamar, una sola vez."""
+    escrito = (datos["secreto"] if isinstance(datos.get("secreto"), str) else "").strip(_ORILLAS)
+    token = escrito[_RE_ANTES_DEL_TOKEN.match(escrito).end():]
+    if not token:
+        guardado = previa.cifrado if previa is not None else None
+        if not escrito and guardado:
+            return _Auth("bearer", None, guardado)  # el campo vacío conserva el que hay
+        if not escrito:
+            raise Invalido("Falta el token: pega el que te dio la API.")
+        # Escribir solo «Bearer» no conserva el guardado: quien lo hizo quería cambiar el token, y creería que lo cambió.
+        raise Invalido("Falta el token: solo está la palabra «Bearer», que Biblioratum ya agrega. "
+                       + ("Pega el token nuevo, o deja el campo vacío para conservar el guardado." if guardado else "Pega el que te dio la API."))
+    if len(token) > MAX_TOKEN:
+        raise Invalido(f"El token no puede pasar de {MAX_TOKEN} caracteres.")
+    if not re.fullmatch(r"[\x21\x23-\x26\x28-\x7e]+", token):  # lo visible del ASCII, sin las comillas
+        raise Invalido("El token trae un espacio, un salto de línea, unas comillas u otro carácter que un token no lleva. Vuelve a copiarlo.")
+    return _Auth("bearer", None, _cifrar(token))
 
 
 def _auth_oauth2(datos: dict, previa: _Auth | None) -> _Auth:
@@ -1958,7 +2050,7 @@ def actualizar(tenant: str, actor: str, identificador: str, cambios: dict) -> tu
             auth = _auth(cambios["auth"], previa) if isinstance(cambios.get("auth"), dict) else previa
             # La credencial es del servidor para el que se escribió: si la URL base apunta a otro, conservarla sería entregársela a quien sea.
             if auth.cifrado is not None and auth.cifrado == previa.cifrado and not _mismo_servidor(actual["baseUrl"], _url_permitida(url)):
-                que = "el client id y el secret" if auth.tipo == "oauth2" else "la credencial de la API"
+                que = {"oauth2": "el client id y el secret", "bearer": "el token"}.get(auth.tipo, "la credencial de la API")
                 raise Invalido(f"La URL base cambió a otro servidor: escribe otra vez {que}.")
             # Lo que ya no se expone tampoco lo usa la Búsqueda, y qué trae cada operación se vuelve a leer de la especificación (NEX-659).
             en_busqueda = [o["id"] for o in json.loads(actual["searchOperationsJson"] or "[]")]
@@ -2139,7 +2231,7 @@ def operaciones_en_busqueda(tenant: str) -> list[dict]:
     """Lo que la Búsqueda de la organización puede consultar: `[{conectorId, conector, id, titulo, descripcion, parametros, datos}]`."""
     with tablas.lectura() as cur:
         cur.execute(
-            "SELECT publicId, name, operationsJson, searchOperationsJson, learnedFieldsJson FROM nexus.connectors "
+            "SELECT publicId, name, authType, operationsJson, searchOperationsJson, learnedFieldsJson FROM nexus.connectors "
             "WHERE tenant = ? AND searchOperationsJson IS NOT NULL ORDER BY connectorId", tenant,
         )
         conectores = tablas.filas(cur)
@@ -2149,7 +2241,7 @@ def operaciones_en_busqueda(tenant: str) -> list[dict]:
         aprendidos = json.loads(f["learnedFieldsJson"] or "{}")
         salida += [
             {"conectorId": f["publicId"], "conector": f["name"], "id": o["id"], "titulo": o["resumen"] or o["id"], "descripcion": o["descripcion"],
-             "parametros": o["parametros"], "datos": _conocidos(permitida["datos"], aprendidos.get(o["id"], []))}
+             "parametros": _pide(f["authType"], o["parametros"]), "datos": _conocidos(permitida["datos"], aprendidos.get(o["id"], []))}
             for permitida in json.loads(f["searchOperationsJson"]) if (o := expuestas.get(permitida["id"])) and not _es_post(o)
         ]
     return salida

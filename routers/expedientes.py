@@ -225,7 +225,8 @@ def crear(entrada: NuevoExpediente, authorization: str | None = Header(default=N
         "Cada documento trae su `tipoDocumental` y su `verificacion`, la misma que al ver un expediente (`null` si nunca se ha intentado extraer), "
         "con `sinValor`, `datoInvalido` y `confianzaBaja`: de los campos que siguen pidiendo revisión, cuántos vinieron sin valor, cuántos con un dato que no "
         "puede ser (NEX-675: un RFC, CURP, folio fiscal, clave de elector o fecha imposibles, o un total que no cuadra) y cuántos con confianza menor a su umbral, "
-        "y `tipoAMano` (NEX-676, como al ver un expediente)."
+        "y `tipoAMano` (NEX-676, como al ver un expediente). También su `clasificacion` y su `generico`, como al ver un expediente: con ellos se sabe que uno sin tipo "
+        "documental, o de clasificación dudosa, está en duda. Aquí `generico` solo dice si se aceptó (`aceptado`)."
     ),
 )
 def listar_documentos(
@@ -240,13 +241,38 @@ def listar_documentos(
         raise _tenant_invalido(exc) from exc
     except ErrorAlmacen as exc:
         raise almacen_no_disponible(exc) from exc
-    # HU 2 de HITL (NEX-619, 2026-12-11): «Archivos procesados» filtra lo que requiere revisión y lo ordena por motivo. Si la lectura falla, sin ella.
-    try:
-        verificacion = datos_extraidos.verificaciones_de(tenant, [d["id"] for d in docs])
-    except Exception:  # noqa: BLE001
-        logger.exception("No se pudo leer la verificación de los documentos")
-        verificacion = {}
-    return {"documentos": [{**d, "verificacion": verificacion.get(d["id"])} for d in docs]}
+    # HU 2 de HITL (NEX-619, 2026-12-11): «Archivos procesados» filtra lo que requiere revisión y lo ordena por motivo. Desde el 2026-12-28 (QA) lo decide con lo
+    # MISMO que el expediente: sin la clasificación, un documento sin tipo salía aquí sin estado ni motivo y en su expediente «En duda».
+    return {"documentos": [_en_lista(d) for d in _con_estado(tenant, docs)]}
+
+
+#: De cuántos documentos se dice el estado en una consulta.
+MAX_ESTADOS = 100
+
+
+@router.get(
+    "/documentos/estados",
+    tags=["Expedientes"],
+    summary="En qué estado están unos documentos",
+    description=(
+        "De cada documento de `ids` (hasta 100), lo que dice en qué estado está: `tipoDocumental`, `verificacion`, `clasificacion` y `generico`, igual que en "
+        "`GET /expedientes/documentos`. Con esto la pantalla de inicio dice lo mismo que «Archivos procesados» de lo que se acaba de procesar. Un documento que no "
+        "existe o es de otra organización viene con todo en `null`, como uno que nunca se ha procesado."
+    ),
+)
+def estados_de_documentos(
+    tenant: str = Query(..., description="La organización"),
+    ids: list[str] = Query(..., min_length=1, max_length=MAX_ESTADOS, description="Los documentos (`documento-…`), repitiendo el parámetro"),
+    authorization: str | None = Header(default=None),
+):
+    aislamiento.exigir(authorization, tenant, "expediente")
+    return {"documentos": [_en_lista(d) for d in _con_estado(tenant, _con_tipo(tenant, [{"id": i} for i in dict.fromkeys(ids)]))]}
+
+
+def _en_lista(d: dict) -> dict:
+    """Un documento de `_con_estado` para una lista de la organización, siempre con las mismas llaves. De lo detectado en uno sin tipo va solo si se aceptó: sus
+    valores se piden al abrirlo."""
+    return {**d, "verificacion": d.get("verificacion"), "generico": {"aceptado": d["generico"]["aceptado"]} if d.get("generico") else None}
 
 
 def _que_admiten_varios(tenant: str) -> frozenset[str]:

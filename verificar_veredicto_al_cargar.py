@@ -17,7 +17,9 @@ ejecución sobre ESE documento y guarda lo que salió; quien corre las reglas es
 - el veredicto de cada documento en el detalle del expediente: el de su verificación MÁS RECIENTE, con la causa cuando faltaron datos; solo dentro
   de ese expediente y de esa organización;
 - lo que deja «Por decidir» al expediente cuando la verificación termina en una salida que pide decisión humana: por documento, no por proceso;
-- lo que la base cuida (`CK_processRuns_verifiedDocumentId`).
+- lo que la base cuida (`CK_processRuns_verifiedDocumentId`);
+- que el veredicto recién emitido no salga «Desactualizado», ni la extracción antes de la llegada del documento, aunque el reloj de este servidor y el de la
+  base no coincidan.
 """
 
 import asyncio
@@ -27,6 +29,7 @@ import os
 import sys
 import tempfile
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -49,7 +52,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app import app  # noqa: E402
 import routers.expedientes as router_expedientes  # noqa: E402
 from servicios import auditoria as bitacora  # noqa: E402
-from servicios import auth, ejecuciones, tipos_documentales, usuarios  # noqa: E402
+from servicios import auth, datos_extraidos, ejecuciones, expedientes_sql, tipos_documentales, usuarios  # noqa: E402
 from servicios import ia as servicio_ia  # noqa: E402
 from servicios.esquema import normalizar_nombre  # noqa: E402
 
@@ -524,6 +527,49 @@ try:
         rev("la base rechaza algo que no es el id de un documento", False, "pasó")
     except pyodbc.Error as exc:
         rev("la base rechaza algo que no es el id de un documento", "CK_processRuns_verifiedDocumentId" in str(exc), str(exc)[:300])
+
+    titulo("8 · Aunque el reloj de este servidor y el de la base no coincidan (en dev, el 2026-12-28, la base iba 41 s atrás)")
+    reloj = datos_extraidos._ahora
+    try:
+        for n, (que, segundos) in enumerate((("adelantado", 41), ("atrasado", -41))):
+            datos_extraidos._ahora = lambda s=segundos: reloj() + timedelta(seconds=s)
+            # Por si el alta del documento volviera a tomar la hora de aquí.
+            expedientes_sql.datetime = type("Corrido", (datetime,), {"now": classmethod(lambda cls, tz=None, s=segundos: datetime.now(tz) + timedelta(seconds=s))})
+            al_subir(td_pol)
+            exp_r = expediente(adm, org, f"Con el reloj {que}")
+            r = subir_a(adm, org, exp_r, f"poliza-{que}.pdf", pdf(80 + n))
+            doc_r = r.json()["documento"]["id"]
+
+            def verificada() -> dict:
+                return registrar(adm, corrida("si", "Cumple", doc_r, en=exp_r, detalle={
+                    "reglas": [{"id": "operador-1", "etiqueta": "Igual a #1", "estado": "pasa"}], "verificacion": {"documentoId": doc_r},
+                    "evidencia": [{"documentoId": doc_r, "campo": "Nombre", "valor": "Ana", "confianza": 95}]})).json()
+
+            def cambios() -> list:
+                return [(x["id"], x["cambio"]) for x in (en_exp(adm, org, exp_r, doc_r)["verificacionAlCargar"]["ultima"]["desactualizada"] or {}).get("documentos", [])]
+
+            e = verificada()
+            rev(f"{que}: el veredicto recién emitido NO sale desactualizado", r.json()["extraccion"]["estado"] == "extraido" and e.get("documento", {}).get("id") == doc_r and cambios() == [], (e, cambios()))
+            rev(f"{que}: …tampoco en el historial", c.get(f"/ejecuciones/{e['id']}", params={"tenant": org}, headers=cab(adm)).json()["desactualizada"] is None)
+            tardo, hace = sql.execute("SELECT DATEDIFF(ms, r.startedAt, r.finishedAt), DATEDIFF(ms, r.finishedAt, SYSUTCDATETIME()) FROM nexus.extractionRuns r JOIN nexus.documents d "
+                                      "ON d.documentId = r.documentId WHERE d.publicId = ?", doc_r).fetchone()
+            rev(f"{que}: la extracción queda con la hora de la base, y empieza antes de terminar", tardo >= 0 and 0 <= hace < 30_000, (tardo, hace))
+            extraccion = c.get(f"/expedientes/documentos/{doc_r}/datos", params={"tenant": org}, headers=cab(adm)).json()["extraccion"]
+            llego, termino = (datetime.fromisoformat(x) for x in (en_exp(adm, org, exp_r, doc_r)["recibidoEn"], extraccion["terminadaEn"]))
+            # Un segundo de margen: la llegada se guarda redondeada al segundo.
+            rev(f"{que}: el documento llegó antes de que se extrajera, y no 41 s antes", -1 <= (termino - llego).total_seconds() < 30, (str(llego), str(termino)))
+            r = c.post(f"/expedientes/documentos/{doc_r}/datos/correcciones", json={"tenant": org, "ruta": "nombre", "valor": "Ana María"}, headers=cab(adm))
+            rev(f"{que}: si se corrige un dato, sí", r.status_code == 201 and cambios() == [(doc_r, "corregido")], (r.text[:200], cambios()))
+            verificada()
+            rev(f"{que}: al volver a verificar queda al día", cambios() == [], cambios())
+            r = c.post(f"/expedientes/{exp_r}/documentos/{doc_r}/reproceso", json={"tenant": org}, headers=cab(adm))
+            rev(f"{que}: si de verdad se vuelve a procesar, sí", r.status_code == 200 and cambios() == [(doc_r, "procesado")], (r.text[:300], cambios()))
+            r = c.post(f"/expedientes/documentos/{doc_r}/datos/correcciones", json={"tenant": org, "ruta": "nombre", "valor": "Ana Luisa"}, headers=cab(adm))
+            rev(f"{que}: una corrección hecha después de reprocesar es nueva, no la que se conservó de antes", r.status_code == 201 and r.json()["valor"] == "Ana Luisa"
+                and r.json()["correccionTrasladadaDe"] is None, r.text[:300])
+    finally:
+        datos_extraidos._ahora = reloj
+        del expedientes_sql.datetime
 finally:
     servicio_ia.clasificar_documento, servicio_ia.extraer_con_procesador = orig_clas, orig_ext
 
