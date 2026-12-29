@@ -77,6 +77,20 @@ CASOS = [
         "2020-02-01",
     ),
     (
+        # Google la entrega en `datetimeValue` y no en `dateValue`; antes se quedaba como texto y las reglas de fecha no la entendían.
+        "fecha con HORA: se guarda el día",
+        {
+            "mentionText": "29 de abril de 2023, 12:00 horas",
+            "normalizedValue": {"text": "2023-04-29T12", "datetimeValue": {"year": 2023, "month": 4, "day": 29, "hours": 12}},
+        },
+        "2023-04-29",
+    ),
+    (
+        "una hora sin fecha completa no se inventa el día",
+        {"mentionText": "mayo de 2020, 12:00", "normalizedValue": {"datetimeValue": {"year": 2020, "month": 5, "hours": 12}}},
+        "mayo de 2020, 12:00",
+    ),
+    (
         "valor con basura pegada que el esquema declara Número (fecha_registro)",
         {"mentionText": "2015 00", "normalizedValue": {"integerValue": 2015}},
         "2015 00",

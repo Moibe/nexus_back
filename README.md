@@ -2615,7 +2615,8 @@ acciones y SU monto, que con listas paralelas salían desordenadas), pero el mod
 cláusula del capital y ~30 «cargos» de todo el texto legal. Por eso se señalan en vez de esconderse.
 
 **Límites**: la confianza no distingue lo bueno de lo malo (ver `docs/` del front, medición del acta); una fila que cruza una
-página se parte en dos (el subcampo que cae en la otra página sale en otra fila); los subcampos no pueden ser lista ni grupo.
+página se parte en dos (el subcampo que cae en la otra página sale en otra fila; `servicios/filas_partidas.py` las une cuando comparten un
+nombre, y lo que pasa con `DERIVE` está en la sección que sigue); los subcampos no pueden ser grupo.
 
 ### Un error que vale la pena recordar
 
@@ -2632,6 +2633,72 @@ traducción de errores.
 .venv/Scripts/python verificar_extraccion_generica.py  # listas, filas, ausentes, confianza
 .venv/Scripts/python verificar_procesadores.py         # rutas, activar con grupos, errores, memoria de la estructura
 ```
+
+## Cómo se le piden los campos a Google: lo que el modelo entendió (2026-12-29)
+
+Un campo del esquema se puede pedir de dos maneras (`Property.method`), al mismo precio:
+
+- **`EXTRACT`** (lo que vale si no se dice nada, y lo único que se usó hasta esta fecha): Google entrega solo lo que puede señalar letra por
+  letra en el texto del documento. Lo demás lo descarta **sin avisar**. Casi siempre es un valor que sigue en el renglón de abajo: un nombre o un
+  domicilio en una columna angosta, una fecha escrita con letra a lo largo de dos renglones.
+- **`DERIVE`**: entrega lo que el modelo entendió.
+
+Medido en cinco actas constitutivas con la respuesta correcta a la mano, 300 valores: con `EXTRACT` faltan 69 y tres fechas salen equivocadas; con
+`DERIVE` y lo que se cuenta aquí salen bien los 300. En 48 documentos de seguros y fianzas (25 tipos, 750 valores), casi todos de una hoja y con
+valores cortos, la diferencia es menor: correctos de 710 a 723, faltantes de 25 a 11 y equivocados que no piden revisión de 14 a 10. A cambio, 23
+correctos piden revisión (antes 6), y un tipo de los 25 sale peor (una casilla de firma: entrega el rótulo, en duda).
+
+**Todos los campos de un tipo, o ninguno** (`esquema.deducir`). Con unos de cada manera en el mismo esquema, los que se quedan en `EXTRACT` salen
+peor que nunca (se perdieron las casillas y las listas de los estados financieros) y los demás también (fechas cambiadas, el título de una
+cláusula en vez de su texto). El grupo mismo no lleva método; sus subcampos, sí.
+
+**Lo que `DERIVE` deja de hacer, y quién lo hace ahora** (`ia._anclar`, antes de leer el resultado; en un documento largo, en cada bloque):
+
+| Ya no | Lo hace |
+|---|---|
+| dice de qué parte del documento salió el dato (solo la página) | `servicios/anclas.py` busca el valor en el texto de la página y le pone el mismo `textAnchor` y `pageAnchor` que habría traído. Lo que sigue (la línea que se enseña como evidencia, la unión de bloques, los recuadros) trabaja igual que siempre |
+| garantiza que lo entregado está escrito en el documento | `anclas` también: lo que no aparece, o aparece con una letra o una cifra distinta, queda **en duda** |
+| mantiene separadas a las personas al pasar de página: Google pega la primera fila de una hoja con la última de la anterior si no se contradicen, con 100 de confianza | `servicios/filas_mezcladas.py` devuelve cada dato a la última persona nombrada antes de él en el texto; si no se puede saber de quién es, queda **en duda** |
+
+**En duda** quiere decir `confianza` 40 con `metodo_confianza: "composite"` (la de Google se queda en `confianza_cruda`). El umbral más bajo que se
+le puede poner a un campo es 50, así que siempre pide revisión. El valor se entrega: no se esconde ni se corrige solo.
+
+**Dónde se guarda.** En el esquema que el tipo sube a Google al **activarse** (`POST /procesadores/activar`). La pantalla de ejemplos etiquetados usa
+la misma opción para medir lo mismo que se activaría. Un tipo que se activó antes conserva `EXTRACT` hasta que se le publique una versión nueva,
+y se lee como siempre: `anclas` no toca los datos que ya traen su lugar, ni `filas_mezcladas` sus filas. Para cambiar los que ya están activos:
+
+```
+.venv/Scripts/python deducir_tipos_activos.py <organización>                          # solo DICE qué cambiaría
+.venv/Scripts/python deducir_tipos_activos.py <organización> --confirmar              # los pide con DERIVE
+.venv/Scripts/python deducir_tipos_activos.py <organización> --regresar --confirmar   # los regresa a EXTRACT
+```
+
+Con `--tipo "Nombre"` (se puede repetir), solo esos: conviene empezar por uno y extraer un documento suyo. Cambia solo el método de los campos en el
+extractor que el tipo ya tiene: ni el tipo, ni su versión, ni lo ya extraído. No cuesta. Con `EXTRACCION_DEDUCE=0` en el `.env`, lo que se active
+de ahí en adelante se pide con `EXTRACT`.
+
+**Quién NO la usa:** `servicios/ubicador_docai.py`, que solo quiere saber DÓNDE está un campo (con `DERIVE` Google no lo dice), y el procesador de
+INE, cuyo esquema se armó a mano en la consola.
+
+**Límites:**
+
+- Si una hoja trae los datos de alguien sin nombrarlo ni una vez, no siempre se pueden devolver. En una simulación del peor caso (13,152 valores, la
+  segunda hoja sin ningún nombre) 14 se quedaron con la persona equivocada; sin la reparación eran 1,065. En la variante normal, ninguno de 130.
+- El lugar de un valor que está varias veces en la hoja es el más probable, no el que usó el modelo, que no lo dice. En una tabla donde todo se
+  repite («0.00» en cada renglón) puede señalar el renglón de junto; el valor es el mismo.
+- La confianza de Google sigue sin separar lo bueno de lo malo: que un valor esté en el documento no quiere decir que sea el que se pidió.
+
+### Verificarlo
+
+```
+.venv/Scripts/python verificar_anclas.py                  # cómo se busca cada valor, cuál de sus apariciones es, qué queda en duda
+.venv/Scripts/python verificar_filas_mezcladas.py         # las mezclas que se vieron, y lo que no se debe tocar
+.venv/Scripts/python verificar_esquema.py                 # la opción en el esquema, puesta y quitada
+.venv/Scripts/python verificar_documentos_largos.py       # lo mismo en un documento por bloques
+.venv/Scripts/python verificar_deducir_tipos_activos.py   # el cambio de los tipos ya activos
+```
+
+Ninguna usa red ni base.
 
 ## Documentos largos: extracción por bloques de páginas (2026-10-16)
 

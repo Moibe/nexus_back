@@ -20,6 +20,7 @@ import httpx
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile, status
 from pydantic import BaseModel, Field, model_validator
 
+from config import EXTRACCION_DEDUCE
 from errores import SinClasificador
 from routers.ia import _leer_subida
 from servicios import aislamiento, gemini
@@ -134,11 +135,9 @@ def _exigir_dueno(actor: aislamiento.Actor, tenant: str, procesador_id: str) -> 
     description=(
         "Crea (o adopta, si un intento anterior ya lo dejó a medias) el Custom "
         "Extractor de Document AI para la SIGUIENTE versión del tipo documental "
-        "(`version` + 1) y le sube el esquema armado desde sus campos. Las "
-        "`instrucciones` opcionales del tipo viajan como el `documentPrompt` "
-        "del esquema: contexto para leer el documento que orienta qué se "
-        "extrae (no reescribe valores: el campo cuyo valor ya no coincide con "
-        "lo impreso desaparece de la respuesta). Una "
+        "(`version` + 1) y le sube el esquema armado desde sus campos. Cada "
+        "campo se pide como lo que el modelo entendió, aunque su valor siga en "
+        "el renglón de abajo; dónde está en el documento se busca al leerlo. Una "
         "versión nunca reutiliza el procesador de la anterior — esa se queda "
         "viva sin tocarse. El procesador nace en modalidad zero-shot: extrae "
         "leyendo solo el esquema, sin entrenamiento. Devuelve `procesadorId` y "
@@ -183,7 +182,7 @@ async def activar(tipo: TipoDocumentalEntrada, authorization: str | None = Heade
                 detail=f"El grupo «{campo.nombre}» tiene un grupo adentro; los grupos solo pueden tener campos sueltos.",
             )
 
-    esquema = esquema_desde_campos(tipo.nombre, tipo.descripcion, [c.model_dump() for c in tipo.campos])
+    esquema = esquema_desde_campos(tipo.nombre, tipo.descripcion, [c.model_dump() for c in tipo.campos], deduciendo=EXTRACCION_DEDUCE)
     try:
         resultado = await activar_tipo_documental(tipo.id, tipo.nombre, esquema, tipo.version)
     except DocumentAIError as exc:

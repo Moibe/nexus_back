@@ -40,6 +40,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from config import EXTRACCION_DEDUCE
 from db import tablas
 from errores import ErrorDocumentAI
 from servicios import almacen, ia, ubicador_docai
@@ -91,7 +92,8 @@ def definicion(datos: dict) -> tuple[dict, dict[str, dict]]:
     `{google: {etiqueta, tipoDato, grupo, multiple, hijos: {google: {etiqueta, tipoDato}}}}`. Los nombres de Google salen de
     `nombres_en_google`, la misma regla con que se arma el esquema, así que coinciden con las rutas de lo que se extrae."""
     campos = [c for c in (datos.get("campos") or []) if isinstance(c, dict) and isinstance(c.get("nombre"), str) and c["nombre"].strip()]
-    esquema = esquema_desde_campos(str(datos.get("nombre") or ""), str(datos.get("descripcion") or ""), campos)
+    # Con la misma opción con que se activaría hoy: si no, se mediría otra cosa.
+    esquema = esquema_desde_campos(str(datos.get("nombre") or ""), str(datos.get("descripcion") or ""), campos, deduciendo=EXTRACCION_DEDUCE)
     nombres = nombres_en_google(campos)
     info: dict[str, dict] = {}
     for c in campos:

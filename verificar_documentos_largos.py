@@ -145,6 +145,27 @@ def respuesta_del_bloque(paginas: list[int]) -> dict:
     return {"document": {"text": texto, "pages": paginas_raw, "entities": entidades}}
 
 
+def respuesta_deducida(paginas: list[int]) -> dict:
+    """La del mismo bloque con los campos pedidos con `DERIVE`: cada dato con su valor y su página, sin decir de dónde se leyó. Aquí el texto sí
+    trae los valores, cada uno en su renglón."""
+    respuesta = respuesta_del_bloque(paginas)
+    hojas_virtuales = [h for e in VIRTUAL for h in ([e] if e["clase"] == "hoja" else [c for fila in e["filas"] for c in fila])]
+    texto = ""
+    for p, pagina in zip(paginas, respuesta["document"]["pages"]):
+        inicio, pagina["lines"] = len(texto), []
+        for y, contenido in sorted([(0.01, f"HOJA {p}"), *((y, t) for h in hojas_virtuales for q, t, y in h["partes"] if q == p)]):
+            esquinas = [{"x": 0.1, "y": y}, {"x": 0.5, "y": y}, {"x": 0.5, "y": y + 0.02}, {"x": 0.1, "y": y + 0.02}]
+            pagina["lines"].append({"layout": {"textAnchor": {"textSegments": [{"startIndex": len(texto), "endIndex": len(texto) + len(contenido)}]}, "boundingPoly": {"normalizedVertices": esquinas}, "confidence": 0.99}})
+            texto += contenido + "\n"
+        pagina["layout"] = {"textAnchor": {"textSegments": [{"startIndex": inicio, "endIndex": len(texto)}]}}
+    for e in respuesta["document"]["entities"]:
+        for h in e.get("properties") or [e]:
+            del h["textAnchor"]
+            h["pageAnchor"] = {"pageRefs": [{k: v for k, v in h["pageAnchor"]["pageRefs"][0].items() if k == "page"}]}
+    respuesta["document"]["text"] = texto
+    return respuesta
+
+
 ESTRUCTURA = {
     "denominacion_social": {"obligatorio": True, "multiple": False},
     "objeto_social": {"obligatorio": True, "multiple": False},
@@ -171,6 +192,7 @@ class Google:
         self.demoras: dict[tuple[int, int], float] = {}  # demora propia de un bloque
         self.activas = 0
         self.max_activas = 0
+        self.arma = respuesta_del_bloque
 
     async def __call__(self, procesador_id, contenido, mime_type, version="", opciones=None):
         self.llamadas.append(opciones)
@@ -195,7 +217,7 @@ class Google:
                 raise pendientes.pop(0)
             if self.respuesta_vacia:
                 return {"document": {"text": "", "pages": []}}
-            return respuesta_del_bloque(paginas)
+            return self.arma(paginas)
         finally:
             self.activas -= 1
 
@@ -503,6 +525,19 @@ respuesta_del_bloque = original  # type: ignore[assignment]
 verificar(r["fecha_firma"]["page_number"] == 19 and [p["page_number"] for p in r["ocr"]["paginas"]] == list(range(1, 21)), "fecha_firma en la 19 y ocr.paginas de la 1 a la 20 (se confía en lo que se pidió)", f"fecha_firma={r['fecha_firma']['page_number']} paginas={[p['page_number'] for p in r['ocr']['paginas']]}")
 
 # ── 24. El error de límite de Google, leído de la respuesta HTTP ─────────────
+caso("[23b] Con los campos pedidos como «lo que entendiste» (DERIVE): cada bloque les pone su lugar y el resultado unido es el mismo")
+deducido = Google()
+deducido.arma = respuesta_deducida
+de_siempre, r = extraer(Google()), extraer(deducido)
+
+
+def resumen(x: dict) -> dict:
+    return {k: [(h["value_raw"], h["page_number"], h["confianza"]) for h in hojas(v)] for k, v in x.items() if k not in ("ocr", "_metadata") and isinstance(v, (dict, list))}
+
+
+verificar(resumen(r) == resumen(de_siempre), "los mismos datos, una sola vez, con su página del documento entero y su confianza", f"\n{resumen(r)}\n{resumen(de_siempre)}")
+verificar(all(h["posicion"] and h["bloque_indice"] is not None for h in hojas(r)), "y cada uno con su recuadro y su renglón", f"{[h for h in hojas(r) if not h['posicion'] or h['bloque_indice'] is None]}")
+
 caso("[24] `_procesar` saca cuántas páginas tiene el documento del error de Google (details.metadata, o el mensaje)")
 
 

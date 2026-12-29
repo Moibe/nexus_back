@@ -241,6 +241,10 @@ VERIFICAR_FORMATO = (os.getenv("VERIFICAR_FORMATO") or "1").strip().lower() not 
 EXTRACCION_MAX_PAGINAS = max(15, int(_numero("EXTRACCION_MAX_PAGINAS", 20)))
 EXTRACCION_PAGINAS_POR_BLOQUE = max(1, min(15, int(_numero("EXTRACCION_PAGINAS_POR_BLOQUE", 15))))
 EXTRACCION_SOLAPE_PAGINAS = max(0, int(_numero("EXTRACCION_SOLAPE_PAGINAS", 1)))
+# Los campos de un tipo documental se le piden a Google como «lo que entendiste» y no como «lo que puedas señalar en el texto» (2026-12-29): así no se
+# pierden los valores que siguen en el renglón de abajo. Ver `servicios/esquema.METODO_DEDUCIR`. Con EXTRACCION_DEDUCE=0, lo que se active
+# de ahí en adelante se pide como antes; un tipo que ya estaba activo conserva lo que tenga guardado (`deducir_tipos_activos.py` lo cambia y lo regresa).
+EXTRACCION_DEDUCE = (os.getenv("EXTRACCION_DEDUCE") or "1").strip().lower() not in {"0", "false", "no"}
 
 # ── Límite de subida ──────────────────────────────────────────────────────────
 # En el server de CSI la API se expone IP:puerto directo, sin nginx delante (los

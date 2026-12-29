@@ -50,6 +50,7 @@ import logging
 import re
 import time
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -255,6 +256,30 @@ async def _buscar_exacto(cliente: httpx.AsyncClient, display_name: str) -> dict 
             return None
 
 
+async def _subir_esquema(cliente: httpx.AsyncClient, nombre_recurso: str, esquema: dict) -> None:
+    """Reemplaza por completo el esquema de un procesador (Document AI no ofrece cambiarlo por partes)."""
+    ruta = f"{nombre_recurso}/dataset/datasetSchema"
+    await _pedir(cliente, "PATCH", "v1beta3", ruta, json={"name": ruta, "documentSchema": esquema})
+    # Un esquema nuevo (también el de un «Activar» repetido, que adopta el procesador y lo vuelve a subir) hace vieja la
+    # estructura que se tenía en memoria de este procesador.
+    _CACHE_ESTRUCTURA.pop(nombre_recurso.split("/")[-1], None)
+
+
+async def cambiar_esquema(procesador_id: str, cambio: Callable[[dict], int], confirmar: bool) -> int:
+    """Le hace `cambio` al esquema que un extractor YA tiene en Google, sin tocar nada más de él. `cambio` lo modifica en el lugar y dice a cuántos
+    campos (`esquema.deducir`, `esquema.no_deducir`), que es lo que se devuelve. Sin `confirmar` solo se lee: dice cuántos cambiarían.
+
+    Se parte del esquema de Google y no de los campos del tipo a propósito: son los mismos, pero volver a armarlo también cambiaría lo que las reglas
+    de hoy escriban distinto (una descripción, un nombre) en un tipo que nadie está editando."""
+    recurso = f"{_PADRE}/processors/{procesador_id}"
+    async with httpx.AsyncClient() as cliente:
+        esquema = (await _pedir(cliente, "GET", "v1beta3", f"{recurso}/dataset/datasetSchema")).get("documentSchema") or {}
+        cuantos = cambio(esquema)
+        if cuantos and confirmar:
+            await _subir_esquema(cliente, recurso, esquema)
+    return cuantos
+
+
 async def activar_tipo_documental(
     id_tipo: str, nombre: str, esquema: dict, version_actual: int = 0
 ) -> dict:
@@ -331,19 +356,7 @@ async def activar_tipo_documental(
         if op.get("name") and not op.get("done"):
             await _esperar_operacion(cliente, op["name"])
 
-        await _pedir(
-            cliente,
-            "PATCH",
-            "v1beta3",
-            f"{nombre_recurso}/dataset/datasetSchema",
-            json={
-                "name": f"{nombre_recurso}/dataset/datasetSchema",
-                "documentSchema": esquema,
-            },
-        )
-        # Un esquema nuevo (también el de un «Activar» repetido, que adopta el procesador y lo vuelve a subir) hace vieja la
-        # estructura que se tenía en memoria de este procesador.
-        _CACHE_ESTRUCTURA.pop(nombre_recurso.split("/")[-1], None)
+        await _subir_esquema(cliente, nombre_recurso, esquema)
 
         # Se relee el procesador para conocer su versión default REAL (la
         # foundation vigente al momento de crear), en vez de suponerla: es lo
@@ -464,16 +477,7 @@ async def sincronizar_clasificador(tipos: list[dict], tenant: str) -> dict:
             await _esperar_operacion(cliente, op["name"])
 
         esquema = esquema_clasificador_desde_tipos(tipos)
-        await _pedir(
-            cliente,
-            "PATCH",
-            "v1beta3",
-            f"{nombre_recurso}/dataset/datasetSchema",
-            json={
-                "name": f"{nombre_recurso}/dataset/datasetSchema",
-                "documentSchema": esquema,
-            },
-        )
+        await _subir_esquema(cliente, nombre_recurso, esquema)
 
         procesador = await _pedir(cliente, "GET", "v1", nombre_recurso)
 

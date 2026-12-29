@@ -285,7 +285,8 @@ try:
         {"layout": {**ancla(14, 25), **caja(0.1, 0.3, 0.3, 0.05), "confidence": 0.99}},
     ]}], "entities": [
         {**entidad("denominacion", "ACME SA DE CV", 0.99), **ancla(0, 13)},
-        entidad("capital", "100", 0.95),  # sin ancla: no se sabe de qué línea salió
+        entidad("capital", "100", 0.95),  # sin ancla, como lo entrega Google con `DERIVE`, y escrito en el documento: su línea se busca
+        entidad("objeto", "Transporte de carga", 0.97),  # sin ancla y sin estar en el documento: no se sabe de dónde salió
     ]}}
     d_zona = subir(adm, org, 12)
     extraer(adm, org, d_zona, acta, "proc-acta")
@@ -294,7 +295,11 @@ try:
     z = (campos.get("denominacion") or {}).get("zona")
     rev("el campo con línea trae su zona: página y caja en fracciones", bool(z) and z["pagina"] == 1 and abs(z["x"] - 0.1) < 1e-4 and abs(z["y"] - 0.2) < 1e-4
         and abs(z["ancho"] - 0.4) < 1e-4 and abs(z["alto"] - 0.05) < 1e-4, campos.get("denominacion"))
-    rev("el campo sin línea trae zona null", "capital" in campos and campos["capital"]["zona"] is None, campos.get("capital"))
+    z2 = (campos.get("capital") or {}).get("zona")
+    rev("al que Google entregó sin decir de dónde salió se le busca su línea", bool(z2) and z2["pagina"] == 1 and abs(z2["y"] - 0.3) < 1e-4 and abs(z2["ancho"] - 0.3) < 1e-4
+        and campos["capital"]["confianza"] == 95 and campos["capital"]["pideRevision"] is None, campos.get("capital"))
+    rev("el que no está en el documento trae zona null y pide revisión, aunque Google le tuviera 97 de confianza", "objeto" in campos and campos["objeto"]["zona"] is None
+        and campos["objeto"]["confianza"] == 40 and campos["objeto"]["pideRevision"] == "confianza_baja", campos.get("objeto"))
     rev("cada campo trae su umbral (o null si el tipo no lo fija)", all("umbral" in x for x in campos.values()), campos)
     rev("quien solo lee también recibe la zona", c.get(f"/expedientes/documentos/{d_zona}/datos", params={"tenant": org}, headers=cab(viewer)).json()["campos"][0]["zona"] is not None)
     corregir(adm, org, d_zona, "denominacion", "ACME SA")
