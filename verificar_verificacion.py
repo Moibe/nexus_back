@@ -17,6 +17,8 @@ Lo que se prueba:
 - borrar el documento se lleva sus verificaciones;
 - (HU 1 de HITL) «no se pudo leer» y la zona de cada campo;
 - (HU 2 de HITL, NEX-619) la lista de documentos de la organización trae la misma `verificacion`, con el motivo (`sinValor`, `confianzaBaja`);
+- (QA, 2026-12-28) la misma lista dice también que un documento sin tipo, o de clasificación dudosa, está en duda, y `/expedientes/documentos/estados` da
+  lo mismo de unos cuantos, para la pantalla de inicio;
 - (HU 3 de HITL, NEX-620, 0029) «Está bien» por campo (no es corrección; también sin valor; 403/404/409), resolver todo deja «Revisado», «Reabrir»
   devuelve a «En duda» sin borrar nada (historial completo), volver a extraer no lleva los «Está bien», y las restricciones de la base.
 """
@@ -323,6 +325,91 @@ try:
     r = c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(viewer))
     rev("quien solo lee también la recibe", r.status_code == 200 and {d["id"]: d for d in r.json()["documentos"]}[d_limpio]["verificacion"]["estado"] == "requiere_verificacion", r.text[:300])
     rev("no trae documentos de otra organización", d_ajeno not in lista)
+
+    titulo("8b · …y también dice que está en duda uno sin tipo documental o de clasificación dudosa (QA, 2026-12-28)")
+    from servicios import datos_extraidos, generico
+    from servicios.esquema import normalizar_nombre
+
+    MOTIVO = "Es una hoja que transcribe los datos de una identificación, no el documento."
+
+    def clasificar(doc: str, categoria: str, confianza: float, motivo: str | None = None) -> None:
+        """Una clasificación como la anota `/ia/clasificar`."""
+        respuesta = {"categoria": categoria, "confianza": confianza, **({"motivo": motivo} if motivo else {})}
+        datos_extraidos.registrar_clasificacion(org, doc, respuesta, "clasificador-de-prueba", "usuario-de-prueba")
+
+    def estados(bearer: str, tenant: str, ids: list[str]):
+        return c.get("/expedientes/documentos/estados", params={"tenant": tenant, "ids": ids}, headers=cab(bearer))
+
+    d_otro, d_motivo, d_dudosa, d_segura, d_detectado, d_aceptado = todos = [subir(adm, org, n) for n in range(60, 66)]
+    exp_b = c.post("/expedientes/", json={"tenant": org, "nombre": "Sin tipo"}, headers=cab(adm)).json()["id"]
+    for d in todos:
+        c.put(f"/expedientes/{exp_b}/documentos/{d}", params={"tenant": org}, headers=cab(adm))
+    for d in (d_otro, d_detectado, d_aceptado):
+        clasificar(d, "otro", 88)
+    clasificar(d_motivo, "otro", 91, MOTIVO)
+    clasificar(d_dudosa, normalizar_nombre(acta), 40)
+    clasificar(d_segura, normalizar_nombre(acta), 96)
+    for d in (d_detectado, d_aceptado):
+        generico.guardar(org, d, [{"nombre": "Folio", "valor": "A-1"}], "modelo-de-prueba", "usuario-de-prueba")
+    generico.aceptar(org, d_aceptado, "usuario-de-prueba")
+
+    r = c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(adm))
+    lista = {d["id"]: d for d in r.json()["documentos"]} if r.status_code == 200 else {}
+    LLAVES = ("tipoDocumental", "verificacion", "clasificacion", "generico")
+    rev("cada documento de la lista trae siempre las cuatro llaves", bool(lista) and all(all(x in d for x in LLAVES) for d in lista.values()), r.text[:300])
+    x = lista[d_otro]
+    rev("sin tipo documental: se sabe que se clasificó y no se reconoció", x["tipoDocumental"] is None and x["verificacion"] is None and x["clasificacion"]
+        and x["clasificacion"]["dudosa"] is False and x["clasificacion"]["motivo"] is None and x["generico"] is None, x)
+    rev("sin tipo por una razón: trae la razón", lista[d_motivo]["tipoDocumental"] is None and lista[d_motivo]["clasificacion"]["motivo"] == MOTIVO, lista[d_motivo])
+    x = lista[d_dudosa]
+    rev("clasificación dudosa: trae el tipo, que es dudosa y con cuánta confianza", (x["tipoDocumental"] or {}).get("id") == acta and x["clasificacion"]["dudosa"] is True
+        and x["clasificacion"]["confianza"] == 40, x)
+    rev("clasificación segura: no es dudosa", lista[d_segura]["clasificacion"]["dudosa"] is False, lista[d_segura])
+    rev("con datos detectados sin aceptar: sigue sin resolverse, y la lista no trae los datos", lista[d_detectado]["generico"] == {"aceptado": False}
+        and lista[d_detectado]["verificacion"] is None and "A-1" not in r.text, lista[d_detectado])
+    x = lista[d_aceptado]
+    rev("aceptado como genérico: «Revisado», como en su expediente", x["generico"] == {"aceptado": True} and x["verificacion"]
+        and x["verificacion"]["estado"] == "verificado_sin_solicitud" and x["verificacion"].get("generico") is True, x)
+    rev("uno que nunca se procesó: todo en null", all(lista[d_sin][x] is None for x in LLAVES), lista[d_sin])
+
+    en_exp = {d["id"]: d for e in (exp, exp_b) for d in c.get(f"/expedientes/{e}", params={"tenant": org}, headers=cab(adm)).json()["documentos"]}
+
+    def comparable(d: dict) -> dict:
+        return {**{x: d[x] for x in LLAVES[:3]}, "aceptado": (d["generico"] or {}).get("aceptado")}
+
+    distintos = {d: (comparable(lista[d]), comparable(en_exp[d])) for d in en_exp if comparable(lista[d]) != comparable(en_exp[d])}
+    rev(f"documento por documento, lo mismo que dicen sus expedientes ({len(en_exp)})", len(en_exp) > len(todos) and not distintos, distintos)
+
+    pedidos = [d_dudosa, d_otro, d_limpio, d_aceptado, d_suelta, d_sin]
+    r = estados(adm, org, pedidos)
+    dados = r.json()["documentos"] if r.status_code == 200 else []
+    rev("el estado de unos cuantos: los pedidos, en ese orden", [d["id"] for d in dados] == pedidos, r.text[:300])
+    rev("…y cada uno dice lo mismo que en la lista", bool(dados) and all({x: d[x] for x in LLAVES} == {x: lista[d["id"]][x] for x in LLAVES} for d in dados),
+        [d["id"] for d in dados if {x: d[x] for x in LLAVES} != {x: lista[d["id"]][x] for x in LLAVES}])
+    rev("…y no trae nada más del documento", bool(dados) and all(set(d) == {"id", *LLAVES} for d in dados), sorted(dados[0]) if dados else "")
+    r = estados(adm, org, [d_otro, d_otro])
+    rev("pedir dos veces el mismo lo da una vez", r.status_code == 200 and len(r.json()["documentos"]) == 1, r.text[:300])
+    r = estados(viewer, org, [d_dudosa])
+    rev("quien solo lee también lo recibe", r.status_code == 200 and r.json()["documentos"][0]["clasificacion"]["dudosa"] is True, r.text[:300])
+    datos_extraidos.registrar_clasificacion(otra, d_ajeno, {"categoria": "otro", "confianza": 90}, "clasificador-de-prueba", "usuario-de-prueba")
+    r = estados(adm, org, [d_ajeno, "documento-" + "0" * 32, "cualquier-cosa"])
+    rev("uno de otra organización, uno que no existe y uno mal escrito: todo en null, sin distinguirlos", r.status_code == 200 and len(r.json()["documentos"]) == 3
+        and all(d[x] is None for d in r.json()["documentos"] for x in LLAVES), r.text[:400])
+    r = estados(adm_b, otra, [d_ajeno])
+    rev("…y su organización sí lo ve (de control)", r.status_code == 200 and (r.json()["documentos"][0]["clasificacion"] or {}).get("dudosa") is False, r.text[:300])
+    rev("con el tenant de otra organización: 403", estados(adm, otra, [d_ajeno]).status_code == 403)
+    rev("sin ningún documento o con más de 100: 422", estados(adm, org, []).status_code == 422 and estados(adm, org, [f"documento-{n:032x}" for n in range(101)]).status_code == 422)
+    rev("con 100: sí", estados(adm, org, [f"documento-{n:032x}" for n in range(100)]).status_code == 200)
+
+    # Si una de las lecturas falla, la lista sale igual: lo que no se sabe va en null.
+    original = datos_extraidos.verificaciones_de
+    datos_extraidos.verificaciones_de = lambda *_: (_ for _ in ()).throw(RuntimeError("la base no contestó"))
+    try:
+        r = c.get("/expedientes/documentos", params={"tenant": org}, headers=cab(adm))
+        rev("si no se pudo leer la verificación, la lista sale igual y la llave va en null", r.status_code == 200 and all(d["verificacion"] is None for d in r.json()["documentos"])
+            and len(r.json()["documentos"]) == len(lista), r.text[:300])
+    finally:
+        datos_extraidos.verificaciones_de = original
 
     titulo("9 · «Está bien» por campo y «Reabrir» (HU 3 de HITL, NEX-620)")
 
