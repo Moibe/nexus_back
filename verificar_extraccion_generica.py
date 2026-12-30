@@ -12,6 +12,8 @@ genérico no arrastre las limpiezas que solo tienen sentido en una credencial.
 """
 
 import asyncio
+import json
+import logging
 
 from servicios import ia
 
@@ -467,6 +469,74 @@ if lectura and lectura["paginas"] == 1 and [p["motivo"] for p in lectura["poco_l
     ok("la extracción publica `_metadata.lectura` con la página leída al 60 %")
 else:
     mal(f"_metadata: {r['_metadata']}")
+
+caso("[19] Lo que Google entendió sin decir de dónde lo leyó (DERIVE) sale como cualquier otro campo; lo que no está en el documento pide revisión")
+RENGLONES = ["ACME SOCIEDAD ANONIMA", "Capital: CUARENTA acciones"]
+
+
+def _layout(ini: int, fin: int, y: float) -> dict:
+    return {"textAnchor": {"textSegments": [{"startIndex": ini, "endIndex": fin}]}, "confidence": 0.98, "boundingPoly": {"normalizedVertices": [{"x": 0.1, "y": y}, {"x": 0.5, "y": y}, {"x": 0.5, "y": y + 0.02}, {"x": 0.1, "y": y + 0.02}]}}
+
+
+async def _deducido(procesador_id, contenido, mime_type, version="", opciones=None):
+    texto = "\n".join(RENGLONES) + "\n"
+    corte = len(RENGLONES[0]) + 1
+    entidades = [
+        entidad("denominacion", "ACME SOCIEDAD ANONIMA,", 0.99),
+        entidad("capital", "40", 0.98),
+        entidad("fecha", "1 de enero de 2020", 1.0),
+        entidad("tipo", "Sociedad mercantil", 0.9),
+        entidad("sin_confianza", "algo que no está escrito", 0.9),
+    ]
+    del entidades[-1]["confidence"]
+    pagina = {"pageNumber": 1, "layout": {"textAnchor": {"textSegments": [{"endIndex": len(texto)}]}}, "lines": [{"layout": _layout(0, corte, 0.1)}, {"layout": _layout(corte, len(texto), 0.2)}]}
+    return {"document": {"text": texto, "pages": [pagina], "entities": [{**e, "pageAnchor": {"pageRefs": [{}]}} for e in entidades]}}
+
+
+async def _con_lista(procesador_id):
+    return {n: {"obligatorio": False, "multiple": False, **({"lista": True} if n == "tipo" else {})} for n in ("denominacion", "capital", "fecha", "tipo", "sin_confianza")}
+
+
+anotado: list[str] = []
+libreta = logging.Handler()
+libreta.emit = lambda registro: anotado.append(registro.getMessage())  # type: ignore[method-assign]
+ia.logger.addHandler(libreta)
+ia.logger.setLevel(logging.INFO)
+ia._procesar = _deducido  # type: ignore[assignment]
+ia._estructura_de = _con_lista  # type: ignore[assignment]
+crudos: list[dict] = []
+r = asyncio.run(ia.extraer_con_procesador("proc", b"x", "application/pdf", "v1", documentos_crudos=crudos))
+ia.logger.removeHandler(libreta)
+d = r["denominacion"]
+if (d["value_raw"], d["confianza"], d["metodo_confianza"], d["page_number"], d["bloque_indice"]) == ("ACME SOCIEDAD ANONIMA", 99.0, "extractor_confidence", 1, 0) and d["posicion"]:
+    ok("el que está: sin la coma que arrastraba, con su confianza, su página, su renglón y su recuadro")
+else:
+    mal(f"denominacion: {d}")
+if (r["capital"]["value_raw"], r["capital"]["bloque_indice"], r["capital"]["confianza"]) == ("40", 1, 98.0):
+    ok("«40» donde dice CUARENTA, en su renglón")
+else:
+    mal(f"capital: {r['capital']}")
+f = r["fecha"]
+if (f["value_raw"], f["confianza"], f["confianza_cruda"], f["metodo_confianza"], f["bloque_indice"], f["posicion"]) == ("1 de enero de 2020", 40.0, 1.0, "composite", None, None):
+    ok("el que no está: 40 de confianza —menos que el umbral más bajo que se puede poner—, y la de Google queda en la cruda")
+else:
+    mal(f"fecha: {f}")
+if (r["sin_confianza"]["confianza"], r["sin_confianza"]["confianza_cruda"]) == (40.0, None):
+    ok("sin confianza de Google también queda en 40")
+else:
+    mal(f"sin_confianza: {r['sin_confianza']}")
+if (r["tipo"]["confianza"], r["tipo"]["metodo_confianza"]) == (90.0, "extractor_confidence"):
+    ok("el que sale de una lista cerrada no baja por no estar impreso")
+else:
+    mal(f"tipo: {r['tipo']}")
+if "enDuda" not in json.dumps(crudos) and crudos[0]["entities"][0]["textAnchor"]["textSegments"]:
+    ok("el documento que se guarda como base de una etiqueta ya trae los lugares, y no nuestra marca")
+else:
+    mal(f"crudo: {crudos[0]['entities'][:3]}")
+if anotado and not any(v in " ".join(anotado) for v in ("ACME", "enero", "escrito")):
+    ok("al log van las cuentas, ningún valor del documento")
+else:
+    mal(f"log: {anotado}")
 
 print()
 print("=== FALLÓ ===" if fallas else "=== EXTRACCIÓN GENÉRICA VERIFICADA ===")

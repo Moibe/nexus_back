@@ -94,7 +94,7 @@ class Parcial:
     datos: dict[str, Any]
 
 
-def _texto(campo: dict[str, Any]) -> str:
+def texto_plano(campo: dict[str, Any]) -> str:
     """El valor de un campo sin acentos, en minúsculas y con los espacios colapsados: para decir si dos valores son el mismo."""
     valor = campo.get("value_normalized")
     if valor is None:
@@ -110,7 +110,7 @@ def _mismo_dato(a: dict[str, Any], b: dict[str, Any]) -> bool:
     Dos valores iguales en páginas distintas (dos «Administrador» en dos cláusulas) NO son lo mismo: son dos datos."""
     if a.get("page_number") != b.get("page_number"):
         return False
-    if _texto(a) != _texto(b):
+    if texto_plano(a) != texto_plano(b):
         return False
     pa, pb = a.get("posicion"), b.get("posicion")
     if pa and pb:
@@ -135,7 +135,7 @@ def _paginas_solapadas(parciales: list[Parcial]) -> set[int]:
 
 def _elegir_campo(candidatos: list[tuple[int, dict[str, Any]]], solapadas: set[int]) -> dict[str, Any]:
     """De las apariciones de un campo ÚNICO en distintos bloques `(indice_de_bloque, campo)`, la que se publica."""
-    textos = [_texto(c) for _, c in candidatos]
+    textos = [texto_plano(c) for _, c in candidatos]
 
     def cortado_por_el_borde(k: int) -> bool:
         i, campo = candidatos[k]

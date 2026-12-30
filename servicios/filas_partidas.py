@@ -51,7 +51,7 @@ def identifica(campo: str) -> bool:
     )
 
 
-def _comparable(campo: dict[str, Any]) -> str:
+def comparable(campo: dict[str, Any]) -> str:
     """El valor de un campo para decir si dos son el mismo: sin acentos, en minúsculas y solo letras y números
     («Carlos Ramírez López.» = «CARLOS RAMIREZ LOPEZ»; «$333,333.33» = «333333.33»)."""
     valor = campo.get("value_normalized")
@@ -69,7 +69,7 @@ def _se_contradicen(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Algún campo que traen las dos con distinto valor. Un subgrupo anidado en las dos cuenta como diferencia: no se sabe comparar
     y, ante la duda, no se une."""
     for k in a.keys() & b.keys():
-        if not (es_campo(a[k]) and es_campo(b[k])) or _comparable(a[k]) != _comparable(b[k]):
+        if not (es_campo(a[k]) and es_campo(b[k])) or comparable(a[k]) != comparable(b[k]):
             return True
     return False
 
@@ -77,7 +77,7 @@ def _se_contradicen(a: dict[str, Any], b: dict[str, Any]) -> bool:
 def _se_reconocen(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Comparten al menos un campo que identifica, con el mismo valor (y no vacío)."""
     return any(
-        identifica(k) and es_campo(a[k]) and es_campo(b[k]) and _comparable(a[k]) and _comparable(a[k]) == _comparable(b[k])
+        identifica(k) and es_campo(a[k]) and es_campo(b[k]) and comparable(a[k]) and comparable(a[k]) == comparable(b[k])
         for k in a.keys() & b.keys()
     )
 

@@ -34,10 +34,11 @@ from config import (
     IA_TIMEOUT,
 )
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import clasificadores
+from servicios import anclas, clasificadores, filas_mezcladas
 from servicios.bloques import Parcial, combinar_datos, es_campo, planear_bloques, remapear_bloques, unir_capas_ocr
 from servicios.filas_partidas import unir_filas_partidas
 from servicios.ocr import bloque_de, extraer_capa_ocr, lectura_por_pagina
+from servicios.valores_repetidos import quitar_repetidos
 
 logger = logging.getLogger(__name__)
 
@@ -259,17 +260,14 @@ _RE_ANIO_REGISTRO = re.compile(r"^\s*(\d{4})\D{0,3}(\d{2})\s*$")
 def _valor_normalizado(entidad: dict[str, Any]) -> Any:
     """Valor tras normalizar, para `entity_fact.value_normalized`.
 
-    Las fechas COMPLETAS se pasan a ISO (YYYY-MM-DD); todo lo demás se deja como
-    el `mentionText` crudo, para no perder los ceros a la izquierda de códigos
+    Las fechas COMPLETAS se pasan a ISO (YYYY-MM-DD), también las que traen hora;
+    todo lo demás se deja como el `mentionText` crudo, para no perder los ceros a la izquierda de códigos
     como localidad '0181' o municipio '064'. El texto original nunca se pierde:
     va aparte en `value_raw`.
     """
-    nv = entidad.get("normalizedValue")
-    if nv and "dateValue" in nv:
-        dv = nv["dateValue"]
-        anio, mes, dia = dv.get("year"), dv.get("month"), dv.get("day")
-        if anio and mes and dia:
-            return f"{anio:04d}-{mes:02d}-{dia:02d}"
+    if fecha := anclas.fecha_de_google(entidad):
+        dia, mes, anio = fecha
+        return f"{anio:04d}-{mes:02d}-{dia:02d}"
     return entidad.get("mentionText")
 
 
@@ -309,6 +307,11 @@ def _tramos(entidad: dict[str, Any]) -> list[tuple[int, int]]:
     return [(int(s.get("startIndex", 0)), int(s.get("endIndex", 0))) for s in segmentos]
 
 
+#: Lo más que se le cree a un valor que no está en el documento tal como lo leyó el modelo (`anclas.EN_DUDA`). Queda por debajo del umbral más bajo que se
+#: le puede poner a un campo (50), así que siempre pide revisión.
+CONFIANZA_EN_DUDA = 40.0
+
+
 def _campo(
     entidad: dict[str, Any], offsets_ocr: list[list[tuple[int, int]]], paginas: list[int] | None = None
 ) -> dict[str, Any]:
@@ -323,17 +326,24 @@ def _campo(
         lo pide explícitamente: "permite recalibrar sin re-extraer".
       - `metodo_confianza` es `extractor_confidence` — de los tres del enum, es
         el que aplica: el número lo da el extractor, no se derivó de logprobs
-        ni se compuso de varias señales.
+        ni se compuso de varias señales. Un valor EN DUDA (`servicios.anclas`) es
+        `composite`: se bajó a `CONFIANZA_EN_DUDA` porque el modelo dice una cosa y
+        el texto del documento otra. La del extractor queda en `confianza_cruda`.
       - `bloque_indice` apunta al bloque de OCR del que salió el valor; es el
         precursor de `entity_fact.ocr_block_id`.
     """
     crudo = entidad.get("mentionText")
+    confianza = _a_cien(entidad.get("confidence"))
+    # La marca es nuestra y no de Google: no se queda en el documento, que puede guardarse como base de una etiqueta (`documentos_crudos`).
+    en_duda = entidad.pop(anclas.EN_DUDA, False)
+    if en_duda:
+        confianza = min(confianza if confianza is not None else CONFIANZA_EN_DUDA, CONFIANZA_EN_DUDA)
     return {
         "value_raw": crudo,
         "value_normalized": _valor_normalizado(entidad),
-        "confianza": _a_cien(entidad.get("confidence")),
+        "confianza": confianza,
         "confianza_cruda": entidad.get("confidence"),
-        "metodo_confianza": "extractor_confidence",
+        "metodo_confianza": "composite" if en_duda else "extractor_confidence",
         "page_number": _pagina_de(entidad, paginas),
         "bloque_indice": bloque_de(offsets_ocr, _tramos(entidad)),
         "posicion": _rectangulo(entidad),
@@ -624,6 +634,27 @@ def _confianza_minima(datos: dict[str, Any]) -> float | None:
 _MOTIVO_NO_LEGIBLE = "Calidad del OCR inferior al umbral requerido o nulo"
 
 
+async def _anclar(documento: dict[str, Any], procesador_id: str, estructura: dict[str, dict] | None) -> None:
+    """Les pone su lugar en el documento a los datos que Google entregó sin decir de dónde los leyó (`servicios.anclas`), y devuelve a su persona los
+    que juntó con la fila de otra al pasar de página (`servicios.filas_mezcladas`). En un hilo: en una página muy cargada son décimas de segundo, y
+    mientras tanto la API sigue atendiendo. Al log van las cuentas, nunca los valores."""
+    de_lista = {n for n, d in (estructura or {}).items() if d.get("lista")}
+    de_lista |= {f"{n}.{h}" for n, d in (estructura or {}).items() for h, hija in (d.get("hijos") or {}).items() if hija.get("lista")}
+
+    def completar() -> dict[str, int]:
+        cuenta = {"movidos": 0, "en_duda": 0, **anclas.anclar(documento, de_lista)}
+        # Las filas que ya traían su lugar (las de un tipo que se pide con `EXTRACT`) se quedan como las armó Google.
+        return cuenta | filas_mezcladas.reacomodar(documento) if cuenta["de_filas"] else cuenta
+
+    cuenta = await asyncio.to_thread(completar)
+    if any(cuenta[k] for k in ("parecidas", "sin_ubicar", "movidos", "en_duda")):
+        logger.info(
+            "Procesador %s: %s datos ubicados, %s solo por parecido, %s que no aparecen en el texto, %s devueltos a su fila y %s sin saber de quién son.",
+            procesador_id,
+            *(cuenta[k] for k in ("ubicadas", "parecidas", "sin_ubicar", "movidos", "en_duda")),
+        )
+
+
 # ── Documentos largos ─────────────────────────────────────────────────────────
 
 # Cuántos bloques de un mismo documento se mandan a Google a la vez.
@@ -702,6 +733,8 @@ def _cerrar_resultado(
     datos, filas_unidas = unir_filas_partidas(datos, estructura)
     if filas_unidas:
         metadata["filas_unidas"] = filas_unidas
+    # NEX-690: un valor que el documento dice en varias páginas es uno. Aquí, con los bloques de un documento largo ya unidos.
+    datos = quitar_repetidos(datos, estructura)
     if estructura:
         # Solo cuando se pudo leer el esquema: sin él no se sabe qué era obligatorio, y una lista vacía diría «no faltó nada».
         metadata["campos_ausentes"] = _campos_ausentes(estructura, datos)
@@ -802,6 +835,7 @@ async def _extraer_por_bloques(
     por_bloque: list[dict[str, Any]] = []
     for (desde, hasta), documento in zip(plan, documentos):
         paginas = _paginas_absolutas(documento, desde, hasta)
+        await _anclar(documento, procesador_id, estructura)
         capa, offsets_ocr = extraer_capa_ocr(documento, version or None)
         capas.append(_con_paginas_absolutas(capa, paginas))
         por_bloque.append(_extraer_entidades(documento.get("entities") or [], offsets_ocr, estructura, paginas))
@@ -908,6 +942,7 @@ async def extraer_con_procesador(
         metadata["motivo"] = _MOTIVO_NO_LEGIBLE
         return {"confianza_promedio": None, "confianza_minima": None, "_metadata": metadata}
 
+    await _anclar(crudo["document"], procesador_id, estructura)
     capa_ocr, offsets_ocr = extraer_capa_ocr(crudo.get("document", {}), version or None)
 
     datos = _extraer_entidades(entidades, offsets_ocr, estructura)

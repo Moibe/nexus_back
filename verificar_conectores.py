@@ -34,7 +34,10 @@ lo rechaza. Lo que se prueba:
   la API y se marca (`credencialVencida`), lo mismo si el token no se renueva o la API contesta 401, y que su valor no sale por ningún lado;
 - «Token Bearer» (NEX-686, sección 11): se guarda solo el token, venga como venga pegado, y la API recibe UNA cabecera «Authorization: Bearer <token>» al
   probar, desde un proceso, en una POST y desde la Búsqueda; sin token no se guarda; vacío al editar conserva el guardado; y un conector que ya mandaba
-  el suyo con «una cabecera» sigue igual.
+  el suyo con «una cabecera» sigue igual;
+- un servidor interno autorizado (NEX-687, sección 12): la lista solo lo deja pasar la guarda de red. Se le sigue pidiendo https y un certificado a su
+  nombre, al probar no se sigue su redirección, al descargar se siguen hasta 3 y cada una pasa por la guarda, y tiene los mismos topes de tamaño, de
+  espera y de llamadas por minuto. Para alcanzarlo, la prueba hace de red interna: ver `_red_interna`.
 """
 
 import base64
@@ -1869,6 +1872,131 @@ for cambio in ("authName = N'Authorization'", "authSecretEncrypted = NULL", "aut
     except pyodbc.IntegrityError:
         negadas += 1
 rev("la base no deja un «bearer» sin token, ni con nombre de cabecera, dirección o permisos, ni un tipo desconocido", negadas == 5, negadas)
+
+# ── [12] NEX-687: un servidor interno autorizado no se libra de nada más ────
+titulo("12 · un servidor interno autorizado tiene los mismos límites (NEX-687)")
+# Estar en `CONECTORES_INTERNOS_PERMITIDOS` solo deja pasar la guarda de red. Para comprobar lo demás hace falta que el servidor conteste, y uno que
+# resuelve a loopback no pasa ni estando en la lista. Así que la prueba hace de red interna: el nombre resuelve a una dirección privada y lo que se
+# conecte a ESA dirección llega a la API de la prueba, por https y con un certificado a ese nombre.
+INTERNO, IP_INTERNA = "api.interna.mx", "10.1.2.3"
+_NOMBRES_INTERNOS = {INTERNO: IP_INTERNA, "sin-certificado.interna.mx": IP_INTERNA}
+
+
+def certificado_para(nombre: str, archivo: str) -> bytes:
+    """Como `certificado_propio`, pero para un nombre de servidor; con su llave, en `archivo`."""
+    llave, sujeto, ahora = ec.generate_private_key(ec.SECP256R1()), x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, nombre)]), datetime.now(timezone.utc)
+    certificado = (
+        x509.CertificateBuilder().subject_name(sujeto).issuer_name(sujeto).public_key(llave.public_key()).serial_number(2)
+        .not_valid_before(ahora - timedelta(days=1)).not_valid_after(ahora + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(nombre)]), critical=False).sign(llave, hashes.SHA256())
+    ).public_bytes(serialization.Encoding.PEM)
+    (RAIZ / archivo).write_bytes(certificado + llave.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    return certificado
+
+
+servicio._autoridades().load_verify_locations(cadata=certificado_para(INTERNO, "interno.pem").decode())
+tls_interno = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls_interno.load_cert_chain(RAIZ / "interno.pem")
+interno = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+interno.socket = tls_interno.wrap_socket(interno.socket, server_side=True)
+threading.Thread(target=interno.serve_forever, daemon=True).start()
+PUERTO_INTERNO = interno.server_address[1]
+EN_INTERNO = f"https://{INTERNO}:{PUERTO_INTERNO}"
+_resolver_real, _conectar_real = socket.getaddrinfo, socket.create_connection
+
+
+def _dns_interno(host, puerto, *a, **k):
+    if host in _NOMBRES_INTERNOS:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_NOMBRES_INTERNOS[host], puerto))]
+    return _resolver_real(host, puerto, *a, **k)
+
+
+def _red_interna(direccion, *a, **k):
+    """La «red interna» de la prueba: lo que va a la dirección privada llega al servidor de aquí."""
+    return _conectar_real(("127.0.0.1", direccion[1]) if direccion[0] == IP_INTERNA else direccion, *a, **k)
+
+
+def operacion_de(ruta: str) -> dict:
+    return {"id": "x", "ruta": ruta, "metodo": "GET", "parametros": []}
+
+
+def dijo(resultado: dict) -> str:
+    return resultado.get("error") or ""
+
+
+def descarga(ruta: str) -> str:
+    """Lo que dice `descargar_spec` de esa ruta del servidor interno: el título de lo que trajo, o el motivo del rechazo."""
+    servicio.limite._llamadas.clear()
+    try:
+        return "trajo: " + json.loads(servicio.descargar_spec(ORG_A, EN_INTERNO + ruta))["info"]["title"]
+    except servicio.Rechazo as exc:
+        return str(exc)
+
+
+FILA_INTERNA = {"baseUrl": EN_INTERNO + "/v1", "authType": "none"}
+_lista_previa, _local_previo, _espera_previa = config.CONECTORES_INTERNOS_PERMITIDOS, config.WEBHOOKS_PERMITIR_LOCAL, servicio.TIMEOUT_S
+socket.getaddrinfo, socket.create_connection = _dns_interno, _red_interna
+config.WEBHOOKS_PERMITIR_LOCAL = True  # los saltos de `/salto/N` terminan en la API de la prueba, que está en 127.0.0.1
+try:
+    config.CONECTORES_INTERNOS_PERMITIDOS = frozenset()
+    recibidas.clear()
+    x = servicio.ejecutar(FILA_INTERNA, operacion_de("/lista"), {})
+    rev("fuera de la lista no se le llama: es red interna", not x["ok"] and x["estatus"] is None and "red interna" in dijo(x) and not recibidas, (x["error"], len(recibidas)))
+
+    config.CONECTORES_INTERNOS_PERMITIDOS = frozenset({INTERNO, "sin-certificado.interna.mx"})
+    x = servicio.ejecutar(FILA_INTERNA, operacion_de("/lista"), {})
+    rev("en la lista, la llamada llega (a la dirección privada, con su nombre) y responde 200",
+        x["ok"] and x["estatus"] == 200 and len(recibidas) == 1 and recibidas[-1]["cabeceras"].get("host") == f"{INTERNO}:{PUERTO_INTERNO}", (x["error"], recibidas[-1:]))
+    x = servicio.ejecutar({**FILA_INTERNA, "baseUrl": f"http://{INTERNO}:{PUERTO_INTERNO}/v1"}, operacion_de("/lista"), {})
+    rev("…pero por http no: se le pide https como a cualquiera", not x["ok"] and x["estatus"] is None and "https" in dijo(x) and len(recibidas) == 1, (x["error"], len(recibidas)))
+    x = servicio.ejecutar({**FILA_INTERNA, "baseUrl": f"https://sin-certificado.interna.mx:{PUERTO_INTERNO}/v1"}, operacion_de("/lista"), {})
+    rev("…y su certificado tiene que ser de ese nombre: otro autorizado que contesta con uno ajeno se rechaza",
+        not x["ok"] and x["estatus"] is None and "certificado" in dijo(x).lower() and len(recibidas) == 1, (x["error"], len(recibidas)))
+
+    x = servicio.ejecutar(FILA_INTERNA, operacion_de("/mudado"), {})
+    rev("al probar, su redirección NO se sigue y se dice a dónde iba",
+        x["estatus"] == 302 and "redirección (302)" in dijo(x) and "127.0.0.1:1/otro" in dijo(x) and len(recibidas) == 2, (x["error"], len(recibidas)))
+    rev("al descargar una especificación se siguen hasta 3 redirecciones", descarga("/salto/3") == "trajo: Clima de prueba", descarga("/salto/3"))
+    rev("…con 4 se detiene y lo dice", "redirige demasiadas veces" in descarga("/salto/4"), descarga("/salto/4"))
+    rev("…y cada una pasa por la guarda: estar autorizado no autoriza a dónde manda (otra dirección interna se rechaza)", "red interna" in descarga("/salto-interno"), descarga("/salto-interno"))
+
+    grande = servicio._pedir(f"{EN_INTERNO}/v1/clima-pesado/{servicio.MAX_BYTES_RESPUESTA + 5000}")
+    x = servicio.ejecutar(FILA_INTERNA, operacion_de(f"/clima-pesado/{servicio.MAX_BYTES_RESPUESTA + 5000}"), {})
+    rev("su respuesta también se lee hasta 1 MB y se marca recortada", len(grande["cuerpo"]) == servicio.MAX_BYTES_RESPUESTA == 1024 * 1024 and grande["recortado"]
+        and x["ok"] and x["recortado"] and len(x["cuerpo"]) == servicio.MAX_CARACTERES_RESPUESTA, (len(grande["cuerpo"]), grande["recortado"], x["recortado"], len(x["cuerpo"] or "")))
+    servicio.TIMEOUT_S = 0.5
+    x = servicio.ejecutar(FILA_INTERNA, operacion_de("/callada"), {})
+    servicio.TIMEOUT_S = _espera_previa
+    rev("se le esperan los mismos 15 segundos (aquí, medio) y se dice", _espera_previa == 15 and x["estatus"] is None and "no respondió en 0.5 segundos" in dijo(x), (_espera_previa, x["error"]))
+    time.sleep(1.2)  # que la API de la prueba termine esa antes de seguir
+
+    # El tope por minuto, por la ruta: un conector de verdad con la URL base en el servidor autorizado.
+    r = c.post("/conectores/", json={**alta, "nombre": "Interno autorizado", "urlBase": EN_INTERNO + "/v1", "auth": {"tipo": "none"}}, headers=cab(a_admin))
+    ID_AUTORIZADO = r.json().get("id", "") if r.status_code == 201 else ""
+    servicio.limite._llamadas.clear()
+    recibidas.clear()
+    r = c.post(f"/conectores/{ID_AUTORIZADO}/probar", json={"tenant": ORG_A, "operacion": "get_mudado", "parametros": {}}, headers=cab(a_admin))
+    rev("por la ruta, «Probar» contra el servidor autorizado: 302 sin seguirla",
+        r.status_code == 200 and r.json()["estatus"] == 302 and "redirección" in r.json()["error"] and len(recibidas) == 1, r.text[:300])
+    servicio.limite._llamadas[ORG_A] = deque([time.monotonic()] * 29)  # como si la organización llevara 29 en el último minuto
+    recibidas.clear()
+    respuestas = [c.post(f"/conectores/{ID_AUTORIZADO}/probar", json=LISTA, headers=cab(a_admin)) for _ in range(2)]
+    rev("sus llamadas cuentan en el mismo tope de 30 por minuto de la organización: la 30 sale y la 31 no (429, y no se llama)",
+        [x.status_code for x in respuestas] == [200, 429] and respuestas[0].json()["estatus"] == 200 and "último minuto" in respuestas[1].json()["detail"] and len(recibidas) == 1,
+        ([x.status_code for x in respuestas], respuestas[1].text[:200], len(recibidas)))
+    try:
+        servicio.descargar_spec(ORG_A, EN_INTERNO + "/openapi.json")
+        sobro = "pasó"
+    except servicio.Limite as exc:
+        sobro = str(exc)
+    rev("…y una descarga de su especificación tampoco sale ya: pruebas y descargas van juntas", "último minuto" in sobro and len(recibidas) == 1, (sobro, len(recibidas)))
+finally:
+    servicio.limite._llamadas.clear()
+    servicio.TIMEOUT_S = _espera_previa
+    config.CONECTORES_INTERNOS_PERMITIDOS, config.WEBHOOKS_PERMITIR_LOCAL = _lista_previa, _local_previo
+    socket.getaddrinfo, socket.create_connection = _resolver_real, _conectar_real
+    interno.shutdown()
 
 servidor.shutdown()
 print("\n" + ("TODO EN VERDE" if not fallos else f"{fallos} FALLA(S)"))

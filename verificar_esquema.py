@@ -5,7 +5,9 @@ Mismo espíritu que verificar_normalizacion.py: casos concretos, salida legible,
 exit code 1 si algo no cuadra.
 """
 
-from servicios.esquema import esquema_desde_campos, normalizar_nombre
+import copy
+
+from servicios.esquema import deducir, esquema_desde_campos, no_deducir, normalizar_nombre
 
 fallas = 0
 
@@ -374,6 +376,74 @@ for rotulo, sin in (("vacías", esquema_desde_campos("T", "Una constancia.", CAM
         ok(f"instrucciones {rotulo}: idéntico")
     else:
         mal(f"instrucciones {rotulo}: {sorted(sin)}")
+
+# ── Cómo se pide cada campo: DERIVE (2026-12-29) ─────────────────────────────
+CAMPOS_D = [
+    {"nombre": "Razón social", "tipoDato": "texto", "obligatorio": True},
+    {"nombre": "Acepta", "tipoDato": "booleano"},
+    {"nombre": "Tipo", "tipoDato": "lista", "valoresLista": ["Física", "Moral"]},
+    ACCIONISTAS,
+    cargos,
+]
+
+
+def metodos(esquema: dict) -> dict[str, str | None]:
+    """`{campo o grupo.subcampo: su method}`."""
+    raiz, *otros = esquema["entityTypes"]
+    return {**{p["name"]: p.get("method") for p in raiz["properties"]}, **{f"{t['name']}.{h['name']}": h.get("method") for t in otros for h in t.get("properties") or []}}
+
+
+caso("[17] Con `deduciendo`, TODOS los campos se piden con DERIVE (también casillas, listas y subcampos); el grupo mismo no lleva método")
+base = esquema_desde_campos("T", "", CAMPOS_D)
+e = esquema_desde_campos("T", "", CAMPOS_D, deduciendo=True)
+m = metodos(e)
+grupos = ("accionistas", "cargos")
+if {k: v for k, v in m.items() if v != "DERIVE"} == dict.fromkeys(grupos) and len(m) == 5 + 4 + 2:
+    ok("los 3 sueltos y los 6 subcampos con DERIVE; `accionistas` y `cargos`, sin método")
+else:
+    mal(f"métodos: {m}")
+if all(v is None for v in metodos(base).values()):
+    ok("sin `deduciendo` nadie lleva método: así lo pide quien necesita saber DÓNDE está un campo (`ubicador_docai`)")
+else:
+    mal(f"métodos: {metodos(base)}")
+sin_metodo = copy.deepcopy(e)
+for t in sin_metodo["entityTypes"]:
+    for p in t.get("properties") or []:
+        p.pop("method", None)
+if sin_metodo == base:
+    ok("lo demás del esquema sale igual: solo se agrega el método")
+else:
+    mal("cambió algo más que el método")
+
+caso("[18] `deducir` y `no_deducir` sobre un esquema ya guardado en Google: ida y vuelta, y dicen a cuántos campos")
+guardado = copy.deepcopy(base)
+guardado["entityTypes"][0]["properties"][0]["method"] = "EXTRACT"  # como puede venir escrito
+antes = copy.deepcopy(guardado)
+del antes["entityTypes"][0]["properties"][0]["method"]  # sin método vale lo mismo: EXTRACT
+primera, otra_vez = deducir(guardado), deducir(guardado)
+if (primera, otra_vez) == (9, 0) and guardado == e:
+    ok("los 9 campos la primera vez, 0 la segunda; queda igual que si se activara hoy")
+else:
+    mal(f"{primera} y {otra_vez}; {metodos(guardado)}")
+if (no_deducir(guardado), no_deducir(guardado)) == (9, 0) and guardado == antes:
+    ok("de regreso, los 9, y el esquema queda como estaba")
+else:
+    mal(f"{metodos(guardado)}")
+if deducir({}) == deducir({"entityTypes": [{"name": "x", "enumValues": {"values": ["a"]}}]}) == no_deducir({}) == 0:
+    ok("un esquema vacío, o un tipo que solo es una lista de valores, no truena")
+else:
+    mal("esquema vacío")
+
+caso("[19] La estructura dice qué campos salen de una lista cerrada: su valor puede no estar impreso en el documento")
+est = estructura_desde_esquema(e)
+if est["tipo"].get("lista") is True and est["cargos"]["hijos"]["tipo"].get("lista") is True:
+    ok("`tipo`, suelto y dentro de un grupo")
+else:
+    mal(f"tipo: {est['tipo']} · cargos.tipo: {est['cargos']['hijos']['tipo']}")
+if not any("lista" in d for d in (est["razon_social"], est["acepta"], est["accionistas"], est["cargos"], est["cargos"]["hijos"]["nombre"])):
+    ok("los demás no lo dicen")
+else:
+    mal(f"{est}")
 
 print()
 print("=== FALLÓ ===" if fallas else "=== MAPEO VERIFICADO ===")

@@ -32,6 +32,9 @@ _VALUE_TYPES = {
     "booleano": "boolean",
 }
 
+# Los que, repetidos en una lista, pueden ser dos datos y no uno dicho dos veces (NEX-690).
+_DE_CANTIDAD = {"number", "money", "boolean"}
+
 # (obligatorio, cardinalidad) -> OccurrenceType. El producto cartesiano cubre
 # los cuatro valores del enum de Google, y cuenta INSTANCIAS del dato en el
 # documento, no menciones repetidas del mismo valor.
@@ -139,6 +142,36 @@ def nombres_en_google(campos: list[dict]) -> dict[str, tuple[str | None, str]]:
     return salida
 
 
+#: Cómo se le pide a Google un campo (2026-12-29): `Property.method`. Sin él vale `EXTRACT`, que solo entrega lo que puede señalar letra por letra en el
+#: texto del documento y descarta EN SILENCIO lo demás: casi siempre, un valor que sigue en el renglón de abajo. Con `DERIVE` entrega lo que el modelo
+#: entendió. Medido en cinco actas constitutivas, con la respuesta correcta a la mano: de 300 valores, con `EXTRACT` faltan 69 y con `DERIVE` 2, por el
+#: mismo precio. A cambio ya no dice de dónde lo leyó, y al pasar de página puede juntar los datos de dos personas; de lo primero se encarga
+#: `servicios.anclas` y de lo segundo `servicios.filas_mezcladas`.
+METODO_DEDUCIR = "DERIVE"
+
+
+def deducir(esquema: dict) -> int:
+    """Pide con `METODO_DEDUCIR` TODOS los campos de ese esquema de extractor (lo cambia en el lugar) y dice a cuántos se lo puso. El grupo mismo no
+    lleva método; sus subcampos, sí.
+
+    Todos o ninguno. Medido: con unos de cada manera, los que se quedan en `EXTRACT` salen peor que nunca (en los estados financieros se perdieron las
+    casillas y las listas, 8 de 15 datos) y los demás también (fechas cambiadas, el título de una cláusula en vez de su texto)."""
+    tipos = esquema.get("entityTypes") or []
+    grupos = {t.get("name") for t in tipos if "object" in (t.get("baseTypes") or [])}
+    faltan = [p for t in tipos for p in t.get("properties") or [] if p.get("valueType") not in grupos and p.get("method") != METODO_DEDUCIR]
+    for p in faltan:
+        p["method"] = METODO_DEDUCIR
+    return len(faltan)
+
+
+def no_deducir(esquema: dict) -> int:
+    """Lo contrario: le quita `METODO_DEDUCIR` a los campos que lo tengan (vuelven a valer `EXTRACT`), y dice a cuántos."""
+    con_metodo = [p for t in esquema.get("entityTypes") or [] for p in t.get("properties") or [] if p.get("method") == METODO_DEDUCIR]
+    for p in con_metodo:
+        del p["method"]
+    return len(con_metodo)
+
+
 def _propiedad(campo: dict, nombre: str, tipos_auxiliares: list[dict], prefijo_auxiliar: str = "") -> dict:
     """La `Property` de un campo que NO es grupo. Si es `lista`, además agrega a `tipos_auxiliares` el EntityType con sus
     `enumValues` (`prefijo_auxiliar` evita que dos subcampos de grupos distintos con el mismo nombre choquen)."""
@@ -169,7 +202,7 @@ def _propiedad(campo: dict, nombre: str, tipos_auxiliares: list[dict], prefijo_a
     }
 
 
-def esquema_desde_campos(nombre_tipo: str, descripcion_tipo: str, campos: list[dict], instrucciones: str = "") -> dict:
+def esquema_desde_campos(nombre_tipo: str, descripcion_tipo: str, campos: list[dict], instrucciones: str = "", deduciendo: bool = False) -> dict:
     """Arma el `DocumentSchema` (forma v1beta3) para un tipo documental.
 
     Forma v1beta3 y no v1 porque la Property de v1 NO tiene `description` — y
@@ -199,6 +232,9 @@ def esquema_desde_campos(nombre_tipo: str, descripcion_tipo: str, campos: list[d
     valores («escribe las fechas AAAA-MM-DD», «nombres con los apellidos al final»): el extractor devuelve texto anclado en lo impreso
     y el campo cuyo valor ya no coincide desaparece de la respuesta. Por eso la pantalla se lo advierte a quien las escribe. Sin
     instrucciones, o en blanco, la clave NO se manda y el esquema sale igual que antes.
+
+    `deduciendo` (2026-12-29) pide todos los campos con `METODO_DEDUCIR` (ver `deducir`). Lo piden así quien activa un tipo y quien lee sus
+    ejemplos; no quien solo quiere saber DÓNDE está un campo (`servicios.ubicador_docai`), porque sin `EXTRACT` Google no lo dice.
     """
     tipo_raiz = "custom_extraction_document_type"
     propiedades: list[dict] = []
@@ -247,6 +283,8 @@ def esquema_desde_campos(nombre_tipo: str, descripcion_tipo: str, campos: list[d
     }
     # `instrucciones` ya NO se manda como `documentPrompt` (Quitadas el 2026-11-10 (Moibe: «adelante», tras medir que la descripción del campo logra lo mismo)): se acepta el parámetro para no romper a quien llame, pero no
     # cambia el esquema. Los procesadores ya creados conservan el suyo.
+    if deduciendo:
+        deducir(esquema)
     return esquema
 
 
@@ -501,7 +539,9 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
 
     `{nombre: {"obligatorio": bool, "multiple": bool, "hijos": {...}}}`, en el orden del esquema; `hijos` solo existe en un
     grupo (una Property cuyo `valueType` es un EntityType `object` con sus propias `properties`, como el `domicilio` de INE o
-    los grupos de `esquema_desde_campos`) y trae lo mismo, un nivel más abajo. Es PURA: la lee del esquema que ya se bajó de
+    los grupos de `esquema_desde_campos`) y trae lo mismo, un nivel más abajo; `lista: True` solo existe en un campo cuyo valor sale de
+    una lista cerrada (`enumValues`), y `cantidad: True`, en uno que se repite y es número, importe o casilla; `sin_cantidades: True`,
+    en un grupo que se repite y no tiene ninguno de esos (las dos, para `servicios.valores_repetidos`). Es PURA: la lee del esquema que ya se bajó de
     Google (`procesadores.estructura_del_procesador`), así que sirve igual para el esquema de un tipo documental del wizard y
     para el del procesador de INE, que se armó a mano en la consola.
 
@@ -517,7 +557,10 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
 
     def _de(prop: dict) -> dict:
         ocurrencia = str(prop.get("occurrenceType") or "OPTIONAL_ONCE")
-        return {"obligatorio": ocurrencia.startswith("REQUIRED"), "multiple": ocurrencia.endswith("MULTIPLE")}
+        de_lista = {"lista": True} if (tipos.get(prop.get("valueType")) or {}).get("enumValues") else {}
+        multiple = ocurrencia.endswith("MULTIPLE")
+        cantidad = {"cantidad": True} if multiple and prop.get("valueType") in _DE_CANTIDAD else {}
+        return {"obligatorio": ocurrencia.startswith("REQUIRED"), "multiple": multiple, **de_lista, **cantidad}
 
     estructura: dict[str, dict] = {}
     for prop in raiz.get("properties") or []:
@@ -525,5 +568,7 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
         destino = tipos.get(prop.get("valueType"))
         if destino and destino.get("properties") and "object" in (destino.get("baseTypes") or []):
             definicion["hijos"] = {hijo["name"]: _de(hijo) for hijo in destino["properties"] if hijo.get("name")}
+            if definicion["multiple"] and not any(hijo.get("valueType") in _DE_CANTIDAD for hijo in destino["properties"]):
+                definicion["sin_cantidades"] = True
         estructura[prop["name"]] = definicion
     return estructura
