@@ -81,6 +81,13 @@ casos de siempre: `si` (cumple), `alerta` (cumple con alerta), `no` (no cumple) 
 respondió, tardó de más o su credencial venció; la corrida deja la causa en `detalle.verificacion.causa`). Reintentar es volver a ejecutar: queda otra
 ejecución y la más reciente es la que cuenta.
 
+## Los metadatos del archivo en una regla (NEX-694)
+
+Un proceso puede usar lo que el archivo dice de sí mismo (cuándo se creó, cuándo se modificó y con qué programa): son puntos más del nodo de su tipo
+documental (`metadatos_archivo.SALIDAS`). `preparar` los entrega en `metadatos` del documento que usa, solo si el proceso los tiene conectados: los que se
+guardaron con su extracción o, si es de antes de que se leyeran, leyéndolos del archivo en el momento. `null` es «no se pudieron leer», que no es lo mismo
+que no traerlos (las tres llaves en `null`). Con ellos decide la regla del proceso; aquí no se juzga nada.
+
 Solo SQL (decisión del 2026-10-28): sin base, escribir y leer levantan `SinBase`.
 """
 
@@ -91,7 +98,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from config import SQLSERVER_HOST
-from servicios import datos_extraidos, esquema, expedientes, procesos, tipos_documentales
+from servicios import datos_extraidos, esquema, expedientes, metadatos_archivo, procesos, tipos_documentales
 from servicios.tipos_documentales_comun import momento
 
 #: Cómo puede terminar una ejecución. `alerta` (NEX-650 «BS-25», migración 0028): la condición del Resultado se cumplió pero la regla de su entrada
@@ -258,12 +265,26 @@ def _valores_de(campos: list[dict], hechos: list[dict]) -> dict[str, dict]:
     return salida
 
 
+def _usan_metadatos(datos: dict) -> set[str]:
+    """Los tipos documentales del proceso que tienen conectado algún metadato del archivo (NEX-694)."""
+    de_nodo = {n.get("id"): (n.get("data") or {}).get("tipoId") for n in _nodos(datos, "tipo-documental")}
+    return {de_nodo[a.get("source")] for a in datos.get("aristas") or [] if isinstance(a, dict) and a.get("sourceHandle") in metadatos_archivo.SALIDAS and a.get("source") in de_nodo}
+
+
+def _metadatos_de(leido: dict) -> dict | None:
+    """Los metadatos del archivo de un documento ya leído (`datos_extraidos.de_documento`); de uno procesado antes de que se guardaran, del archivo mismo."""
+    if leido.get("metadatosArchivo") is not None or not leido.get("documento"):
+        return leido.get("metadatosArchivo")
+    return metadatos_archivo.revisar_guardado_y_esperar(leido["documento"]["rutaRelativa"])
+
+
 def preparar(tenant: str, expediente_id: object, proceso_id: object, documento_id: object = None) -> dict:
     """Todo lo que una ejecución necesita (ver el docstring del módulo): `expediente`, `proceso` (con su dibujo completo y su revisión), `tipos` (los tipos
     documentales que usa, con sus campos), `documentos` (por cada tipo: los documentos del EXPEDIENTE que lo cubren y, si es uno solo, sus valores) y
     `duplicados` (los tipos que usa el proceso y que el expediente trae repetidos). Un tipo que admite varios documentos por expediente (HU 4 de HITL)
     nunca es duplicado: se usa el que entró más recientemente, va primero en `encontrados` y su id va en `usado`. El documento que se usa trae además
-    su `estado` (HU 5 de HITL: el de la verificación, `None` si nunca se extrajo) y sus valores, `enDuda` en los puntos que siguen pidiendo revisión.
+    su `estado` (HU 5 de HITL: el de la verificación, `None` si nunca se extrajo) y sus valores, `enDuda` en los puntos que siguen pidiendo revisión. Si el
+    proceso usa los metadatos del archivo (NEX-694), ese tipo lleva además `metadatos`: `{creadoEn, modificadoEn, programa}`, o `None` si no se pudieron leer.
 
     Con `documento_id` (historia B, NEX-678) lo que se prepara es la VERIFICACIÓN de ese documento del expediente: de su tipo documental se usa ESE
     documento (aunque el expediente traiga otros del mismo tipo: no cuentan como repetidos) y la respuesta lo dice en `documento` (`{id, nombre, tipoId}`).
@@ -330,6 +351,7 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object, documento_i
     if verificado is not None and verificado["tipoId"] not in tipos_ids:
         raise NoSePuedeEjecutar("documento_fuera", "Ese proceso no usa el tipo documental de este documento: no lo puede verificar.")
 
+    con_metadatos = _usan_metadatos(datos)
     tipos: list[dict] = []
     por_tipo: list[dict] = []
     duplicados: list[dict] = []
@@ -349,6 +371,7 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object, documento_i
             # NEX-678: lo que se verifica es ESE documento; los demás de su tipo no entran, así que tampoco lo vuelven «repetido».
             encontrados = [e for e in encontrados if e["id"] == verificado["id"]]
         valores = None
+        metadatos: dict = {}
         varios = len(encontrados) >= 2 and tipos_documentales.admite_varios(tipo)
         if varios:
             # HU 4 de HITL (NEX-621): un tipo que ADMITE VARIOS documentos por expediente no es «repetido»: el proceso toma el que entró al expediente
@@ -360,10 +383,12 @@ def preparar(tenant: str, expediente_id: object, proceso_id: object, documento_i
             # HU 5 de HITL (NEX-622): el estado del documento que se usa (`requiere_verificacion`, `no_se_pudo_leer`…; `None` si nunca se extrajo), para
             # que la ejecución diga por qué le faltó un dato: no se pudo leer, todavía no se lee, está en duda o el documento no lo trae.
             encontrados[0] = {**encontrados[0], "estado": (leido.get("verificacion") or {}).get("estado")}
+            if tipo_id in con_metadatos:
+                metadatos = {"metadatos": _metadatos_de(leido)}
         elif len(encontrados) >= 2:
             duplicados.append({"tipoId": tipo_id, "tipoNombre": nombre, "documentos": [{"id": e["id"], "nombre": e["nombre"]} for e in encontrados]})
         por_tipo.append(
-            {"tipoId": tipo_id, "tipoNombre": nombre, "encontrados": encontrados, "valores": valores, **({"usado": encontrados[0]["id"]} if varios else {})}
+            {"tipoId": tipo_id, "tipoNombre": nombre, "encontrados": encontrados, "valores": valores, **metadatos, **({"usado": encontrados[0]["id"]} if varios else {})}
         )
 
     return {

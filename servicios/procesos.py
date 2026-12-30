@@ -77,7 +77,7 @@ import logging
 import math
 import re
 
-from servicios import procesos_sql, tipos_documentales
+from servicios import metadatos_archivo, procesos_sql, tipos_documentales
 from servicios.tipos_documentales_comun import campos_como_los_lee_la_pantalla
 
 logger = logging.getLogger(__name__)
@@ -131,7 +131,7 @@ OPERADORES_DE_VEREDICTO = frozenset(
     "alguno fila_coincide todos unicos existe tiene_valor clabe y o no implica".split()
 )
 #: Los puntos por los que sale algo de un nodo (el `sourceHandle` de un cable): el valor de un valor fijo o de una consulta, lo que da una regla y el
-#: documento entero de un tipo. De un tipo documental sale además cada campo, por su nombre.
+#: documento entero de un tipo. De un tipo documental sale además cada campo, por su nombre, y los metadatos del archivo (`metadatos_archivo.SALIDAS`).
 SALIDA_VALOR = "valor"
 SALIDA_RESULTADO = "resultado"
 SALIDA_DOCUMENTO = "@documento"
@@ -429,6 +429,8 @@ def _lo_que_da_un_campo(campos: list[dict], punto: str) -> tuple[str, str, list[
     (reglas.ts): el nombre se compara completo, sin partirlo por el punto, porque un campo puede llamarse «no. de folio»."""
     if punto == SALIDA_DOCUMENTO:
         return "documento", "un documento entero", []
+    if punto in metadatos_archivo.SALIDAS:  # NEX-694: lo que el archivo dice de sí mismo entra a una regla como un valor suelto
+        return "valor", metadatos_archivo.SALIDAS[punto], []
     for campo in campos:
         se_repite = campo["cardinalidad"] == "multiple"
         dato = campo

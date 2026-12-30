@@ -5,6 +5,9 @@ extraídos». La historia pedía dejar «En duda» lo modificado después de cre
 en una computadora) y esa regla marcaba 29: firmar, unir o volver a guardar un archivo también cambia la fecha. Así que aquí solo se LEE: nada de esto cambia
 el estado de un documento, su confianza ni lo que pide revisión.
 
+Desde el 2026-12-29 (NEX-694) quien arma un proceso puede usarlos en sus reglas: por `SALIDAS` salen del nodo de un tipo documental, como si fueran campos, y
+`ejecuciones.preparar` los entrega. Qué alertar lo decide quien arma la regla; sin una que los use, siguen sin cambiar nada.
+
 Qué se lee, y de dónde:
 
 - **PDF**: su diccionario `Info` (`CreationDate`, `ModDate`, `Creator`, `Producer`) y, lo que ahí falte, su paquete XMP;
@@ -24,6 +27,7 @@ Por eso las imágenes se leen aquí mismo, sin agregarle al servidor una librer�
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import io
 import json
 import logging
@@ -46,6 +50,13 @@ _PRIMER_ANIO = 1985
 LLAVES = ("creadoEn", "modificadoEn", "programa")
 #: Dónde van en la respuesta de una extracción (`_metadata.archivo`), que se guarda tal cual con la corrida (`extractionRuns.metadataJson`).
 LLAVE = "archivo"
+#: NEX-694 (2026-12-29): los puntos por los que salen del nodo de un tipo documental en el motor de reglas, y cómo se dicen. Espejo de `METADATOS_DEL_ARCHIVO`
+#: (reglas.ts). Con arroba, como el del documento entero: ningún campo se llama así. Cada quien decide en su regla qué alertar; sin regla no cambian nada.
+SALIDAS = {
+    f"@{LLAVE}.creadoEn": "la fecha de creación del archivo",
+    f"@{LLAVE}.modificadoEn": "la fecha de modificación del archivo",
+    f"@{LLAVE}.programa": "el programa o equipo del archivo",
+}
 
 
 # ── Las tres cosas, como se publican ────────────────────────────────────────
@@ -366,6 +377,18 @@ async def revisar(contenido: bytes) -> dict[str, str | None] | None:
 async def revisar_guardado(relativa: str) -> dict[str, str | None] | None:
     """Los de un archivo que ya está en el almacén, igual que `revisar`. `None` también si el almacén no contesta."""
     return await _con_tope(_leer_guardado, relativa)
+
+
+_HILOS = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="metadatos")
+
+
+def revisar_guardado_y_esperar(relativa: str) -> dict[str, str | None] | None:
+    """`revisar_guardado` para quien no es asíncrono (`ejecuciones.preparar`), con el mismo tope."""
+    try:
+        return _HILOS.submit(_leer_guardado, relativa).result(ESPERA_S)
+    except concurrent.futures.TimeoutError:
+        logger.warning("Leer los metadatos de un archivo tardó más de %s s: se sigue sin ellos", ESPERA_S)
+        return None
 
 
 def _leer_guardado(relativa: str) -> dict[str, str | None] | None:

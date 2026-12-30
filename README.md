@@ -2378,6 +2378,9 @@ sí mismo y se guarda con la extracción: `{"creadoEn": "2026-01-10T09:30:00-06:
 
 - **Solo informan** (Moibe: «yo no quiero que los metadatos sirvan para marcar, solo quiero que se extraigan»): no cambian el estado del documento ni su confianza, y
   no cuentan como campos. Modificado después de creado no quiere decir alterado: de 48 PDF que nadie tocó, 29 lo están (firmar o unir un archivo cambia la fecha).
+- **En una regla sí se pueden usar (NEX-694, 2026-12-29)**: un proceso del motor de reglas puede conectar `@archivo.creadoEn`, `@archivo.modificadoEn` y
+  `@archivo.programa` del nodo de un tipo documental, y entonces `GET /ejecuciones/preparar` los trae en `metadatos` de ese documento. Qué alertar lo decide quien
+  arma la regla; un archivo que no los trae no se marca como alterado (lo resuelve el motor, `reglas.ts`).
 - **Dónde vienen**: `metadatosArchivo` en `GET /expedientes/documentos/{id}/datos` y en `/ia/clasificar` (también para lo que no es de ningún tipo), y
   `_metadata.archivo` en `/ia/extraer`.
 - **`null` dice dos cosas distintas**: cada dato, si el archivo no lo trae (los tres: no trae metadatos, lo normal en lo que pasó por WhatsApp); el objeto entero, si no
