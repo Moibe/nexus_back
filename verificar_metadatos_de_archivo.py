@@ -14,7 +14,8 @@ Lo que se prueba:
 - NO marcan nada: un archivo modificado después de creado queda con el mismo estado, la misma confianza y los mismos campos que uno sin metadatos;
 - el documento de antes, el que no es de ningún tipo y el que falló los dicen igual, leyéndolos del almacén en el momento; si el almacén no contesta, el resto sale;
 - las partes de «Separar por páginas» conservan los de su original;
-- y los permisos de siempre.
+- los permisos de siempre;
+- y en una regla (NEX-694): preparar una ejecución los trae solo si el proceso los tiene conectados, también los de un documento de antes, y dice cuándo no se pudieron leer.
 """
 
 import asyncio
@@ -48,6 +49,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import app  # noqa: E402
 from servicios import almacen, auth, ia, metadatos_archivo, separar, usuarios  # noqa: E402
+from servicios import procesos as servicio_procesos  # noqa: E402
 from servicios.esquema import normalizar_nombre  # noqa: E402
 from servicios.metadatos_archivo import leer  # noqa: E402
 
@@ -421,6 +423,59 @@ try:
     rev("quien solo consulta, sí", datos(lector, org, de)["metadatosArchivo"] == DICE_EDITADO)
     rev("otra organización, no: 404", c.get(ruta, params={"tenant": otra_org}, headers=cab(adm_b)).status_code == 404 and c.get(ruta, params={"tenant": org}, headers=cab(adm_b)).status_code in (403, 404))
     rev("sin sesión, tampoco", c.get(ruta, params={"tenant": org}, headers=cab()).status_code == 401)
+
+    titulo("11 · En una regla de un proceso (NEX-694)")
+    cable = lambda n, de_nodo, sale, a, entra: {"id": f"c{n}", "source": de_nodo, "sourceHandle": sale, "target": a, "targetHandle": entra}  # noqa: E731
+
+    def proceso(nombre: str, desde: str, hasta: str) -> str:
+        """Condición: el nombre viene. Alerta: `desde` no va después de `hasta`."""
+        pid = "proceso-" + uuid.uuid4().hex
+        nodo = lambda i, clase, datos: {"id": i, "type": clase, "position": {"x": 0, "y": 0}, "data": datos}  # noqa: E731
+        cuerpo = {"nombre": nombre, "descripcion": "", "nodos": [
+            nodo("tipo-1", "tipo-documental", {"tipoId": ine}), nodo("operador-1", "operador", {"operador": "tiene_valor", "a": "", "b": ""}),
+            nodo("operador-2", "operador", {"operador": "menor_igual", "a": "", "b": ""}), nodo("resultado-final", "resultado-final", {"si": "Cumple", "no": "No", "sin": "Faltan", "alerta": "Cumple con alerta"})],
+            "aristas": [cable(1, "tipo-1", "Nombre", "operador-1", "a"), cable(2, "operador-1", "resultado", "resultado-final", "a"), cable(3, "tipo-1", desde, "operador-2", "a"),
+                        cable(4, "tipo-1", hasta, "operador-2", "b"), cable(5, "operador-2", "resultado", "resultado-final", "alerta")]}
+        r = c.put(f"/procesos/{pid}", json={"tenant": org, "revision": 0, "datos": cuerpo}, headers=cab(adm))
+        assert r.status_code == 200, r.text
+        return pid
+
+    CREADO, MODIFICADO, PROGRAMA = metadatos_archivo.SALIDAS
+    con, sin = proceso("Con metadatos", MODIFICADO, CREADO), proceso("Sin metadatos", "Número", "Nombre")
+
+    def preparado(pid: str, doc: str) -> dict:
+        r = c.get("/ejecuciones/preparar", params={"tenant": org, "expediente": exp, "proceso": pid, "documento": doc}, headers=cab(adm))
+        assert r.status_code == 200, r.text
+        return r.json()["documentos"][0]
+
+    procesos_vistos = {p["id"]: p["datos"] for p in c.get("/procesos/", params={"tenant": org}, headers=cab(adm)).json()["procesos"]}
+    rev("el proceso se guarda con esos cables tal cual", [a["sourceHandle"] for a in procesos_vistos[con]["aristas"]][2:4] == [MODIFICADO, CREADO], procesos_vistos[con]["aristas"])
+    antes = len(del_almacen)
+    p = preparado(con, de)
+    rev("preparar los trae, los guardados con la extracción", p["metadatos"] == DICE_EDITADO and len(del_almacen) == antes, p.get("metadatos"))
+    rev("…aparte de los campos, que siguen igual", set(p["valores"]) == {"Nombre", "Número"}, p["valores"])
+    rev("un archivo que no los trae: los tres en `null`", preparado(con, limpio)["metadatos"] == SIN)
+    rev("si el proceso no los usa, no vienen", "metadatos" not in preparado(sin, de))
+    r = c.post(f"/expedientes/{exp}/documentos/{protegido}/tipo", json={"tenant": org, "tipo": ine}, headers=cab(adm))
+    assert r.status_code == 200, r.text
+    rev("uno con contraseña: `null`, no se pudieron leer", preparado(con, protegido)["metadatos"] is None)
+    sql("UPDATE r SET metadataJson = JSON_MODIFY(r.metadataJson, '$.archivo', NULL) FROM nexus.extractionRuns r JOIN nexus.documents d ON d.documentId = r.documentId WHERE d.publicId = ?; COMMIT", de)
+    antes = len(del_almacen)
+    rev("uno procesado antes de que se guardaran: del archivo mismo", preparado(con, de)["metadatos"] == DICE_EDITADO and len(del_almacen) == antes + 1, del_almacen[antes:])
+    antes = len(del_almacen)
+    preparado(sin, de)
+    rev("…y si el proceso no los usa, ni se abre", len(del_almacen) == antes)
+    ALMACEN["falla"] = almacen.ErrorAlmacen("El almacén no está disponible")
+    p = preparado(con, de)
+    ALMACEN["falla"] = None
+    rev("si el almacén no contesta, `null` y lo demás sale", p["metadatos"] is None and p["valores"]["Nombre"]["valores"] == ["Laura Montes"], p)
+    metadatos_archivo.leer, metadatos_archivo.ESPERA_S = (lambda x: time.sleep(1.5) or SIN), 0.2  # type: ignore[assignment]
+    inicio = time.perf_counter()
+    p = preparado(con, de)
+    tardo = time.perf_counter() - inicio
+    metadatos_archivo.leer, metadatos_archivo.ESPERA_S = leer_de_verdad, espera
+    rev("si leerlos tarda, no se espera", p["metadatos"] is None and tardo < 1.4, tardo)
+    rev("«Alguna fila coincide» acepta uno como valor suelto", [servicio_procesos._lo_que_da_un_campo([], x)[0] for x in metadatos_archivo.SALIDAS] == ["valor"] * 3)
 
 except Exception:  # noqa: BLE001 — una prueba que truena a la mitad no puede decir «Todo bien»
     fallos += 1
