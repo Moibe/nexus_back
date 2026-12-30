@@ -540,7 +540,8 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
     `{nombre: {"obligatorio": bool, "multiple": bool, "hijos": {...}}}`, en el orden del esquema; `hijos` solo existe en un
     grupo (una Property cuyo `valueType` es un EntityType `object` con sus propias `properties`, como el `domicilio` de INE o
     los grupos de `esquema_desde_campos`) y trae lo mismo, un nivel más abajo; `lista: True` solo existe en un campo cuyo valor sale de
-    una lista cerrada (`enumValues`), y `cantidad: True`, en uno que se repite y es número, importe o casilla (`servicios.valores_repetidos`). Es PURA: la lee del esquema que ya se bajó de
+    una lista cerrada (`enumValues`), y `cantidad: True`, en uno que se repite y es número, importe o casilla; `sin_cantidades: True`,
+    en un grupo que se repite y no tiene ninguno de esos (las dos, para `servicios.valores_repetidos`). Es PURA: la lee del esquema que ya se bajó de
     Google (`procesadores.estructura_del_procesador`), así que sirve igual para el esquema de un tipo documental del wizard y
     para el del procesador de INE, que se armó a mano en la consola.
 
@@ -567,5 +568,7 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
         destino = tipos.get(prop.get("valueType"))
         if destino and destino.get("properties") and "object" in (destino.get("baseTypes") or []):
             definicion["hijos"] = {hijo["name"]: _de(hijo) for hijo in destino["properties"] if hijo.get("name")}
+            if definicion["multiple"] and not any(hijo.get("valueType") in _DE_CANTIDAD for hijo in destino["properties"]):
+                definicion["sin_cantidades"] = True
         estructura[prop["name"]] = definicion
     return estructura

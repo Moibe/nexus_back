@@ -2604,8 +2604,9 @@ acciones + monto). Un campo de un tipo documental puede ser ahora un **grupo**:
   único que llegó repetido se queda con la aparición de mayor confianza (antes, la última).
 - **Un mismo valor sale una vez** (NEX-690, 2026-12-29, `servicios/valores_repetidos.py`): Document AI entrega cada APARICIÓN, y un poder que
   nombra la misma facultad en dos páginas salía con dos. En un campo múltiple de texto, fecha o lista cerrada queda una vez, en el lugar de su
-  primera aparición y con la lectura más segura; se compara sin acentos, mayúsculas, espacios ni puntuación de las orillas. **No** se toca en
-  números, importes ni casillas (dos pagos de 500 son dos), ni en las filas de un grupo. Consecuencia: dos listas de texto sueltas no se pueden
+  primera aparición y con la lectura más segura; se compara sin acentos, mayúsculas, espacios ni puntuación de las orillas. Lo mismo
+  con dos filas idénticas de un grupo de puro texto y fechas (los apoderados, las facultades). **No** se toca en números, importes ni casillas
+  (dos pagos de 500 son dos), ni en las filas de un grupo que tenga alguno. Consecuencia: dos listas de texto sueltas no se pueden
   emparejar por posición («casado», «casado»); lo que va junto se pide como grupo.
 - **Qué se repite y qué es obligatorio sale del esquema que el procesador tiene EN GOOGLE** (`procesadores.estructura_del_procesador`,
   lectura que no cobra, con memoria de 5 minutos que `activar` invalida): la respuesta de Document AI no dice si un campo se repite.

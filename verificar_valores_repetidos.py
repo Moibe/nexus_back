@@ -43,6 +43,7 @@ CAMPOS = [
     campo("Cantidades", "numero"),
     campo("Casillas", "booleano"),
     campo("Notario", cardinalidad="unico"),
+    campo("Apoderados", "grupo", subcampos=[{"nombre": "Nombre", "tipoDato": "texto"}, {"nombre": "Desde", "tipoDato": "fecha"}]),
     campo("Socios", "grupo", subcampos=[{"nombre": "Nombre", "tipoDato": "texto"}, {"nombre": "Acciones", "tipoDato": "numero"}]),
 ]
 E = estructura_desde_esquema(esquema_desde_campos("Poder", "Un poder", CAMPOS))
@@ -85,7 +86,7 @@ caso("[4] Lo que no se toca")
 for nombre, v in (("pagos", "500.00"), ("cantidades", "3"), ("casillas", "true")):
     rev(f"{nombre}: dos iguales son dos", len(quitar_repetidos({nombre: [c(v), c(v)]}, E)[nombre]) == 2)
 fila = {"nombre": c("Ana"), "acciones": c("10")}
-rev("dos filas iguales de una tabla son dos filas", len(quitar_repetidos({"socios": [fila, copy.deepcopy(fila)]}, E)["socios"]) == 2)
+rev("dos filas iguales de una tabla con cantidades son dos filas", len(quitar_repetidos({"socios": [fila, copy.deepcopy(fila)]}, E)["socios"]) == 2)
 rev("un campo de un solo valor queda igual", quitar_repetidos({"notario": c("X")}, E) == {"notario": c("X")})
 dos = {"tipos_de_poder": [c("A"), c("A")], "otro": 1}
 rev("sin el esquema del tipo no se quita nada", quitar_repetidos(dos, None) == dos)
@@ -93,6 +94,21 @@ antes = copy.deepcopy(dos)
 quitar_repetidos(dos, E)
 rev("no modifica lo que recibe", dos == antes)
 rev("sin datos, sin error", quitar_repetidos({}, E) == {})
+
+caso("[4b] Las filas de una tabla de puro texto y fechas")
+
+
+def filas(*f: dict) -> list[dict]:
+    return quitar_repetidos({"apoderados": list(f)}, E)["apoderados"]
+
+
+ana, beto = {"nombre": c("Ana Ruiz", 80.0, 1)}, {"nombre": c("Beto Ruiz")}
+r = filas(ana, beto, {"nombre": c("ANA RUIZ.", 95.0, 2)})
+rev("la misma fila dos veces es una, con su lectura más segura y en su lugar", [(f["nombre"]["value_normalized"], f["nombre"]["page_number"]) for f in r] == [("ANA RUIZ.", 2), ("Beto Ruiz", 1)], r)
+rev("si a una le falta una columna, son dos", len(filas(ana, {**ana, "desde": c("2024-03-15")})) == 2)
+rev("si difieren en una columna, son dos", len(filas({**ana, "desde": c("2024-03-15")}, {**ana, "desde": c("2025-03-15")})) == 2)
+rev("si no difieren en ninguna, una", len(filas({**ana, "desde": c("2024-03-15")}, {"desde": c("15/03/2024"), **ana})) == 1)
+rev("una columna que no se puede comparar deja las dos", len(filas({"nombre": c("—")}, {"nombre": c("—")})) == 2)
 
 caso("[5] El camino completo: lo que responde la API")
 ESQ = esquema_desde_campos("Poder", "Un poder", CAMPOS)
