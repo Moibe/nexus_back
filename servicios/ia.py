@@ -34,7 +34,7 @@ from config import (
     IA_TIMEOUT,
 )
 from errores import ErrorDocumentAI, SinClasificador
-from servicios import anclas, clasificadores, filas_mezcladas
+from servicios import anclas, antecedentes, clasificadores, filas_mezcladas
 from servicios.bloques import Parcial, combinar_datos, es_campo, planear_bloques, remapear_bloques, unir_capas_ocr
 from servicios.filas_partidas import unir_filas_partidas
 from servicios.ocr import bloque_de, extraer_capa_ocr, lectura_por_pagina
@@ -735,6 +735,10 @@ def _cerrar_resultado(
         metadata["filas_unidas"] = filas_unidas
     # NEX-690: un valor que el documento dice en varias páginas es uno. Aquí, con los bloques de un documento largo ya unidos.
     datos = quitar_repetidos(datos, estructura)
+    # NEX-690: el antecedente de una escritura no es la propia escritura. Antes de contar lo que falta: si era obligatorio, falta.
+    datos, propios = antecedentes.quitar_el_propio(datos, capa_ocr)
+    if propios:
+        logger.info("Un campo de antecedentes citaba el número del propio instrumento: queda vacío (%s).", propios)
     if estructura:
         # Solo cuando se pudo leer el esquema: sin él no se sabe qué era obligatorio, y una lista vacía diría «no faltó nada».
         metadata["campos_ausentes"] = _campos_ausentes(estructura, datos)
