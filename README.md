@@ -2602,6 +2602,11 @@ acciones + monto). Un campo de un tipo documental puede ser ahora un **grupo**:
   **siempre como lista** (aunque haya aparecido una vez), y un grupo múltiple como **lista de filas** con sus subcampos en el
   orden del esquema (Google los devuelve en orden alfabético); un grupo único (domicilio) sigue siendo un diccionario. Un campo
   único que llegó repetido se queda con la aparición de mayor confianza (antes, la última).
+- **Un mismo valor sale una vez** (NEX-690, 2026-12-29, `servicios/valores_repetidos.py`): Document AI entrega cada APARICIÓN, y un poder que
+  nombra la misma facultad en dos páginas salía con dos. En un campo múltiple de texto, fecha o lista cerrada queda una vez, en el lugar de su
+  primera aparición y con la lectura más segura; se compara sin acentos, mayúsculas, espacios ni puntuación de las orillas. **No** se toca en
+  números, importes ni casillas (dos pagos de 500 son dos), ni en las filas de un grupo. Consecuencia: dos listas de texto sueltas no se pueden
+  emparejar por posición («casado», «casado»); lo que va junto se pide como grupo.
 - **Qué se repite y qué es obligatorio sale del esquema que el procesador tiene EN GOOGLE** (`procesadores.estructura_del_procesador`,
   lectura que no cobra, con memoria de 5 minutos que `activar` invalida): la respuesta de Document AI no dice si un campo se repite.
   Funciona igual para el procesador de INE. Si no se puede leer, la extracción sigue y aplana por lo que llegó.
@@ -2631,6 +2636,7 @@ traducción de errores.
 ```
 .venv/Scripts/python verificar_esquema.py              # el esquema con grupos y la lectura de su estructura
 .venv/Scripts/python verificar_extraccion_generica.py  # listas, filas, ausentes, confianza
+.venv/Scripts/python verificar_valores_repetidos.py    # un mismo valor, una sola vez
 .venv/Scripts/python verificar_procesadores.py         # rutas, activar con grupos, errores, memoria de la estructura
 ```
 

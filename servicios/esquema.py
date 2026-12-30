@@ -32,6 +32,9 @@ _VALUE_TYPES = {
     "booleano": "boolean",
 }
 
+# Los que, repetidos en una lista, pueden ser dos datos y no uno dicho dos veces (NEX-690).
+_DE_CANTIDAD = {"number", "money", "boolean"}
+
 # (obligatorio, cardinalidad) -> OccurrenceType. El producto cartesiano cubre
 # los cuatro valores del enum de Google, y cuenta INSTANCIAS del dato en el
 # documento, no menciones repetidas del mismo valor.
@@ -537,7 +540,7 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
     `{nombre: {"obligatorio": bool, "multiple": bool, "hijos": {...}}}`, en el orden del esquema; `hijos` solo existe en un
     grupo (una Property cuyo `valueType` es un EntityType `object` con sus propias `properties`, como el `domicilio` de INE o
     los grupos de `esquema_desde_campos`) y trae lo mismo, un nivel más abajo; `lista: True` solo existe en un campo cuyo valor sale de
-    una lista cerrada (`enumValues`). Es PURA: la lee del esquema que ya se bajó de
+    una lista cerrada (`enumValues`), y `cantidad: True`, en uno que se repite y es número, importe o casilla (`servicios.valores_repetidos`). Es PURA: la lee del esquema que ya se bajó de
     Google (`procesadores.estructura_del_procesador`), así que sirve igual para el esquema de un tipo documental del wizard y
     para el del procesador de INE, que se armó a mano en la consola.
 
@@ -554,7 +557,9 @@ def estructura_desde_esquema(esquema: dict) -> dict[str, dict]:
     def _de(prop: dict) -> dict:
         ocurrencia = str(prop.get("occurrenceType") or "OPTIONAL_ONCE")
         de_lista = {"lista": True} if (tipos.get(prop.get("valueType")) or {}).get("enumValues") else {}
-        return {"obligatorio": ocurrencia.startswith("REQUIRED"), "multiple": ocurrencia.endswith("MULTIPLE"), **de_lista}
+        multiple = ocurrencia.endswith("MULTIPLE")
+        cantidad = {"cantidad": True} if multiple and prop.get("valueType") in _DE_CANTIDAD else {}
+        return {"obligatorio": ocurrencia.startswith("REQUIRED"), "multiple": multiple, **de_lista, **cantidad}
 
     estructura: dict[str, dict] = {}
     for prop in raiz.get("properties") or []:
