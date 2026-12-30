@@ -2611,6 +2611,12 @@ acciones + monto). Un campo de un tipo documental puede ser ahora un **grupo**:
   con dos filas idénticas de un grupo de puro texto y fechas (los apoderados, las facultades). **No** se toca en números, importes ni casillas
   (dos pagos de 500 son dos), ni en las filas de un grupo que tenga alguno. Consecuencia: dos listas de texto sueltas no se pueden
   emparejar por posición («casado», «casado»); lo que va junto se pide como grupo.
+- **El antecedente no es la propia escritura** (NEX-690, 2026-12-30, `servicios/antecedentes.py`): a un campo cuyo nombre dice «antecedente(s)» no
+  se le deja el número del propio instrumento. Un poder que cierra con «…se refiere a la Escritura Pública número 450…, relativa a la compulsa y el
+  cotejo de los documentos con los que se acredita la existencia de la sociedad» lo entregaba como antecedente, o no, según la descripción del
+  campo. El número propio sale del rótulo de la primera hoja («ESCRITURA PÚBLICA NÚMERO 450», un renglón que no diga nada más) y, si no lo hay,
+  del campo del tipo que lo pide (`numero_escritura`, `numero_acta`…); sin ninguno de los dos no se quita nada. Se conserva el antecedente que cite
+  algún otro instrumento. Si el campo era obligatorio, queda entre los que faltan. Los documentos ya procesados no cambian.
 - **Qué se repite y qué es obligatorio sale del esquema que el procesador tiene EN GOOGLE** (`procesadores.estructura_del_procesador`,
   lectura que no cobra, con memoria de 5 minutos que `activar` invalida): la respuesta de Document AI no dice si un campo se repite.
   Funciona igual para el procesador de INE. Si no se puede leer, la extracción sigue y aplana por lo que llegó.
@@ -2641,6 +2647,7 @@ traducción de errores.
 .venv/Scripts/python verificar_esquema.py              # el esquema con grupos y la lectura de su estructura
 .venv/Scripts/python verificar_extraccion_generica.py  # listas, filas, ausentes, confianza
 .venv/Scripts/python verificar_valores_repetidos.py    # un mismo valor, una sola vez
+.venv/Scripts/python verificar_antecedentes.py         # el antecedente no es la propia escritura
 .venv/Scripts/python verificar_procesadores.py         # rutas, activar con grupos, errores, memoria de la estructura
 ```
 
